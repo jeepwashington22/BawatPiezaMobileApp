@@ -7,6 +7,13 @@ import type {
 } from './types';
 
 const ENDPOINT = '/api/v1/system-allocation/calculate';
+const ACCESS_ENDPOINT = '/api/v1/system-allocation';
+
+export type AllocationAccessStatus =
+  | 'not_requested'
+  | 'pending'
+  | 'approved'
+  | 'rejected';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -119,9 +126,11 @@ export function isAllocationSummary(value: unknown): value is AllocationSummary 
   return true;
 }
 
-export async function requestSystemAllocation(
-  allocation: AllocationRequest,
-): Promise<AllocationSummary> {
+async function requestAllocationApi(
+  path: string,
+  method = 'GET',
+  body?: unknown,
+): Promise<Record<string, unknown>> {
   const { data, error } = await supabase.auth.getSession();
   if (error) {
     throw new Error(`Could not verify the signed-in session: ${error.message}`);
@@ -131,14 +140,14 @@ export async function requestSystemAllocation(
     throw new Error('Sign in before calculating a system allocation.');
   }
 
-  const response = await apiFetch(ENDPOINT, {
-    method: 'POST',
+  const response = await apiFetch(path, {
+    method,
     headers: {
       Authorization: `Bearer ${accessToken}`,
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
-    body: JSON.stringify(allocation),
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const responseBody: unknown = await response.json().catch(() => null);
   if (!response.ok) {
@@ -148,8 +157,75 @@ export async function requestSystemAllocation(
         : `System allocation request failed with HTTP ${response.status}.`;
     throw new Error(message);
   }
-  if (!isRecord(responseBody) || !isAllocationSummary(responseBody.summary)) {
+  if (!isRecord(responseBody)) {
+    throw new Error('The system allocation service returned an invalid response.');
+  }
+  return responseBody;
+}
+
+function isAccessStatus(value: unknown): value is AllocationAccessStatus {
+  return (
+    value === 'not_requested' ||
+    value === 'pending' ||
+    value === 'approved' ||
+    value === 'rejected'
+  );
+}
+
+export async function getSystemAllocationAccess(
+  hubId: string,
+): Promise<{ isOwner: boolean; status: AllocationAccessStatus }> {
+  const response = await requestAllocationApi(
+    `${ACCESS_ENDPOINT}/access?hubId=${encodeURIComponent(hubId)}`,
+  );
+  if (
+    typeof response.isOwner !== 'boolean' ||
+    !isAccessStatus(response.status)
+  ) {
+    throw new Error('The system allocation service returned an invalid access status.');
+  }
+  return { isOwner: response.isOwner, status: response.status };
+}
+
+export async function requestSystemAllocationAccess(
+  hubId: string,
+): Promise<AllocationAccessStatus> {
+  const response = await requestAllocationApi(
+    `${ACCESS_ENDPOINT}/access-request`,
+    'POST',
+    { hubId },
+  );
+  if (!isAccessStatus(response.status)) {
+    throw new Error('The system allocation service returned an invalid request status.');
+  }
+  return response.status;
+}
+
+export async function decideSystemAllocationAccessRequest(
+  hubId: string,
+  requestId: string,
+  decision: 'approve' | 'reject' | 'revoke',
+): Promise<void> {
+  const response = await requestAllocationApi(
+    `${ACCESS_ENDPOINT}/access-requests/${encodeURIComponent(requestId)}/decision`,
+    'POST',
+    { hubId, decision },
+  );
+  if (response.decision !== decision) {
+    throw new Error('The system allocation service did not confirm the decision.');
+  }
+}
+
+export async function requestSystemAllocation(
+  allocation: AllocationRequest,
+): Promise<AllocationSummary> {
+  const response = await requestAllocationApi(
+    ENDPOINT,
+    'POST',
+    allocation,
+  );
+  if (!isAllocationSummary(response.summary)) {
     throw new Error('The backend returned an invalid system allocation summary.');
   }
-  return responseBody.summary;
+  return response.summary;
 }

@@ -340,6 +340,7 @@ export default function DeviceSetupScreen() {
             {
               name: ch.room.name.trim(),
               bulbs: ch.room.bulbs,
+              place_type: specOf(ch.room).kind,
               site: specOf(ch.room),
             },
           ],

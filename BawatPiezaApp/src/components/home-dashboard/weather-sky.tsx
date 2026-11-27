@@ -35,6 +35,9 @@ export type WeatherSkyProps = {
   sky: SkyKind | null;
   dark?: boolean;
   isDay?: boolean;
+  dayProgress?: number;
+  nightProgress?: number;
+  moonPhase?: number;
   /** 0-100 */
   cloudCoverPct?: number;
   windSpeedKmh?: number;
@@ -49,6 +52,33 @@ export type WeatherSkyProps = {
 
 const clamp = (v: number, lo: number, hi: number) =>
   Math.min(hi, Math.max(lo, v));
+
+function moonShadowPath(
+  cx: number,
+  cy: number,
+  radius: number,
+  phase: number,
+): string {
+  const normalizedPhase = ((phase % 1) + 1) % 1;
+  const waxing = normalizedPhase < 0.5;
+  const halfProgress = waxing
+    ? normalizedPhase * 2
+    : (normalizedPhase - 0.5) * 2;
+  const terminatorRadius = Math.max(
+    0.001,
+    Math.abs(Math.cos(normalizedPhase * Math.PI * 2)) * radius,
+  );
+  const outerSweep = waxing ? 0 : 1;
+  const terminatorDirection = halfProgress < 0.5 ? 1 : -1;
+  const terminatorControlX = cx + terminatorDirection * terminatorRadius * 1.333;
+
+  return [
+    `M ${cx} ${cy - radius}`,
+    `A ${radius} ${radius} 0 0 ${outerSweep} ${cx} ${cy + radius}`,
+    `C ${terminatorControlX} ${cy + radius / 3} ${terminatorControlX} ${cy - radius / 3} ${cx} ${cy - radius}`,
+    "Z",
+  ].join(" ");
+}
 
 /** Small seeded PRNG so every layout is stable between renders. */
 function rng(seed: number) {
@@ -83,43 +113,83 @@ function useReduceMotion() {
   return reduce;
 }
 
-/** 0 -> 1 linear loop on the native driver. */
-function useLoop(durationMs: number, enabled: boolean) {
-  const value = React.useRef(new Animated.Value(0)).current;
+/**
+ * 0 -> 1 linear loop on the native driver.
+ *
+ * `phase` (0-1) is where the FIRST pass starts, so objects that share a
+ * look-alike loop are spread out instead of lined up. After that first pass
+ * the value loops 0 -> 1 normally.
+ *
+ * When `durationMs` changes (wind speed or cloud cover updates) the loop
+ * carries on from where it currently is instead of restarting from 0, so
+ * nothing snaps back to its starting position.
+ */
+function useLoop(durationMs: number, enabled: boolean, phase = 0) {
+  const value = React.useRef(new Animated.Value(phase)).current;
+  const started = React.useRef(false);
   React.useEffect(() => {
     if (!enabled) {
       value.setValue(0);
       return;
     }
-    const loop = Animated.loop(
-      Animated.timing(value, {
+    let cancelled = false;
+    let running: Animated.CompositeAnimation | null = null;
+
+    const run = (from: number) => {
+      if (cancelled) return;
+      const start = clamp(from, 0, 0.999);
+      value.setValue(start);
+      const rest = Animated.timing(value, {
         toValue: 1,
-        duration: durationMs,
+        duration: Math.max(1, durationMs * (1 - start)),
         easing: Easing.linear,
         useNativeDriver: true,
-      }),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [value, durationMs, enabled]);
+      });
+      running = rest;
+      rest.start(({ finished }) => {
+        if (!finished || cancelled) return;
+        value.setValue(0);
+        const loop = Animated.loop(
+          Animated.timing(value, {
+            toValue: 1,
+            duration: durationMs,
+            easing: Easing.linear,
+            useNativeDriver: true,
+          }),
+        );
+        running = loop;
+        loop.start();
+      });
+    };
+
+    if (!started.current) {
+      started.current = true;
+      run(phase);
+    } else {
+      value.stopAnimation((current) => run(current));
+    }
+    return () => {
+      cancelled = true;
+      running?.stop();
+    };
+  }, [value, durationMs, enabled, phase]);
   return value;
 }
 
 /**
- * Looping travel from `from` to `to` that starts part-way along (`phase`),
- * so several objects sharing one loop value are spread out, not in a line.
+ * Straight `from` -> `to` travel for one loop pass. Callers keep `from` and
+ * `to` fully off-screen, so the jump back at the end of a pass is invisible.
+ * (The old version squeezed a reverse sweep into 0.1% of the loop, which
+ * showed as a cloud zipping back across the scene.)
  */
 function travel(
   v: Animated.Value,
-  phase: number,
   from: number,
   to: number,
 ): Animated.AnimatedInterpolation<number> {
-  const p = clamp(phase, 0.02, 0.98);
-  const start = from + (to - from) * p;
   return v.interpolate({
-    inputRange: [0, 1 - p, 1 - p + 0.001, 1],
-    outputRange: [start, to, from, start],
+    inputRange: [0, 1],
+    outputRange: [from, to],
   });
 }
 
@@ -138,6 +208,7 @@ type Palette = {
   star: string;
   moonFace: string;
   moonEdge: string;
+  moonShadow: string;
   moonGlow: string;
   moonCrater: string;
 };
@@ -152,6 +223,7 @@ const PALETTES: Record<"light" | "dark", Palette> = {
     star: "#5B6B9A",
     moonFace: "#FBEFB8",
     moonEdge: "#E7CF7A",
+    moonShadow: "#71809A",
     moonGlow: "#F2D77A",
     moonCrater: "#B79D4A",
   },
@@ -164,6 +236,7 @@ const PALETTES: Record<"light" | "dark", Palette> = {
     star: "#FFFFFF",
     moonFace: "#FFFFFF",
     moonEdge: "#CBD5E8",
+    moonShadow: "#1B2638",
     moonGlow: "#8FB0FF",
     moonCrater: "#9AA8C4",
   },
@@ -283,9 +356,9 @@ function DriftingCloud({
   uid: string;
   animate: boolean;
 }) {
-  const loop = useLoop(spec.seconds * 1000, animate);
+  const loop = useLoop(spec.seconds * 1000, animate, spec.phase);
   const x = animate
-    ? travel(loop, spec.phase, -spec.width, W)
+    ? travel(loop, -spec.width - 2, W + 2)
     : spec.phase * (W - spec.width);
   return (
     <Animated.View
@@ -310,6 +383,9 @@ function SunnyLayer({
   H,
   p,
   isDay,
+  dayProgress,
+  nightProgress,
+  moonPhase,
   cloudPct,
   animate,
 }: {
@@ -317,14 +393,20 @@ function SunnyLayer({
   H: number;
   p: Palette;
   isDay: boolean;
+  dayProgress: number;
+  nightProgress: number;
+  moonPhase: number;
   cloudPct: number;
   animate: boolean;
 }) {
   const cloud = clamp(cloudPct / 100, 0, 1);
-  const sx = W * 0.8;
-  const sy = H * 0.15;
+  const progress = clamp(isDay ? dayProgress : nightProgress, 0, 1);
+  const sx = W * (isDay ? 0.08 + dayProgress * 0.84 : 0.92 - nightProgress * 0.84);
+  const sy = H * (0.31 - Math.sin(Math.PI * progress) * 0.18);
   const r = Math.min(W, H) * 0.2; // small sun/moon tucked in the top corner
   const sunVisibility = (1 - cloud * 0.6) * 0.9;
+  const moonIllumination =
+    (1 - Math.cos(2 * Math.PI * moonPhase)) / 2;
 
   const rays = useLoop(90000, animate && isDay);
   const pulse = useLoop(5200, animate);
@@ -486,7 +568,13 @@ function SunnyLayer({
                 <Stop offset="1" stopColor={p.moonEdge} />
               </RadialGradient>
             </Defs>
-            <Circle cx={sx} cy={sy} r={r * 0.95} fill="url(#moonGlow)" />
+            <Circle
+              cx={sx}
+              cy={sy}
+              r={r * 0.95}
+              fill="url(#moonGlow)"
+              opacity={0.15 + moonIllumination * 0.85}
+            />
             <Circle cx={sx} cy={sy} r={r * 0.42} fill="url(#moonFace)" />
             <Circle
               cx={sx - r * 0.13}
@@ -501,6 +589,11 @@ function SunnyLayer({
               r={r * 0.06}
               fill={p.moonCrater}
               fillOpacity={0.3}
+            />
+            <Path
+              d={moonShadowPath(sx, sy, r * 0.42, moonPhase)}
+              fill={p.moonShadow}
+              fillOpacity={0.78}
             />
           </Svg>
         </>
@@ -639,9 +732,9 @@ function Ripple({
   color: string;
   animate: boolean;
 }) {
-  const loop = useLoop(seconds * 1000, animate);
-  const scaleX = animate ? travel(loop, phase, 0.25, 1) : 0.7;
-  const opacity = animate ? travel(loop, phase, 0.55, 0) : 0.3;
+  const loop = useLoop(seconds * 1000, animate, phase);
+  const scaleX = animate ? travel(loop, 0.25, 1) : 0.7;
+  const opacity = animate ? travel(loop, 0.55, 0) : 0.3;
   return (
     <Animated.View
       style={{
@@ -849,8 +942,8 @@ function WindStreak({
   animate: boolean;
   id: string;
 }) {
-  const loop = useLoop(seconds * 1000, animate);
-  const x = animate ? travel(loop, phase, -length, W) : phase * (W - length);
+  const loop = useLoop(seconds * 1000, animate, phase);
+  const x = animate ? travel(loop, -length - 2, W + 2) : phase * (W - length);
   return (
     <Animated.View
       style={{
@@ -903,8 +996,8 @@ function Leaf({
   phase: number;
   animate: boolean;
 }) {
-  const loop = useLoop(seconds * 1000, animate);
-  const x = animate ? travel(loop, phase, -size * 2, W + size) : phase * W;
+  const loop = useLoop(seconds * 1000, animate, phase);
+  const x = animate ? travel(loop, -size * 2 - 2, W + size + 2) : phase * W;
   const bob = loop.interpolate({
     inputRange: [0, 0.2, 0.45, 0.7, 1],
     outputRange: [0, -10, 8, -9, 0],
@@ -1035,6 +1128,9 @@ function WeatherSkyBase({
   sky,
   dark = false,
   isDay = true,
+  dayProgress = 0.85,
+  nightProgress = 0.15,
+  moonPhase = 0.5,
   cloudCoverPct = 0,
   windSpeedKmh = 0,
   rainChancePct = 60,
@@ -1097,6 +1193,9 @@ function WeatherSkyBase({
               H={h}
               p={palette}
               isDay={isDay}
+              dayProgress={dayProgress}
+              nightProgress={nightProgress}
+              moonPhase={moonPhase}
               cloudPct={cloudCoverPct}
               animate={animate}
             />

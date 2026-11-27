@@ -29,7 +29,13 @@ import {
   useDashboardWeather,
   type LocatedDashboardWeatherReport,
 } from "../../hooks/use-dashboard-weather";
-import { skyLabel, type SkyKind } from "../../lib/weather";
+import {
+  getMoonPhaseFraction,
+  getMoonPhaseLabel,
+  getSolarClockState,
+  skyLabel,
+  type SkyKind,
+} from "../../lib/weather";
 import { WeatherSky } from "./weather-sky";
 import { st } from "./home-styles";
 
@@ -58,6 +64,60 @@ function formatWeatherDate(date: string): string {
   return monthName ? `Today · ${monthName} ${day}` : "Today";
 }
 
+function formatLocationDateTime(timestamp: number, timeZone: string | null) {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: timeZone ?? undefined,
+    }).format(new Date(timestamp));
+  } catch {
+    return new Date(timestamp).toLocaleString();
+  }
+}
+
+function formatLocationTime(timestamp: number, timeZone: string | null) {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: timeZone ?? undefined,
+    }).format(new Date(timestamp));
+  } catch {
+    return new Date(timestamp).toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  }
+}
+
+function solarMinutes(value: string | null): number | null {
+  const match = value?.match(/T(\d{2}):(\d{2})/);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  return hours < 24 && minutes < 60 ? hours * 60 + minutes : null;
+}
+
+function formatSolarTime(value: string | null): string {
+  const minutes = solarMinutes(value);
+  if (minutes === null) return "—";
+  const hours = Math.floor(minutes / 60);
+  return `${hours % 12 || 12}:${String(minutes % 60).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+}
+
+function formatSolarNoon(sunriseTime: string | null, sunsetTime: string | null) {
+  const sunrise = solarMinutes(sunriseTime);
+  const sunset = solarMinutes(sunsetTime);
+  if (sunrise === null || sunset === null) return "—";
+  const noonMinutes = Math.floor((sunrise + sunset) / 2);
+  const hours = Math.floor(noonMinutes / 60);
+  return `${hours % 12 || 12}:${String(noonMinutes % 60).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+}
+
 type IoniconName = React.ComponentProps<typeof Ionicons>["name"];
 
 const SKY_OPTIONS: { kind: SkyKind; icon: IoniconName }[] = [
@@ -77,6 +137,7 @@ function WeatherWidget({
   c,
   skyPreview,
   onSkyPreviewChange,
+  currentTimeMs,
 }: {
   weather:
     | { status: "loading"; refresh: () => Promise<void> }
@@ -89,10 +150,20 @@ function WeatherWidget({
   c: ThemeColors;
   skyPreview: SkyKind | null;
   onSkyPreviewChange: (sky: SkyKind | null) => void;
+  currentTimeMs: number;
 }) {
   const [isOpen, setIsOpen] = React.useState(false);
   const report = weather.status === "ready" ? weather.report : null;
   const activeSky: SkyKind | null = skyPreview ?? report?.sky ?? null;
+  const solarClock = report
+    ? getSolarClockState(
+        currentTimeMs,
+        report.timeZone,
+        report.sunriseTime,
+        report.sunsetTime,
+        report.isDay,
+      )
+    : null;
 
   const renderChip = (
     key: string,
@@ -180,7 +251,7 @@ function WeatherWidget({
             name={
               weather.status === "error" || !activeSky
                 ? "location-outline"
-                : skyIcon(activeSky, report?.isDay ?? true)
+                : skyIcon(activeSky, solarClock?.isDay ?? report?.isDay ?? true)
             }
             size={scale(20)}
             color={c.orange}
@@ -254,6 +325,20 @@ function WeatherWidget({
                 {Math.round(report.currentTemperatureC)}°C now · Low{" "}
                 {Math.round(report.minimumTemperatureC)}° / High{" "}
                 {Math.round(report.maximumTemperatureC)}°
+              </Text>
+              <Text
+                style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
+              >
+                Now: {formatLocationDateTime(currentTimeMs, report.timeZone)} ·{" "}
+                {solarClock?.isDay ? "Daylight" : "Night"} · Moon{" "}
+                {getMoonPhaseLabel(currentTimeMs)}
+              </Text>
+              <Text
+                style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
+              >
+                Sunrise {formatSolarTime(report.sunriseTime)} · Solar noon{" "}
+                {formatSolarNoon(report.sunriseTime, report.sunsetTime)} ·
+                Sunset {formatSolarTime(report.sunsetTime)}
               </Text>
               <Text
                 style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
@@ -440,10 +525,24 @@ export function DashboardStats({
   smokeDetected = false,
 }: Props) {
   const weather = useDashboardWeather();
+  const [weatherClockMs, setWeatherClockMs] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    const timer = setInterval(() => setWeatherClockMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
   // null = follow the live forecast; otherwise the sky the user is previewing
   const [skyPreview, setSkyPreview] = React.useState<SkyKind | null>(null);
   const liveReport = weather.status === "ready" ? weather.report : null;
   const activeSky = skyPreview ?? liveReport?.sky ?? null;
+  const solarClock = liveReport
+    ? getSolarClockState(
+        weatherClockMs,
+        liveReport.timeZone,
+        liveReport.sunriseTime,
+        liveReport.sunsetTime,
+        liveReport.isDay,
+      )
+    : null;
   // stable callback so the memoised 3D scene is not re-rendered on every packet
   const zonesRef = React.useRef(zones);
   zonesRef.current = zones;
@@ -532,22 +631,41 @@ export function DashboardStats({
                       more
                     </Text>
                   </View>
-                  <Pressable
-                    onPress={onOpenHeatmap}
-                    hitSlop={8}
-                    accessibilityRole="button"
-                    accessibilityLabel="Full heatmap"
-                    style={st.hsLink}
-                  >
-                    <Text style={[st.hsLinkText, { color: activeOrangeDark }]}>
-                      Full heatmap
-                    </Text>
-                    <Ionicons
-                      name="chevron-forward"
-                      size={scale(11)}
-                      color={activeOrangeDark}
-                    />
-                  </Pressable>
+                  <View style={{ alignItems: "flex-end" }}>
+                    <Pressable
+                      onPress={onOpenHeatmap}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel="Full heatmap"
+                      style={st.hsLink}
+                    >
+                      <Text style={[st.hsLinkText, { color: activeOrangeDark }]}>
+                        Full heatmap
+                      </Text>
+                      <Ionicons
+                        name="chevron-forward"
+                        size={scale(11)}
+                        color={activeOrangeDark}
+                      />
+                    </Pressable>
+                    {liveReport ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: c.muted,
+                          fontSize: scale(7),
+                          marginTop: scale(1),
+                          textAlign: "right",
+                        }}
+                      >
+                        {formatLocationTime(
+                          weatherClockMs,
+                          liveReport.timeZone,
+                        )}{" "}
+                        · {solarClock?.isDay ? "Daylight" : "Night"}
+                      </Text>
+                    ) : null}
+                  </View>
                 </View>
 
                 <View style={{ position: "relative" }}>
@@ -571,7 +689,10 @@ export function DashboardStats({
                   <WeatherSky
                     sky={activeSky}
                     dark={mode === "dark"}
-                    isDay={liveReport?.isDay ?? true}
+                    isDay={solarClock?.isDay ?? liveReport?.isDay ?? true}
+                    dayProgress={solarClock?.dayProgress ?? 0.85}
+                    nightProgress={solarClock?.nightProgress ?? 0.15}
+                    moonPhase={getMoonPhaseFraction(weatherClockMs)}
                     cloudCoverPct={liveReport?.cloudCoverPct ?? 0}
                     windSpeedKmh={
                       skyPreview === "breezy"
@@ -592,9 +713,9 @@ export function DashboardStats({
                     c={c}
                     skyPreview={skyPreview}
                     onSkyPreviewChange={setSkyPreview}
+                    currentTimeMs={weatherClockMs}
                   />
                 </View>
-
                 <View style={st.hsTop}>
                   <View style={st.hsTopData}>
                     <Text style={[st.hsEyebrow, { color: c.text }]}>

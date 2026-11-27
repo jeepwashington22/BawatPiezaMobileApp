@@ -196,6 +196,7 @@ type Part = {
   sprites?: Sprite[];
 };
 type Group = { id: string; center: V3; layer: number; parts: Part[] };
+type Tree = { x: number; y: number; s: number };
 
 function boxFaces(
   id: string,
@@ -284,6 +285,20 @@ function buildWorld(cells: number, roomCount: number) {
         }
       : null;
 
+  // scenery: trees on the verges outside both ground pads
+  const padX0 = Math.min(backPad.x0, frontPad ? frontPad.x0 : backPad.x0);
+  const padX1 = Math.max(backPad.x1, frontPad ? frontPad.x1 : backPad.x1);
+  const padY1 = Math.max(backPad.y1, frontPad ? frontPad.y1 : backPad.y1);
+  const padW = padX1 - padX0;
+  const trees: Tree[] = [
+    { x: padX0 + padW * 0.18, y: backPad.y0 - 0.4, s: 0.95 },
+    { x: padX0 + padW * 0.82, y: backPad.y0 - 0.42, s: 1.0 },
+    { x: padX0 - 0.42, y: padY1 * 0.3, s: 1.0 },
+    { x: padX0 - 0.4, y: padY1 * 0.72, s: 0.85 },
+    { x: padX1 + 0.42, y: padY1 * 0.3, s: 0.9 },
+    { x: padX1 + 0.4, y: padY1 * 0.72, s: 1.0 },
+  ];
+
   const corners: V3[] = [];
   const addBox = (x: number, y: number, z: number, w: number, d: number, h: number) => {
     for (const dx of [0, w])
@@ -298,6 +313,7 @@ function buildWorld(cells: number, roomCount: number) {
   if (frontPad)
     addBox(frontPad.x0, frontPad.y0, 0, frontPad.x1 - frontPad.x0, frontPad.y1 - frontPad.y0, 0);
   rooms.forEach((r) => addBox(r.x0, r.y0, 0, ROOM_W, ROOM_D, CEIL_Z + 0.1));
+  trees.forEach((t) => addBox(t.x - 0.3 * t.s, t.y - 0.3 * t.s, 0, 0.6 * t.s, 0.6 * t.s, 1.15 * t.s));
 
   const xs = corners.map((c) => c[0]);
   const ys = corners.map((c) => c[1]);
@@ -330,7 +346,7 @@ function buildWorld(cells: number, roomCount: number) {
   const sx0 = VB_W / 2;
   const sy0 = PAD + (availH - (maxY - minY) * U) / 2 - minY * U;
 
-  return { rows, cols, X, Y, yf, ctrl, bat, grid, rooms, backPad, frontPad, cx, cy, U, sx0, sy0 };
+  return { rows, cols, X, Y, yf, ctrl, bat, grid, rooms, trees, backPad, frontPad, cx, cy, U, sx0, sy0 };
 }
 type World = ReturnType<typeof buildWorld>;
 
@@ -1216,6 +1232,72 @@ export function TileHeatScene({
       }
     }
 
+    /* people: they show up (fading in) while this room's bulb is ON */
+    if (on) {
+      const fade = lampOp(i, 1);
+      const person = (
+        id: string,
+        px: number,
+        py: number,
+        o: { shirt: string; pants: string; hair: string; skin?: string; seat?: number },
+      ) => {
+        const seated = o.seat !== undefined;
+        const base = seated ? (o.seat as number) : FLOOR_T;
+        const legH = seated ? 0.06 : 0.2;
+        const torsoH = 0.19;
+        const bw = 0.13;
+        const bd = 0.09;
+        const legTop = base + legH;
+        const headZ = legTop + torsoH + 0.065;
+        parts.push({
+          id: `room${i}-p-${id}`,
+          center: [px, py, base + 0.3],
+          faces: [
+            ...boxFaces(`room${i}p${id}l`, px - bw * 0.42, py - bd / 2, base, bw * 0.84, bd, legH, () => o.pants, { anim: fade }),
+            ...boxFaces(`room${i}p${id}t`, px - bw / 2, py - bd / 2, legTop, bw, bd, torsoH, () => o.shirt, { anim: fade }),
+          ],
+          sprites: [
+            { p: [px, py, headZ + 0.02], r: 0.062, minPx: 2, fill: o.hair, anim: fade },
+            { p: [px + 0.008, py + 0.008, headZ], r: 0.058, minPx: 2, fill: o.skin ?? "#F1C6A0", anim: fade },
+          ],
+        });
+      };
+      const CHAIR = FLOOR_T + 0.09;
+      if (kind === "classroom") {
+        person("teacher", rcx + 0.55, iy0 + 0.45, { shirt: "#8B5CF6", pants: "#334155", hair: "#3B2A20" });
+        [
+          [0, 0, "#F97316", "#2A2A33"],
+          [0, 2, "#10B981", "#5A3B26"],
+          [1, 1, "#EC4899", "#1F1F27"],
+        ].forEach(([row, col, shirt, hair], n) => {
+          const cxs = rcx + ((col as number) - 1) * 0.5;
+          const cys = iy0 + 0.62 + (row as number) * 0.38 + 0.3;
+          person(`st${n}`, cxs, cys, { shirt: shirt as string, pants: "#1E3A8A", hair: hair as string, seat: CHAIR });
+        });
+      } else if (kind === "office") {
+        [-0.78, 0.14].forEach((ox, n) => {
+          person(`wk${n}`, rcx + ox + 0.315, iy0 + 0.535, {
+            shirt: n ? "#0EA5E9" : "#F43F5E",
+            pants: "#1F2937",
+            hair: n ? "#6B4423" : "#1B1B1F",
+            seat: FLOOR_T + 0.1,
+          });
+        });
+        person("visitor", rcx + 0.55, iy0 + 1.0, { shirt: "#F59E0B", pants: "#475569", hair: "#2B2B30" });
+      } else if (kind === "bedroom") {
+        person("resident", rcx + 0.25, iy1 - 0.35, { shirt: "#A78BFA", pants: "#334155", hair: "#3B2A20" });
+      } else if (kind === "hallway") {
+        person("sit", rcx - 0.15, iy1 - 0.28, { shirt: "#22C55E", pants: "#1E293B", hair: "#2A2A33", seat: FLOOR_T + 0.12 });
+        person("walk0", rcx - 0.5, rcy - 0.05, { shirt: "#3B82F6", pants: "#1F2937", hair: "#5A3B26" });
+        person("walk1", rcx + 0.35, rcy + 0.02, { shirt: "#EF4444", pants: "#374151", hair: "#1B1B1F" });
+      } else {
+        person("cook", ix0 + 0.5, iy0 + 0.5, { shirt: "#F8FAFC", pants: "#334155", hair: "#2A2A33" });
+        person("eat0", rcx + 0.3, rcy - 0.14, { shirt: "#14B8A6", pants: "#1E3A8A", hair: "#5A3B26", seat: FLOOR_T + 0.09 });
+        person("eat1", rcx - 0.3, rcy + 0.56, { shirt: "#F43F5E", pants: "#1F2937", hair: "#1B1B1F", seat: FLOOR_T + 0.09 });
+        person("eat2", rcx + 0.3, rcy + 0.56, { shirt: "#EAB308", pants: "#475569", hair: "#3B2A20", seat: FLOOR_T + 0.09 });
+      }
+    }
+
     /* soft light cone from the ceiling bulb to its floor pool */
     {
       const dx = (cosA - sinA) / Math.SQRT2;
@@ -1282,6 +1364,42 @@ export function TileHeatScene({
     });
 
     groups.push({ id: `room${i}`, layer: 2, center: [rcx, rcy, 0.5], parts });
+  });
+
+  /* trees outside the ground pads (scenery) */
+  world.trees.forEach((t, ti) => {
+    const k = t.s;
+    const tw = 0.09 * k;
+    groups.push({
+      id: `tree${ti}`,
+      layer: 2,
+      center: [t.x, t.y, 0.3],
+      parts: [
+        {
+          id: `tree${ti}-p`,
+          center: [t.x, t.y, 0.3],
+          faces: [
+            {
+              key: `tree${ti}-sh`,
+              n: UP,
+              noShade: true,
+              doubleSided: true,
+              fill: shadowFill,
+              pts: disc(t.x + 0.14 * k, t.y + 0.14 * k, 0.3 * k, 0.004, 14),
+            },
+            ...boxFaces(`tree${ti}k`, t.x - tw / 2, t.y - tw / 2, 0, tw, tw, 0.52 * k, (nv) =>
+              nv[2] > 0 ? "#9A6B43" : "#7A5030",
+            ),
+          ],
+          sprites: [
+            { p: [t.x + 0.03 * k, t.y + 0.03 * k, 0.52 * k], r: 0.3 * k, minPx: 3, fill: "#2F8F55" },
+            { p: [t.x, t.y, 0.7 * k], r: 0.27 * k, minPx: 3, fill: "#3DAA62" },
+            { p: [t.x - 0.04 * k, t.y - 0.04 * k, 0.88 * k], r: 0.19 * k, minPx: 2, fill: "#5CC47A" },
+            { p: [t.x - 0.08 * k, t.y - 0.08 * k, 0.95 * k], r: 0.07 * k, minPx: 1, fill: "#9BE8AE", opacity: 0.8 },
+          ],
+        },
+      ],
+    });
   });
 
   /* ---- sort + render ---- */

@@ -4,6 +4,7 @@ import {
   ActivityIndicator,
   Alert,
   DeviceEventEmitter,
+  Modal,
   Pressable,
   StyleSheet,
   TextInput,
@@ -27,6 +28,7 @@ import {
 import { supabase } from '../../lib/supabase';
 import { apiFetch, describeApiBase } from '../../lib/api';
 import { describeApiFailure } from '../../lib/network';
+import { decideSystemAllocationAccessRequest } from '../../features/system-allocation/allocation-api';
 
 /**
  * Shared Users (account tab). Three related jobs:
@@ -41,9 +43,8 @@ import { describeApiFailure } from '../../lib/network';
  *     (received) and a "Pending" status list (sent); accepting makes this
  *     user a shared user of the inviter — the person then appears in the list.
  *
- * Layout (first glance): search bar at the very top, then invite-search
- * results when typing, then sent pending invites, then received invites,
- * then the shared-user list, then Owner / Shared role tabs.
+ * The Owner / Shared tabs distinguish connected device owners from users who
+ * only have shared access. Search and invite controls follow the tabs.
  */
 
 type Account = {
@@ -54,8 +55,12 @@ type Account = {
   name?: string | null;
   role?: string | null;
   status?: string | null;
+  is_device_owner?: boolean;
   /** When the invite was accepted — shown as "Shared since …". */
   shared_since?: string | null;
+  hub_id?: string | null;
+  allocation_access_status?: 'pending' | 'approved' | 'rejected' | 'not_requested' | 'not_shared';
+  allocation_access_request_id?: string | null;
 };
 
 type Invite = {
@@ -76,16 +81,15 @@ function displayNameOf(u: Account): string {
   return u.name || [u.firstname, u.lastname].filter(Boolean).join(' ') || u.email || 'Unnamed';
 }
 
-/** Role tabs under the list. Backend roles are `admin` | `staff`: Owner tab
- * shows admin-role users, Shared tab shows everyone else (staff / unknown). */
+/** The Owner tab is based on an actual device pairing, not the global role. */
 type RoleTab = 'owner' | 'shared';
 
-function isOwnerRole(role?: string | null): boolean {
-  return (role ?? '').trim().toLowerCase() === 'admin';
+function isDeviceOwner(account: Account): boolean {
+  return account.is_device_owner === true;
 }
 
-function roleLabel(role?: string | null): string {
-  return isOwnerRole(role) ? 'Owner' : 'Shared';
+function roleLabel(account: Account): string {
+  return isDeviceOwner(account) ? 'Owner' : 'Shared';
 }
 
 export default function AccountsScreen() {
@@ -111,6 +115,8 @@ export default function AccountsScreen() {
   const [invitableLoading, setInvitableLoading] = useState(false);
   const [invitableError, setInvitableError] = useState<string | null>(null);
   const [invitingId, setInvitingId] = useState<string | null>(null);
+  const [inviteSentMessage, setInviteSentMessage] = useState<string | null>(null);
+  const [revokingAllocationAccessId, setRevokingAllocationAccessId] = useState<string | null>(null);
 
   // Accept / decline busy state (invite id currently in flight).
   const [respondingId, setRespondingId] = useState<string | null>(null);
@@ -266,7 +272,9 @@ export default function AccountsScreen() {
         });
         const json = (await res.json().catch(() => null)) as { message?: string } | null;
         if (!res.ok) throw new Error(json?.message || `Backend responded ${res.status}`);
-        Alert.alert('Invite sent', json?.message ?? 'They will be notified in-app.');
+        setInviteSentMessage(
+          json?.message ?? `${displayNameOf(invitee)} will be notified about your invitation.`,
+        );
         await load();
       } catch (e) {
         Alert.alert('Could not invite', describeApiFailure(e, 'Something went wrong.'));
@@ -275,6 +283,64 @@ export default function AccountsScreen() {
       }
     },
     [canInvite, getToken, load],
+  );
+
+  const revokeAllocationAccess = useCallback(
+    async (account: Account) => {
+      if (
+        !account.hub_id ||
+        !account.allocation_access_request_id ||
+        account.allocation_access_status !== 'approved'
+      ) {
+        return;
+      }
+      setRevokingAllocationAccessId(account.id);
+      try {
+        await decideSystemAllocationAccessRequest(
+          account.hub_id,
+          account.allocation_access_request_id,
+          'revoke',
+        );
+        setAccounts((current) =>
+          current.map((item) =>
+            item.id === account.id
+              ? { ...item, allocation_access_status: 'rejected' }
+              : item,
+          ),
+        );
+        void load(true);
+        Alert.alert(
+          'Allocation access removed',
+          `${displayNameOf(account)} can no longer manage this system's allocation.`,
+        );
+      } catch (revokeError) {
+        Alert.alert(
+          'Could not remove access',
+          describeApiFailure(revokeError, 'Please check your connection and try again.'),
+        );
+      } finally {
+        setRevokingAllocationAccessId(null);
+      }
+    },
+    [load],
+  );
+
+  const confirmRevokeAllocationAccess = useCallback(
+    (account: Account) => {
+      Alert.alert(
+        'Remove allocation access?',
+        `${displayNameOf(account)} will no longer be able to manage this system's allocation.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Remove access',
+            style: 'destructive',
+            onPress: () => void revokeAllocationAccess(account),
+          },
+        ],
+      );
+    },
+    [revokeAllocationAccess],
   );
 
   /** Accepts or declines an invite received by this user. */
@@ -362,7 +428,7 @@ export default function AccountsScreen() {
   const visibleAccounts = useMemo(() => {
     const q = query.trim().toLowerCase();
     return accounts.filter((a) => {
-      if (roleTab === 'owner' ? !isOwnerRole(a.role) : isOwnerRole(a.role)) return false;
+      if (roleTab === 'owner' ? !isDeviceOwner(a) : isDeviceOwner(a)) return false;
       return q ? matchesQuery(q, displayNameOf(a), a.email) : true;
     });
   }, [accounts, query, roleTab]);
@@ -381,14 +447,46 @@ export default function AccountsScreen() {
     [sentInvites],
   );
 
-  return (
-    <ScreenShell title="Shared Users" showBack>
-      {loading ? (
-        <View style={styles.loaderWrap}>
+  if (loading) {
+    return (
+      <ScreenShell title="Shared Users" showBack scroll={false}>
+        <View style={styles.loaderScreen}>
           <TileLoader label="Loading shared users" size="md" />
         </View>
-      ) : null}
-      {/* Search sits at the very top — first glance — always visible. */}
+      </ScreenShell>
+    );
+  }
+
+  return (
+    <ScreenShell title="Shared Users" showBack>
+      {!error && (
+        <View style={styles.tabRow} accessibilityRole="tablist" accessibilityLabel="Filter by role">
+          {(['shared', 'owner'] as RoleTab[]).map((tab) => {
+            const active = roleTab === tab;
+            const count = accounts.filter((a) =>
+              tab === 'owner' ? isDeviceOwner(a) : !isDeviceOwner(a),
+            ).length;
+            return (
+              <Pressable
+                key={tab}
+                onPress={() => setRoleTab(tab)}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={`${tab === 'owner' ? 'Owner' : 'Shared'} tab, ${count} users`}
+                style={[
+                  styles.tab,
+                  { backgroundColor: active ? c.accent : c.surface, borderColor: active ? c.accent : LINE },
+                ]}
+              >
+                <Text style={[styles.tabText, { color: active ? WHITE : MUTED }]}>
+                  {tab === 'owner' ? 'Owner' : 'Shared'} · {count}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
+      {/* Search follows the role navigation and stays visible while browsing. */}
       {!error && (
         <View style={styles.searchWrap}>
           <View style={styles.searchBox}>
@@ -610,7 +708,19 @@ export default function AccountsScreen() {
         >
           {visibleAccounts.map((a, i) => {
             const displayName = displayNameOf(a);
-            const owner = isOwnerRole(a.role);
+            const owner = isDeviceOwner(a);
+            const allocationAccessLabel =
+              a.allocation_access_status === 'approved'
+                ? 'Granted'
+                : a.allocation_access_status === 'pending'
+                  ? 'Pending'
+                  : a.allocation_access_status === 'rejected'
+                    ? 'Not granted'
+                    : a.allocation_access_status === 'not_requested'
+                      ? 'Not requested'
+                      : a.allocation_access_status === 'not_shared'
+                        ? 'No device access'
+                        : 'Unavailable';
             return (
               <View
                 key={a.id ?? i}
@@ -631,51 +741,60 @@ export default function AccountsScreen() {
                         })}`
                       : 'Accepted shared user'}
                   </Text>
+                  {canInvite ||
+                  (a.allocation_access_status !== undefined &&
+                    a.allocation_access_status !== 'not_shared') ? (
+                    <View style={styles.allocationAccessRow}>
+                      <Text style={styles.allocationAccessLabel}>System allocation</Text>
+                      <View
+                        style={[
+                          styles.allocationAccessChip,
+                          a.allocation_access_status === 'approved' && styles.allocationAccessGranted,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.allocationAccessChipText,
+                            a.allocation_access_status === 'approved' && styles.allocationAccessGrantedText,
+                          ]}
+                        >
+                          {allocationAccessLabel}
+                        </Text>
+                      </View>
+                      {a.allocation_access_status === 'approved' &&
+                      a.allocation_access_request_id &&
+                      a.hub_id ? (
+                        <Pressable
+                          disabled={revokingAllocationAccessId !== null}
+                          onPress={() => confirmRevokeAllocationAccess(a)}
+                          style={({ pressed }) => [
+                            styles.removeAllocationAccessButton,
+                            pressed && { opacity: 0.7 },
+                            revokingAllocationAccessId !== null && { opacity: 0.6 },
+                          ]}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Remove system allocation access for ${displayName}`}
+                        >
+                          {revokingAllocationAccessId === a.id ? (
+                            <ActivityIndicator size="small" color={c.danger} />
+                          ) : (
+                            <Text style={styles.removeAllocationAccessText}>Remove</Text>
+                          )}
+                        </Pressable>
+                      ) : null}
+                    </View>
+                  ) : null}
                 </View>
                 <View style={[styles.sharedChip, owner && styles.ownerChip]}>
                   <View style={[styles.sharedDot, owner && styles.ownerDot]} />
                   <Text style={[styles.sharedChipText, owner && styles.ownerChipText]}>
-                    {roleLabel(a.role)}
+                    {roleLabel(a)}
                   </Text>
                 </View>
               </View>
             );
           })}
         </ContentCard>
-      )}
-
-      {/* Role tabs under the list — filter shared users by Owner / Shared role. */}
-      {!error && accounts.length > 0 && (
-        <View style={styles.tabRow} accessibilityRole="tablist" accessibilityLabel="Filter by role">
-          {(['shared', 'owner'] as RoleTab[]).map((tab) => {
-            const active = roleTab === tab;
-            const count = accounts.filter((a) =>
-              tab === 'owner' ? isOwnerRole(a.role) : !isOwnerRole(a.role),
-            ).length;
-            return (
-              <Pressable
-                key={tab}
-                onPress={() => setRoleTab(tab)}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                accessibilityLabel={`${tab === 'owner' ? 'Owner' : 'Shared'} tab, ${count} users`}
-                style={[
-                  styles.tab,
-                  { backgroundColor: active ? c.accent : c.surface, borderColor: active ? c.accent : LINE },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.tabText,
-                    { color: active ? WHITE : MUTED },
-                  ]}
-                >
-                  {tab === 'owner' ? 'Owner' : 'Shared'} · {count}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
       )}
 
       {inviteDialog && (
@@ -697,6 +816,46 @@ export default function AccountsScreen() {
         />
       )}
 
+      {inviteSentMessage && (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          statusBarTranslucent
+          onRequestClose={() => setInviteSentMessage(null)}
+        >
+          <View style={styles.successModalOverlay}>
+            <Pressable
+              style={StyleSheet.absoluteFill}
+              onPress={() => setInviteSentMessage(null)}
+              accessibilityRole="button"
+              accessibilityLabel="Close invitation sent dialog"
+            />
+            <View style={[styles.successModalCard, { backgroundColor: c.surface, borderColor: LINE }]}>
+              <View style={[styles.successModalIcon, { backgroundColor: `${OK}18` }]}>
+                <Ionicons name="checkmark-circle-outline" size={32} color={OK} />
+              </View>
+              <Text style={[styles.successModalTitle, { color: c.text }]}>Invite sent</Text>
+              <Text style={[styles.successModalMessage, { color: MUTED }]}>
+                {inviteSentMessage}
+              </Text>
+              <Pressable
+                onPress={() => setInviteSentMessage(null)}
+                style={({ pressed }) => [
+                  styles.successModalButton,
+                  { backgroundColor: PRUSSIAN },
+                  pressed && { opacity: 0.75 },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Close invitation sent dialog"
+              >
+                <Text style={[styles.successModalButtonText, { color: WHITE }]}>Done</Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal>
+      )}
+
     </ScreenShell>
   );
 }
@@ -709,12 +868,12 @@ const makeStyles = (c: ThemeColors) => {
   const DANGER = c.danger;
   const WHITE = c.onAccent;
   return StyleSheet.create({
-  loaderWrap: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  loaderScreen: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   errorText: { color: DANGER, fontSize: 14, fontWeight: '700', fontFamily: fonts.bold, marginBottom: 8 },
   hint: { color: MUTED, fontSize: 12, lineHeight: 18 },
   row: {
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     paddingVertical: 10,
     borderBottomWidth: 1,
     borderBottomColor: LINE,
@@ -723,12 +882,12 @@ const makeStyles = (c: ThemeColors) => {
   rowLast: { borderBottomWidth: 0 },
   avatar: {
     width: 38, height: 38, borderRadius: 19,
-    backgroundColor: BUTTER, alignItems: 'center', justifyContent: 'center', marginRight: 4,
+    backgroundColor: BUTTER, alignItems: 'center', justifyContent: 'center', marginRight: 4, marginTop: 2,
   },
   avatarText: { color: PRUSSIAN, fontSize: 15, fontWeight: '900', fontFamily: fonts.extrabold },
-  rowText: { flex: 1 },
-  rowName: { color: PRUSSIAN, fontSize: 14, fontWeight: '800', fontFamily: fonts.extrabold },
-  rowSub: { color: MUTED, fontSize: 11, marginTop: 1 },
+  rowText: { flex: 1, minWidth: 0, alignItems: 'flex-start' },
+  rowName: { color: PRUSSIAN, fontSize: 14, fontWeight: '800', fontFamily: fonts.extrabold, textAlign: 'left' },
+  rowSub: { color: MUTED, fontSize: 11, marginTop: 1, textAlign: 'left' },
   searchBox: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -749,7 +908,7 @@ const makeStyles = (c: ThemeColors) => {
     marginLeft: 8,
     paddingVertical: 0,
   },
-  rowSince: { color: MUTED, fontSize: 10, marginTop: 3, opacity: 0.85 },
+  rowSince: { color: MUTED, fontSize: 10, marginTop: 3, opacity: 0.85, textAlign: 'left' },
   sharedChip: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -758,6 +917,7 @@ const makeStyles = (c: ThemeColors) => {
     backgroundColor: 'rgba(22, 163, 74, 0.14)',
     paddingHorizontal: 10,
     paddingVertical: 4,
+    marginTop: 2,
   },
   sharedDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: c.ok },
   sharedChipText: { color: c.ok, fontSize: 11, fontWeight: '800', fontFamily: fonts.extrabold },
@@ -811,5 +971,70 @@ const makeStyles = (c: ThemeColors) => {
   },
   pendingDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: BUTTER },
   pendingChipText: { color: PRUSSIAN, fontSize: 11, fontWeight: '800', fontFamily: fonts.extrabold },
+  allocationAccessRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    alignSelf: 'stretch',
+    gap: 6,
+    marginTop: 5,
+  },
+  allocationAccessLabel: { color: MUTED, fontSize: 10, fontFamily: fonts.semibold, textAlign: 'left' },
+  allocationAccessChip: {
+    borderRadius: 999,
+    backgroundColor: c.surfaceMuted,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  allocationAccessChipText: { color: MUTED, fontSize: 10, fontFamily: fonts.bold },
+  allocationAccessGranted: { backgroundColor: 'rgba(22, 163, 74, 0.14)' },
+  allocationAccessGrantedText: { color: c.ok },
+  removeAllocationAccessButton: { paddingHorizontal: 5, paddingVertical: 3 },
+  removeAllocationAccessText: { color: DANGER, fontSize: 10, fontFamily: fonts.extrabold },
+  successModalOverlay: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+    backgroundColor: 'rgba(0, 0, 0, 0.48)',
+  },
+  successModalCard: {
+    width: '100%',
+    maxWidth: 380,
+    alignItems: 'center',
+    borderRadius: 22,
+    borderWidth: 1,
+    padding: 22,
+    elevation: 12,
+    shadowColor: '#000000',
+    shadowOpacity: 0.2,
+    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 8 },
+  },
+  successModalIcon: {
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
+  },
+  successModalTitle: { fontSize: 18, fontFamily: fonts.extrabold, textAlign: 'center' },
+  successModalMessage: {
+    fontSize: 13,
+    fontFamily: fonts.medium,
+    lineHeight: 19,
+    marginTop: 7,
+    textAlign: 'center',
+  },
+  successModalButton: {
+    minWidth: 130,
+    alignItems: 'center',
+    borderRadius: 12,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    marginTop: 18,
+  },
+  successModalButtonText: { fontSize: 13, fontFamily: fonts.extrabold },
   });
 };

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { DeviceEventEmitter, Pressable, StyleSheet, View } from 'react-native';
+import { Alert, DeviceEventEmitter, Pressable, StyleSheet, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppText as Text } from '../../components/app-text';
 import { Ionicons } from '@expo/vector-icons';
@@ -25,6 +25,7 @@ import {
   markLocalNotificationsRead,
   mergeLocalNotifications,
 } from '../../lib/local-notifications';
+import { decideSystemAllocationAccessRequest } from '../../features/system-allocation/allocation-api';
 import { fonts, useTheme, type ThemeColors } from '../../theme';
 
 /**
@@ -107,6 +108,8 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
       return { icon: 'flash-outline', tone: 'notice' };
     case 'system_allocation_ended':
       return { icon: 'checkmark-circle-outline', tone: 'success' };
+    case 'system_allocation_access_request':
+      return { icon: 'people-outline', tone: 'notice' };
     case 'smoke_detected':
       return { icon: 'warning-outline', tone: 'danger' };
     case 'short_circuit_detected':
@@ -149,6 +152,7 @@ export default function NotificationsScreen() {
   const [items, setItems] = useState<Item[]>([]);
   const [unread, setUnread] = useState(0);
   const [respondingId, setRespondingId] = useState<string | null>(null);
+  const [allocationRequestActionId, setAllocationRequestActionId] = useState<string | null>(null);
   const [markingRead, setMarkingRead] = useState(false);
   const [inviteDialog, setInviteDialog] = useState<{
     item: Item;
@@ -338,7 +342,27 @@ export default function NotificationsScreen() {
   }, [load]);
 
   const invites = useMemo(() => items.filter((i) => i.kind === 'share_invite'), [items]);
-  const others = useMemo(() => items.filter((i) => i.kind !== 'share_invite'), [items]);
+  const allocationRequests = useMemo(
+    () =>
+      items.filter(
+        (item) =>
+          item.kind === 'system_allocation_access_request' &&
+          item.payload?.status !== 'approved' &&
+          item.payload?.status !== 'rejected',
+      ),
+    [items],
+  );
+  const others = useMemo(
+    () =>
+      items.filter(
+        (item) =>
+          item.kind !== 'share_invite' &&
+          (item.kind !== 'system_allocation_access_request' ||
+            item.payload?.status === 'approved' ||
+            item.payload?.status === 'rejected'),
+      ),
+    [items],
+  );
 
   async function respond(item: Item, action: 'accept' | 'decline') {
     if (!item.refId || respondingId) return;
@@ -405,6 +429,44 @@ export default function NotificationsScreen() {
       );
     } finally {
       setRespondingId(null);
+    }
+  }
+
+  async function reviewAllocationAccessRequest(
+    item: Item,
+    decision: 'approve' | 'reject',
+  ) {
+    const hubId = item.payload?.hubId;
+    if (!item.refId || typeof hubId !== 'string') {
+      setError('This allocation access request is missing its hub details.');
+      return;
+    }
+    if (allocationRequestActionId) return;
+    setAllocationRequestActionId(item.refId);
+    setError(null);
+    try {
+      await decideSystemAllocationAccessRequest(hubId, item.refId, decision);
+      const requesterName =
+        typeof item.payload?.requesterName === 'string'
+          ? item.payload.requesterName
+          : 'The shared user';
+      Alert.alert(
+        decision === 'approve' ? 'Access approved' : 'Request declined',
+        decision === 'approve'
+          ? `${requesterName} can now manage this system's allocation.`
+          : `You declined ${requesterName}'s allocation access request.`,
+      );
+      DeviceEventEmitter.emit('bawatpieza:refresh-notifications');
+      await load();
+    } catch (requestError) {
+      setError(
+        describeApiFailure(
+          requestError,
+          'Could not update the allocation access request',
+        ),
+      );
+    } finally {
+      setAllocationRequestActionId(null);
     }
   }
 
@@ -486,7 +548,23 @@ export default function NotificationsScreen() {
                 onDecline={() => confirmResponse(item, 'decline')}
               />
             ))}
-            {others.length > 0 && invites.length > 0 && (
+            {allocationRequests.length > 0 && (
+              <Text style={[styles.sectionLabel, { color: c.muted }]}>
+                Allocation access requests ({allocationRequests.length})
+              </Text>
+            )}
+            {allocationRequests.map((item) => (
+              <NotifRow
+                key={item.id}
+                item={item}
+                styles={styles}
+                busy={allocationRequestActionId === item.refId}
+                disabled={allocationRequestActionId !== null}
+                onApprove={() => void reviewAllocationAccessRequest(item, 'approve')}
+                onReject={() => void reviewAllocationAccessRequest(item, 'reject')}
+              />
+            ))}
+            {others.length > 0 && (invites.length > 0 || allocationRequests.length > 0) && (
               <Text style={[styles.sectionLabel, { color: c.muted }]}>Other updates</Text>
             )}
             {others.map((item) => (
@@ -518,7 +596,7 @@ export default function NotificationsScreen() {
 }
 
 function NotifRow({
-  item, styles, busy = false, disabled = false, onAccept, onDecline,
+  item, styles, busy = false, disabled = false, onAccept, onDecline, onApprove, onReject,
 }: {
   item: Item;
   styles: ReturnType<typeof makeStyles>;
@@ -526,6 +604,8 @@ function NotifRow({
   disabled?: boolean;
   onAccept?: () => void;
   onDecline?: () => void;
+  onApprove?: () => void;
+  onReject?: () => void;
 }) {
   const palette = PALETTE[item.tone];
   const isInvite = item.kind === 'share_invite' && !!item.refId;
@@ -574,6 +654,37 @@ function NotifRow({
               accessibilityLabel={`Decline invite: ${item.title}`}
             >
               <Text style={[styles.inviteDeclineText, { color: '#D14343' }]}>{busy ? 'Working...' : 'Decline'}</Text>
+            </Pressable>
+          </View>
+        ) : null}
+        {item.kind === 'system_allocation_access_request' && onApprove && onReject ? (
+          <View style={styles.inviteActions}>
+            <Pressable
+              disabled={disabled}
+              onPress={onApprove}
+              style={({ pressed }) => [
+                styles.inviteBtn, styles.inviteAccept,
+                pressed && { opacity: 0.75 }, disabled && { opacity: 0.6 },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Approve allocation access: ${item.title}`}
+            >
+              <Text style={styles.inviteAcceptText}>{busy ? 'Approving...' : 'Approve'}</Text>
+            </Pressable>
+            <Pressable
+              disabled={disabled}
+              onPress={onReject}
+              style={({ pressed }) => [
+                styles.inviteBtn, styles.inviteDecline,
+                { borderColor: '#D14343' },
+                pressed && { opacity: 0.75 }, disabled && { opacity: 0.6 },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Reject allocation access: ${item.title}`}
+            >
+              <Text style={[styles.inviteDeclineText, { color: '#D14343' }]}>
+                {busy ? 'Working...' : 'Reject'}
+              </Text>
             </Pressable>
           </View>
         ) : null}

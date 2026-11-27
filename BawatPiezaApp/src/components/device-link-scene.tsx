@@ -1,35 +1,28 @@
-import React, { useEffect, useMemo, useRef } from "react";
-import { Animated, PanResponder, Pressable, View } from "react-native";
-import { Canvas, useFrame, useThree } from "@react-three/fiber/native";
-import * as THREE from "three";
-import { Ionicons } from "@expo/vector-icons";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Animated, Easing, View } from "react-native";
+import Svg, { Circle, G, Line, Polygon, Text as SvgText } from "react-native-svg";
 import { AppText as Text } from "./app-text";
 import { getHeatmapTileColor } from "./heatmap-tile-grid";
 import { scale } from "./glass-ui";
 import { useTheme } from "../theme";
 
 /**
- * Real-3D "hardware link" scene for the Device screen
- * (react-three-fiber + three + expo-gl), built from the same parts and the
- * same look as the tile / rooms / power-supply scene. UI only: no data or
- * backend logic lives here.
+ * UI-only 3D "hardware link" scene for the Device screen (no data / backend
+ * logic lives here). It is built with the SAME SVG engine as the tile scene:
+ *  - real 3D geometry, depth-sorted, directional shading, fixed isometric camera
+ *  - same slab + triangular heat tiles, control box, battery, utility grid,
+ *    same ground shadows, dashed pad, name labels and status chip
  *
- *            tiles  --cable-->  CONTROL BOX  <--cable--  grid
- *                                    ^
- *                                  cable
- *                                    |
- *                                 battery
+ *   TILES --cable--> CONTROL BOX <--cable-- BATTERY      GRID --cable--> CONTROL BOX
  *
- *  linked    : cables are live, energy packets travel into the control box
- *  unlinking : each cable is cut in turn (spark, plugs pull apart, gap opens)
- *  unlinked  : all three cables stay cut, parts grey out, red marker on each gap
+ *  linked    : cables are live, energy flows into the control box
+ *  unlinking : the tile, battery and grid cables are cut one after another
+ *              (spark, plugs pull apart, a gap opens)
+ *  unlinked  : all three cables stay cut, parts grey out, red marker per gap,
+ *              control box shows the red "shutdown" look
  *
  * Going back from "unlinking" to "linked" (e.g. the unlink failed) plays the
  * cut in reverse, so the cables visibly reconnect.
- * Drag to orbit 360 degrees, same as the tile scene.
- *
- * World coordinates used by the layout code: x = right, y = toward the
- * camera (front), z = up. They are mapped to three.js as (x, z, y).
  */
 
 export type LinkState = "linked" | "unlinking" | "unlinked";
@@ -40,95 +33,220 @@ type Props = {
   restarting?: boolean;
 };
 
-/* ------------------------------------------------------------------ */
-/* tunables (same values as the tile scene unless noted)               */
-/* ------------------------------------------------------------------ */
-
-const SHADOWS = true; // set false on very old phones
-const FOV = 30;
-const SCENE_ASPECT = 1.5; // width / height of the card
-const AMBIENT = 0.92;
-const SUN = 0.85;
-const ORBIT_SPEED = 0.012;
-const ORBIT_DAMPING = 14;
-const ORBIT_FRICTION = 0.94;
-const MAX_SPIN = 14;
-const LABEL_MIN_INTERVAL_MS = 32;
-
-const CUT_SECONDS = 1.5; // time for all three cables to be cut
-const RELINK_SECONDS = 0.9; // time to reconnect when the unlink fails
-const PULSE_EVERY_MS = 2800; // how often an energy packet is sent while linked
-const PULSE_MS = 1500;
+const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+const AnimatedPolygon = Animated.createAnimatedComponent(Polygon);
 
 const BRAND_ORANGE = "#F5A220";
 const GRID_GREEN = "#22C55E";
 const SHUTDOWN_RED = "#EF4444";
 const IDLE_GREY = "#94A3B8";
 const SPARK = "#FDE047";
-
+const VB_W = 340;
+const VB_H = 206;
+const PAD = 8;
 const SLAB_H = 0.2;
 const TILE_H = 0.07;
 const MARGIN = 0.16;
 const PAD_M = 0.25;
-const CABLE_Z = 0.02;
-const CABLE_T = 0.05;
-const CABLE_W = 0.07;
-
-const START_VIEW = { yaw: 0.5, pitch: 0.82 };
-
-type V3 = [number, number, number];
-type V2 = [number, number];
+const VIEW_Z = 1.087; // camera vector (1, 1, VIEW_Z) for our iso projection
+const CABLE_Z = 0.06;
+const CUT_MS = 1400;
+const RELINK_MS = 800;
+const PULSE_EVERY_MS = 3200;
 
 // heat values for the 8 triangular tiles (same colour scale as the heatmap)
 const TILE_TRAFFIC = [0.82, 0.4, 0.62, 0.95, 0.3, 0.7, 0.52, 0.88];
 
+type V3 = [number, number, number];
+type V2 = [number, number];
+
 /* ------------------------------------------------------------------ */
-/* helpers                                                             */
+/* colour + lighting helpers (same as the tile scene)                  */
 /* ------------------------------------------------------------------ */
 
-function parseColor(c: string): [number, number, number] | null {
+function parseColor(c: string): [number, number, number, number] | null {
   const hex = c.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
   if (hex) {
     let h = hex[1];
-    if (h.length === 3) h = h.split("").map((ch) => ch + ch).join("");
+    if (h.length === 3) {
+      h = h
+        .split("")
+        .map((ch) => ch + ch)
+        .join("");
+    }
     return [
       parseInt(h.slice(0, 2), 16),
       parseInt(h.slice(2, 4), 16),
       parseInt(h.slice(4, 6), 16),
+      1,
     ];
   }
-  const m = c.match(/^rgba?\(\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*[, ]\s*([\d.]+)/i);
-  if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+  const m = c.match(
+    /^rgba?\(\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*[, ]\s*([\d.]+)\s*(?:[,/]\s*([\d.]+)\s*)?\)$/i,
+  );
+  if (m) {
+    return [
+      Number(m[1]),
+      Number(m[2]),
+      Number(m[3]),
+      m[4] === undefined ? 1 : Number(m[4]),
+    ];
+  }
   return null;
 }
-const h2 = (n: number) =>
-  Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
-function toHex(c: string, fallback = BRAND_ORANGE): string {
+
+const darkenCache = new Map<string, string | null>();
+function darken(c: string, k: number): string | null {
+  const key = `${c}|${k.toFixed(2)}`;
+  const hit = darkenCache.get(key);
+  if (hit !== undefined) return hit;
   const p = parseColor(c);
-  return p ? `#${h2(p[0])}${h2(p[1])}${h2(p[2])}` : fallback;
+  const out = p
+    ? `rgba(${Math.round(p[0] * k)},${Math.round(p[1] * k)},${Math.round(
+        p[2] * k,
+      )},${p[3]})`
+    : null;
+  darkenCache.set(key, out);
+  return out;
+}
+
+/** colour fading from `a` to `b` */
+function mixColor(a: string, b: string, t: number): string {
+  const A = parseColor(a);
+  const B = parseColor(b);
+  if (!A || !B) return a;
+  return `rgb(${Math.round(A[0] + (B[0] - A[0]) * t)},${Math.round(
+    A[1] + (B[1] - A[1]) * t,
+  )},${Math.round(A[2] + (B[2] - A[2]) * t)})`;
 }
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 const ramp = (v: number, a: number, b: number) => clamp01((v - a) / (b - a));
-const smooth = (t: number) => t * t * (3 - 2 * t);
 
 /** progress of one cable: cuts are staggered so they happen one after another */
-const cableProgress = (p: number, delay: number) =>
-  smooth(clamp01((p - delay) / (1 - 0.28)));
+const cableProgress = (p: number, delay: number) => {
+  const t = clamp01((p - delay) / (1 - 0.28));
+  return t * t * (3 - 2 * t);
+};
+
+const LIGHT: V3 = (() => {
+  const v: V3 = [0.35, -0.6, 0.72];
+  const l = Math.hypot(...v);
+  return [v[0] / l, v[1] / l, v[2] / l];
+})();
+const TOP_SHADE = 0.58 + 0.42 * LIGHT[2];
+
+function shadeK(n: V3): number {
+  const lam = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+  return Math.min(1, (0.58 + 0.42 * lam) / TOP_SHADE);
+}
+
+/* ------------------------------------------------------------------ */
+/* tiny 3D scene graph (same as the tile scene)                        */
+/* ------------------------------------------------------------------ */
+
+type Face = {
+  key: string;
+  pts: V3[];
+  n: V3;
+  fill: string;
+  stroke?: string;
+  sw?: number;
+  noShade?: boolean;
+  doubleSided?: boolean;
+  fillOpacity?: number;
+  dash?: string;
+  anim?: any;
+};
+type LineItem = { a: V3; b: V3; stroke: string; w: number; opacity?: number };
+type Sprite = {
+  p: V3;
+  r: number;
+  minPx?: number;
+  fill: string;
+  opacity?: number;
+};
+type Part = {
+  id: string;
+  center: V3;
+  order?: number;
+  faces: Face[];
+  lines?: LineItem[];
+  sprites?: Sprite[];
+};
+type Group = { id: string; center: V3; layer: number; parts: Part[] };
+
+function boxFaces(
+  id: string,
+  x: number,
+  y: number,
+  z: number,
+  w: number,
+  d: number,
+  h: number,
+  color: (n: V3) => string,
+  extra?: Partial<Face>,
+): Face[] {
+  const x1 = x + w;
+  const y1 = y + d;
+  const z1 = z + h;
+  const defs: { k: string; n: V3; pts: V3[] }[] = [
+    { k: "t", n: [0, 0, 1], pts: [[x, y, z1], [x1, y, z1], [x1, y1, z1], [x, y1, z1]] },
+    { k: "px", n: [1, 0, 0], pts: [[x1, y, z], [x1, y1, z], [x1, y1, z1], [x1, y, z1]] },
+    { k: "nx", n: [-1, 0, 0], pts: [[x, y, z], [x, y1, z], [x, y1, z1], [x, y, z1]] },
+    { k: "py", n: [0, 1, 0], pts: [[x, y1, z], [x1, y1, z], [x1, y1, z1], [x, y1, z1]] },
+    { k: "ny", n: [0, -1, 0], pts: [[x, y, z], [x1, y, z], [x1, y, z1], [x, y, z1]] },
+  ];
+  return defs.map((f) => ({
+    key: id + f.k,
+    pts: f.pts,
+    n: f.n,
+    fill: color(f.n),
+    ...extra,
+  }));
+}
 
 function cellRC(k: number, rows: number) {
   const box = Math.floor(k / 2);
   return { col: Math.floor(box / rows), row: box % rows, half: k % 2 };
 }
 
-/* shared, mutable animation state: written by React, read inside useFrame */
-type Sim = {
-  p: number; // 0 = linked .. 1 = fully cut
-  target: number;
-  flowing: boolean;
-  restarting: boolean;
-  online: boolean;
-  burst: number; // start time of the current energy packet
+/* ------------------------------------------------------------------ */
+/* cables: floor paths that get split at a cut point                   */
+/* ------------------------------------------------------------------ */
+
+const polyLen = (path: V2[]) => {
+  let total = 0;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    total += Math.hypot(path[i + 1][0] - path[i][0], path[i + 1][1] - path[i][1]);
+  }
+  return total;
+};
+
+/** part of the path between two arc lengths */
+function slicePath(path: V2[], s0: number, s1: number): V2[] {
+  const out: V2[] = [];
+  let acc = 0;
+  for (let i = 0; i < path.length - 1; i += 1) {
+    const [ax, ay] = path[i];
+    const [bx, by] = path[i + 1];
+    const len = Math.hypot(bx - ax, by - ay);
+    const a = Math.max(s0, acc);
+    const b = Math.min(s1, acc + len);
+    if (b > a) {
+      const ta = (a - acc) / len;
+      const tb = (b - acc) / len;
+      if (out.length === 0) out.push([ax + (bx - ax) * ta, ay + (by - ay) * ta]);
+      out.push([ax + (bx - ax) * tb, ay + (by - ay) * tb]);
+    }
+    acc += len;
+  }
+  return out;
+}
+
+const pointAt = (path: V2[], s: number): V2 => {
+  const part = slicePath(path, 0, Math.max(s, 1e-4));
+  return part[part.length - 1] ?? path[0];
 };
 
 /* ------------------------------------------------------------------ */
@@ -141,835 +259,154 @@ function buildWorld() {
   const cols = Math.ceil(Math.ceil(cells / 2) / rows);
   const X = cols + MARGIN * 2;
   const Y = rows + MARGIN * 2;
+  const yf = Y - 0.7;
+  // same parts as the tile scene, spread out so every cable has room to be cut
+  const ctrl = { x: X + 1.3, y: yf - 0.9, w: 0.75, d: 0.9, h: 2.0 };
+  const bat = { x: ctrl.x + ctrl.w + 1.1, y: yf - 0.8, w: 0.9, d: 0.8, h: 0.9 };
+  const grid = { x: bat.x + bat.w + 1.0, y: yf - 0.7, w: 0.7, d: 0.7, h: 1.2 };
+  const backW = grid.x + grid.w;
+  const backPad = { x0: -PAD_M, y0: -PAD_M, x1: backW + PAD_M, y1: Y + PAD_M };
 
-  const ctrl = { x: X + 1.6, y: 0.6, w: 0.75, d: 0.9, h: 2.0 };
-  const midX = ctrl.x + ctrl.w / 2;
-  const midY = ctrl.y + ctrl.d / 2;
-  const grid = { x: ctrl.x + ctrl.w + 1.6, y: midY - 0.35, w: 0.7, d: 0.7, h: 1.2 };
-  const bat = { x: midX - 0.45, y: ctrl.y + ctrl.d + 2.2, w: 0.9, d: 0.8, h: 0.9 };
-
-  const pad = {
-    x0: -PAD_M,
-    y0: -PAD_M,
-    x1: grid.x + grid.w + PAD_M,
-    y1: bat.y + bat.d + PAD_M,
+  const corners: V3[] = [];
+  const addBox = (x: number, y: number, z: number, w: number, d: number, h: number) => {
+    for (const dx of [0, w])
+      for (const dy of [0, d])
+        for (const dz of [0, h]) corners.push([x + dx, y + dy, z + dz]);
   };
-  const cx = (pad.x0 + pad.x1) / 2;
-  const cy = (pad.y0 + pad.y1) / 2;
-  const R = Math.hypot(pad.x1 - pad.x0, pad.y1 - pad.y0) / 2;
+  addBox(0, 0, 0, X, Y, SLAB_H);
+  addBox(ctrl.x, ctrl.y, 0, ctrl.w, ctrl.d, ctrl.h + 0.45);
+  addBox(bat.x, bat.y, 0, bat.w, bat.d, bat.h + 0.4);
+  addBox(grid.x, grid.y, 0, grid.w, grid.d, grid.h + 1.35);
+  addBox(backPad.x0, backPad.y0, 0, backPad.x1 - backPad.x0, backPad.y1 - backPad.y0, 0);
 
-  const cables = [
-    { key: "tiles", a: [X, midY] as V2, b: [ctrl.x, midY] as V2, live: BRAND_ORANGE, delay: 0, cutAt: 0.5 },
-    { key: "battery", a: [midX, bat.y] as V2, b: [midX, ctrl.y + ctrl.d] as V2, live: BRAND_ORANGE, delay: 0.14, cutAt: 0.7 },
-    { key: "grid", a: [grid.x, midY] as V2, b: [ctrl.x + ctrl.w, midY] as V2, live: GRID_GREEN, delay: 0.28, cutAt: 0.5 },
+  const xs = corners.map((c) => c[0]);
+  const ys = corners.map((c) => c[1]);
+  const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+  const cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+
+  let maxAbsX = 0;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of corners) {
+    const dx = p[0] - cx;
+    const dy = p[1] - cy;
+    const sx = (dx - dy) * 0.866;
+    const sy = (dx + dy) * 0.5 - p[2] * 0.92;
+    maxAbsX = Math.max(maxAbsX, Math.abs(sx));
+    minY = Math.min(minY, sy);
+    maxY = Math.max(maxY, sy);
+  }
+  const availW = VB_W - PAD * 2;
+  const availH = VB_H - PAD * 2 - 6;
+  const U = Math.min(availW / (2 * maxAbsX), availH / (maxY - minY));
+  const sx0 = VB_W / 2;
+  const sy0 = PAD + (availH - (maxY - minY) * U) / 2 - minY * U;
+
+  // three rails in front of the row, nested so none of them cross
+  const midX = ctrl.x + ctrl.w / 2;
+  const bx = bat.x + bat.w / 2;
+  const gx = grid.x + grid.w / 2;
+  const cables: {
+    key: string;
+    path: V2[];
+    live: string;
+    delay: number;
+    cutAt: number;
+  }[] = [
+    {
+      key: "tiles",
+      path: [[X, yf + 0.2], [ctrl.x + 0.19, yf + 0.2], [ctrl.x + 0.19, yf]],
+      live: BRAND_ORANGE,
+      delay: 0,
+      cutAt: 0.35,
+    },
+    {
+      key: "battery",
+      path: [[bx, yf], [bx, yf + 0.2], [ctrl.x + 0.56, yf + 0.2], [ctrl.x + 0.56, yf]],
+      live: BRAND_ORANGE,
+      delay: 0.14,
+      cutAt: 0.4,
+    },
+    {
+      key: "grid",
+      path: [[gx, yf], [gx, yf + 0.5], [midX, yf + 0.5], [midX, yf]],
+      live: GRID_GREEN,
+      delay: 0.28,
+      cutAt: 0.27,
+    },
   ];
 
-  return { cells, rows, X, Y, ctrl, bat, grid, midX, midY, pad, cx, cy, R, cables };
+  return { rows, X, Y, yf, ctrl, bat, grid, backPad, cx, cy, U, sx0, sy0, midX, bx, gx, cables };
 }
-type World = ReturnType<typeof buildWorld>;
 const WORLD = buildWorld();
 
 /* ------------------------------------------------------------------ */
-/* primitives (identical to the tile scene)                            */
+/* energy particle (same as the tile scene)                            */
 /* ------------------------------------------------------------------ */
 
-type BoxProps = {
-  p: V3; // world x, y(front), z(up) of the MIN corner
-  s: V3; // world width(x), depth(y), height(z)
-  color: string;
-  opacity?: number;
-  basic?: boolean; // unlit
-  cast?: boolean;
-  receive?: boolean;
-  roughness?: number;
-};
-
-const UNIT_BOX = new THREE.BoxGeometry(1, 1, 1);
-const MATERIALS = new Map<string, THREE.Material>();
-const UNIT_EDGES = new THREE.EdgesGeometry(UNIT_BOX);
-const EDGE_MATERIAL = new THREE.LineBasicMaterial({ color: "#0A2A4A", transparent: true, opacity: 0.2 });
-const TILE_EDGE_MATERIAL = new THREE.LineBasicMaterial({ color: "#FFFFFF", transparent: true, opacity: 0.5 });
-const noRaycast = () => null;
-
-function getBoxMaterial(o: {
-  color: string;
-  opacity: number;
-  basic?: boolean;
-  roughness: number;
-}): THREE.Material {
-  const key = `${o.basic ? "b" : "s"}|${o.color}|${o.opacity}|${o.roughness}`;
-  let m = MATERIALS.get(key);
-  if (!m) {
-    const transparent = o.opacity < 1;
-    m = o.basic
-      ? new THREE.MeshBasicMaterial({ color: o.color, transparent, opacity: o.opacity, depthWrite: !transparent })
-      : new THREE.MeshStandardMaterial({
-          color: o.color,
-          roughness: o.roughness,
-          metalness: 0.05,
-          transparent,
-          opacity: o.opacity,
-          depthWrite: !transparent,
-        });
-    MATERIALS.set(key, m);
-  }
-  return m;
-}
-
-function sameBoxProps(a: BoxProps, b: BoxProps) {
-  return (
-    a.p[0] === b.p[0] && a.p[1] === b.p[1] && a.p[2] === b.p[2] &&
-    a.s[0] === b.s[0] && a.s[1] === b.s[1] && a.s[2] === b.s[2] &&
-    a.color === b.color && a.opacity === b.opacity && a.basic === b.basic &&
-    a.cast === b.cast && a.receive === b.receive && a.roughness === b.roughness
-  );
-}
-
-const Box = React.memo(function Box({
-  p,
-  s,
+function FlowParticle({
+  points,
+  delay,
+  duration,
   color,
-  opacity = 1,
-  basic,
-  cast = true,
-  receive = true,
-  roughness = 0.75,
-}: BoxProps) {
-  const material = getBoxMaterial({ color, opacity, basic, roughness });
-  return (
-    <mesh
-      geometry={UNIT_BOX}
-      material={material}
-      position={[p[0] + s[0] / 2, p[2] + s[2] / 2, p[1] + s[1] / 2]}
-      scale={[s[0], s[2], s[1]]}
-      castShadow={SHADOWS && cast && opacity >= 1}
-      receiveShadow={SHADOWS && receive && opacity >= 1}
-    >
-      {opacity >= 1 && !basic && Math.min(s[0], s[1], s[2]) >= 0.05 && (
-        <lineSegments geometry={UNIT_EDGES} material={EDGE_MATERIAL} raycast={noRaycast} />
-      )}
-    </mesh>
-  );
-}, sameBoxProps);
-
-/** a colour that fades from `live` to `idle` as its cable gets cut */
-function useLerpColor(
-  ref: React.RefObject<any>,
-  live: string,
-  idle: string,
-  sim: Sim,
-  delay: number,
-  emissive = false,
-) {
-  const liveC = useMemo(() => new THREE.Color(live), [live]);
-  const idleC = useMemo(() => new THREE.Color(idle), [idle]);
-  useFrame(() => {
-    const m = ref.current;
-    if (!m) return;
-    m.color.copy(liveC).lerp(idleC, cableProgress(sim.p, delay));
-    if (emissive && m.emissive) m.emissive.copy(m.color);
-  });
-}
-
-/** box whose colour follows a cable (unlit by default, like the tile scene's accents) */
-function LiveBox({
-  p,
-  s,
-  live,
-  idle = IDLE_GREY,
-  delay,
-  sim,
+  onArrive,
 }: {
-  p: V3;
-  s: V3;
-  live: string;
-  idle?: string;
+  points: V2[];
   delay: number;
-  sim: Sim;
+  duration: number;
+  color: string;
+  onArrive: () => void;
 }) {
-  const mat = useRef<THREE.MeshBasicMaterial>(null);
-  useLerpColor(mat, live, idle, sim, delay);
-  return (
-    <mesh
-      geometry={UNIT_BOX}
-      position={[p[0] + s[0] / 2, p[2] + s[2] / 2, p[1] + s[1] / 2]}
-      scale={[s[0], s[2], s[1]]}
-    >
-      <meshBasicMaterial ref={mat} color={live} />
-    </mesh>
-  );
-}
+  const t = useRef(new Animated.Value(0)).current;
 
-function LiveSphere({
-  position,
-  r,
-  live,
-  delay,
-  sim,
-}: {
-  position: V3;
-  r: number;
-  live: string;
-  delay: number;
-  sim: Sim;
-}) {
-  const mat = useRef<THREE.MeshBasicMaterial>(null);
-  useLerpColor(mat, live, IDLE_GREY, sim, delay);
-  return (
-    <mesh position={position}>
-      <sphereGeometry args={[r, 10, 10]} />
-      <meshBasicMaterial ref={mat} color={live} />
-    </mesh>
-  );
-}
-
-function DashedPad({ rect, color }: { rect: { x0: number; y0: number; x1: number; y1: number }; color: string }) {
-  const obj = useMemo(() => {
-    const pts = [
-      new THREE.Vector3(rect.x0, 0.01, rect.y0),
-      new THREE.Vector3(rect.x1, 0.01, rect.y0),
-      new THREE.Vector3(rect.x1, 0.01, rect.y1),
-      new THREE.Vector3(rect.x0, 0.01, rect.y1),
-    ];
-    const g = new THREE.BufferGeometry().setFromPoints(pts);
-    const m = new THREE.LineDashedMaterial({ color, dashSize: 0.12, gapSize: 0.1, transparent: true, opacity: 0.6 });
-    const l = new THREE.LineLoop(g, m);
-    l.computeLineDistances();
-    return l;
-  }, [rect.x0, rect.y0, rect.x1, rect.y1, color]);
-  return (
-    <>
-      <primitive object={obj} />
-      <Box
-        p={[rect.x0, rect.y0, 0.002]}
-        s={[rect.x1 - rect.x0, rect.y1 - rect.y0, 0.004]}
-        color={color}
-        opacity={0.07}
-        basic
-        cast={false}
-        receive={false}
-      />
-    </>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* tiles                                                               */
-/* ------------------------------------------------------------------ */
-
-function TileTri({ k, rows, traffic, sim }: { k: number; rows: number; traffic: number; sim: Sim }) {
-  const { col, row, half } = cellRC(k, rows);
-  const geometry = useMemo(() => {
-    const bx = MARGIN + col;
-    const by = MARGIN + row;
-    const base: V2[] =
-      half === 0
-        ? [[bx, by], [bx + 1, by], [bx, by + 1]]
-        : [[bx + 1, by], [bx + 1, by + 1], [bx, by + 1]];
-    const cx0 = (base[0][0] + base[1][0] + base[2][0]) / 3;
-    const cy0 = (base[0][1] + base[1][1] + base[2][1]) / 3;
-    const tri = base.map(([x, y]) => [cx0 + (x - cx0) * 0.92, cy0 + (y - cy0) * 0.92]);
-    const shape = new THREE.Shape();
-    shape.moveTo(tri[0][0], -tri[0][1]);
-    shape.lineTo(tri[1][0], -tri[1][1]);
-    shape.lineTo(tri[2][0], -tri[2][1]);
-    shape.closePath();
-    const g = new THREE.ExtrudeGeometry(shape, { depth: TILE_H, bevelEnabled: false });
-    g.rotateX(-Math.PI / 2);
-    return g;
-  }, [col, row, half]);
-  useEffect(() => () => geometry.dispose(), [geometry]);
-  const outline = useMemo(() => new THREE.EdgesGeometry(geometry, 30), [geometry]);
-  useEffect(() => () => outline.dispose(), [outline]);
-
-  const color = useMemo(() => toHex(getHeatmapTileColor(traffic)), [traffic]);
-  const mat = useRef<THREE.MeshStandardMaterial>(null);
-  useLerpColor(mat, color, IDLE_GREY, sim, 0, true);
-
-  return (
-    <mesh geometry={geometry} position={[0, SLAB_H, 0]} castShadow={SHADOWS} receiveShadow={SHADOWS}>
-      <meshStandardMaterial
-        ref={mat}
-        color={color}
-        roughness={0.38}
-        metalness={0.12}
-        side={THREE.DoubleSide}
-        emissive={color}
-        emissiveIntensity={0.14}
-      />
-      <lineSegments geometry={outline} material={TILE_EDGE_MATERIAL} raycast={noRaycast} />
-    </mesh>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* equipment (same parts as the tile scene)                            */
-/* ------------------------------------------------------------------ */
-
-function ControlBox({ w, sim }: { w: World; sim: Sim }) {
-  const { ctrl } = w;
-  const yf = ctrl.y + ctrl.d;
-  const fz = 0.012;
-  const bar = useRef<THREE.MeshBasicMaterial>(null);
-  const led = useRef<THREE.MeshStandardMaterial>(null);
-  const redLed = useRef<THREE.MeshStandardMaterial>(null);
-  const barLive = useMemo(() => new THREE.Color(BRAND_ORANGE), []);
-  const barIdle = useMemo(() => new THREE.Color("#475569"), []);
-  const ledLive = useMemo(() => new THREE.Color("#38BDF8"), []);
-  const ledIdle = useMemo(() => new THREE.Color("#475569"), []);
-  const redOff = useMemo(() => new THREE.Color("#3A4150"), []);
-  const redOn = useMemo(() => new THREE.Color(SHUTDOWN_RED), []);
-
-  useFrame(() => {
-    const t = ramp(sim.p, 0.2, 1);
-    if (bar.current) bar.current.color.copy(barLive).lerp(barIdle, t);
-    if (led.current) {
-      led.current.color.copy(ledLive).lerp(ledIdle, t);
-      led.current.emissive.copy(led.current.color);
-      // the blue lamp blinks while the hub restarts
-      const blink = sim.restarting ? 0.2 + 0.8 * (0.5 + 0.5 * Math.sin(performance.now() / 120)) : 1;
-      led.current.emissiveIntensity = (0.3 + 0.9 * (1 - t)) * blink;
-    }
-    if (redLed.current) {
-      redLed.current.color.copy(redOff).lerp(redOn, t);
-      redLed.current.emissive.copy(redLed.current.color);
-      redLed.current.emissiveIntensity = t * 1.6;
-    }
-  });
-
-  const front = (x0: number, x1: number, z0: number, z1: number, color: string, extra?: Partial<BoxProps>) => (
-    <Box p={[x0, yf, z0]} s={[x1 - x0, fz, z1 - z0]} color={color} cast={false} {...extra} />
-  );
-  return (
-    <group>
-      <Box p={[ctrl.x, ctrl.y, 0]} s={[ctrl.w, ctrl.d, ctrl.h]} color="#E3E6EC" />
-      {front(ctrl.x + 0.1, ctrl.x + ctrl.w - 0.1, 0.15, ctrl.h - 0.15, "#D3D7DF")}
-      {front(ctrl.x + 0.17, ctrl.x + ctrl.w - 0.17, ctrl.h - 0.75, ctrl.h - 0.5, "#1F2430")}
-      <mesh
-        geometry={UNIT_BOX}
-        position={[ctrl.x + 0.22 + (ctrl.w - 0.52) / 2, ctrl.h - 0.625, yf + 0.006]}
-        scale={[ctrl.w - 0.52, 0.09, 0.012]}
-      >
-        <meshBasicMaterial ref={bar} color={BRAND_ORANGE} />
-      </mesh>
-      <mesh position={[ctrl.x + 0.22, ctrl.h - 0.95, yf + 0.015]}>
-        <boxGeometry args={[0.1, 0.1, 0.02]} />
-        <meshStandardMaterial ref={led} color="#38BDF8" emissive="#38BDF8" emissiveIntensity={0.3} />
-      </mesh>
-      <mesh position={[ctrl.x + 0.22, ctrl.h - 1.12, yf + 0.015]}>
-        <boxGeometry args={[0.1, 0.1, 0.02]} />
-        <meshStandardMaterial ref={redLed} color="#3A4150" emissive="#3A4150" emissiveIntensity={0} />
-      </mesh>
-      {front(ctrl.x + ctrl.w - 0.22, ctrl.x + ctrl.w - 0.18, ctrl.h * 0.3, ctrl.h * 0.42, "#8A93A3")}
-    </group>
-  );
-}
-
-function Battery({ w, sim }: { w: World; sim: Sim }) {
-  const { bat } = w;
-  const yf = bat.y + bat.d;
-  const sx0 = bat.x + 0.12;
-  const sx1 = bat.x + bat.w - 0.12;
-  const segW = (sx1 - sx0) / 5;
-  const filled = 4;
-  return (
-    <group>
-      <Box p={[bat.x, bat.y, 0]} s={[bat.w, bat.d, bat.h]} color="#E3E6EC" />
-      <Box p={[sx0, yf, 0.22]} s={[sx1 - sx0, 0.012, bat.h - 0.44]} color="#1F2430" cast={false} />
-      {Array.from({ length: 5 }, (_, i) =>
-        i < filled ? (
-          <LiveBox
-            key={i}
-            p={[sx0 + i * segW + 0.03, yf + 0.005, 0.27]}
-            s={[segW - 0.06, 0.012, bat.h - 0.54]}
-            live={BRAND_ORANGE}
-            delay={0.14}
-            sim={sim}
-          />
-        ) : (
-          <Box
-            key={i}
-            p={[sx0 + i * segW + 0.03, yf + 0.005, 0.27]}
-            s={[segW - 0.06, 0.012, bat.h - 0.54]}
-            color="#3A4150"
-            basic
-            cast={false}
-          />
-        ),
-      )}
-    </group>
-  );
-}
-
-function GridUnit({ w, sim }: { w: World; sim: Sim }) {
-  const { grid } = w;
-  const yf = grid.y + grid.d;
-  const px = grid.x + grid.w / 2;
-  const py = grid.y + grid.d / 2;
-  const top = grid.h;
-  const fz = 0.012;
-  const glow = useRef<THREE.MeshBasicMaterial>(null);
-  useFrame(() => {
-    if (glow.current) glow.current.opacity = 0.1 * (1 - cableProgress(sim.p, 0.28));
-  });
-  const d = 0.28;
-  return (
-    <group>
-      <Box p={[grid.x, grid.y, 0]} s={[grid.w, grid.d, grid.h]} color="#CBD5E1" />
-      <LiveBox p={[grid.x, yf, grid.h - 0.28]} s={[grid.w, fz, 0.2]} live={GRID_GREEN} delay={d} sim={sim} />
-      <Box p={[grid.x + 0.12, yf, 0.2]} s={[grid.w - 0.24, fz, grid.h - 0.6]} color="#1F2430" cast={false} />
-      <LiveBox p={[grid.x + 0.2, yf + 0.005, grid.h - 0.62]} s={[0.1, fz, 0.1]} live={GRID_GREEN} delay={d} sim={sim} />
-      <LiveBox p={[grid.x + 0.2, yf + 0.005, 0.3]} s={[grid.w - 0.4, fz, 0.08]} live={GRID_GREEN} delay={d} sim={sim} />
-      {/* pylon */}
-      <Box p={[px - 0.02, py - 0.02, top]} s={[0.04, 0.04, 0.9]} color="#64748B" />
-      <Box p={[px - 0.3, py - 0.015, top + 0.68]} s={[0.6, 0.03, 0.03]} color="#64748B" />
-      <Box p={[px - 0.22, py - 0.015, top + 0.43]} s={[0.44, 0.03, 0.03]} color="#64748B" />
-      {[-0.3, 0.3].map((dx) => (
-        <LiveSphere key={dx} position={[px + dx, top + 0.6, py]} r={0.05} live={GRID_GREEN} delay={d} sim={sim} />
-      ))}
-      <LiveSphere position={[px, top + 0.92, py]} r={0.05} live={GRID_GREEN} delay={d} sim={sim} />
-      <mesh position={[px, grid.h / 2, py]}>
-        <sphereGeometry args={[0.8, 16, 16]} />
-        <meshBasicMaterial ref={glow} color={GRID_GREEN} transparent opacity={0.1} depthWrite={false} />
-      </mesh>
-    </group>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* the cable that gets cut                                             */
-/* ------------------------------------------------------------------ */
-
-const SPARK_DIRS: V3[] = Array.from({ length: 9 }, (_, k) => {
-  const a = (k / 9) * Math.PI * 2 + 0.3;
-  return [Math.cos(a), 0.5 + 0.5 * Math.abs(Math.sin(k * 1.9)), Math.sin(a)];
-});
-
-function CutCable({
-  a,
-  b,
-  live,
-  delay,
-  cutAt,
-  sim,
-}: {
-  a: V2;
-  b: V2;
-  live: string;
-  delay: number;
-  cutAt: number;
-  sim: Sim;
-}) {
-  const L = Math.hypot(b[0] - a[0], b[1] - a[1]);
-  const dx = (b[0] - a[0]) / L;
-  const dy = (b[1] - a[1]) / L;
-  const horizontal = Math.abs(dx) > 0.5;
-  const gapMax = Math.min(0.9, L * 0.45);
-
-  const liveC = useMemo(() => new THREE.Color(live), [live]);
-  const idleC = useMemo(() => new THREE.Color(IDLE_GREY), []);
-  const wireMat = useMemo(() => new THREE.MeshBasicMaterial({ color: live, transparent: true }), [live]);
-  const ghostMat = useMemo(
-    () => new THREE.MeshBasicMaterial({ color: IDLE_GREY, transparent: true, opacity: 0, depthWrite: false }),
-    [],
-  );
-  useEffect(
-    () => () => {
-      wireMat.dispose();
-      ghostMat.dispose();
-    },
-    [wireMat, ghostMat],
-  );
-
-  const half1 = useRef<THREE.Mesh>(null);
-  const half2 = useRef<THREE.Mesh>(null);
-  const ghost = useRef<THREE.Mesh>(null);
-  const plug1 = useRef<THREE.Mesh>(null);
-  const plug2 = useRef<THREE.Mesh>(null);
-  const sparks = useRef<THREE.Group>(null);
-  const sparkMat = useRef<THREE.MeshBasicMaterial>(null);
-  const flash = useRef<THREE.Mesh>(null);
-  const flashMat = useRef<THREE.MeshBasicMaterial>(null);
-  const marker = useRef<THREE.Group>(null);
-  const dots = useRef<(THREE.Mesh | null)[]>([]);
-
-  const at = (s: number): [number, number] => [a[0] + dx * s, a[1] + dy * s];
-
-  useFrame(({ camera }) => {
-    const lp = cableProgress(sim.p, delay);
-    const s = L * cutAt;
-    const gap = gapMax * lp;
-    const e1 = s - gap / 2;
-    const e2 = s + gap / 2;
-
-    const place = (m: THREE.Mesh | null, s0: number, s1: number, h = CABLE_T, w = CABLE_W) => {
-      if (!m) return;
-      const len = s1 - s0;
-      if (len < 0.002) {
-        m.visible = false;
-        return;
-      }
-      const [px, py] = at((s0 + s1) / 2);
-      m.visible = true;
-      m.position.set(px, CABLE_Z + h / 2, py);
-      m.scale.set(horizontal ? len : w, h, horizontal ? w : len);
-    };
-    place(half1.current, 0, e1);
-    place(half2.current, e2, L);
-    place(ghost.current, e1, e2, 0.02, CABLE_W);
-
-    // plugs on both cut ends (they overlap into one coupling while linked)
-    [[plug1.current, e1], [plug2.current, e2]].forEach(([m, e]) => {
-      const mesh = m as THREE.Mesh | null;
-      if (!mesh) return;
-      const [px, py] = at(e as number);
-      mesh.position.set(px, CABLE_Z + 0.06, py);
-      mesh.scale.set(horizontal ? 0.16 : 0.12, 0.12, horizontal ? 0.12 : 0.16);
-    });
-
-    wireMat.color.copy(liveC).lerp(idleC, lp);
-    wireMat.opacity = (sim.online || sim.target === 1 ? 1 : 0.55) * (1 - 0.35 * lp);
-    ghostMat.opacity = 0.35 * ramp(lp, 0.3, 0.7);
-
-    // spark burst while the cable is being cut
-    const burstT = Math.sin(Math.PI * ramp(lp, 0, 0.5));
-    const [mx, my] = at(s);
-    if (sparks.current) {
-      sparks.current.visible = burstT > 0.02;
-      sparks.current.position.set(mx, 0.14, my);
-      const r = 0.06 + 0.4 * burstT;
-      sparks.current.children.forEach((c, i) => {
-        c.position.set(SPARK_DIRS[i][0] * r, SPARK_DIRS[i][1] * r, SPARK_DIRS[i][2] * r);
-      });
-      if (sparkMat.current) sparkMat.current.opacity = burstT;
-    }
-    if (flash.current && flashMat.current) {
-      flash.current.visible = burstT > 0.02;
-      flash.current.position.set(mx, 0.14, my);
-      flash.current.scale.setScalar(0.6 + burstT);
-      flashMat.current.opacity = 0.5 * burstT;
-    }
-
-    // broken-link marker: faces the camera, pops in once the cable is cut
-    if (marker.current) {
-      const k = ramp(lp, 0.8, 1);
-      marker.current.visible = k > 0.02;
-      marker.current.position.set(mx, 0.62, my);
-      marker.current.quaternion.copy(camera.quaternion);
-      marker.current.scale.setScalar(0.4 + 0.6 * k);
-    }
-
-    // energy packet travelling into the control box
-    const since = performance.now() - sim.burst;
-    dots.current.forEach((m, i) => {
-      if (!m) return;
-      const t = (since - i * 160) / 1100;
-      if (!sim.flowing || lp > 0.001 || t <= 0 || t >= 1) {
-        m.visible = false;
-        return;
-      }
-      const e = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-      const [px, py] = at(L * e);
-      m.visible = true;
-      m.position.set(px, 0.12, py);
-    });
-  });
-
-  return (
-    <group>
-      <mesh ref={half1} geometry={UNIT_BOX} material={wireMat} raycast={noRaycast} />
-      <mesh ref={half2} geometry={UNIT_BOX} material={wireMat} raycast={noRaycast} />
-      <mesh ref={ghost} geometry={UNIT_BOX} material={ghostMat} raycast={noRaycast} />
-      {[plug1, plug2].map((r, i) => (
-        <mesh key={i} ref={r} geometry={UNIT_BOX} castShadow={SHADOWS} raycast={noRaycast}>
-          <meshStandardMaterial color="#CBD5E1" roughness={0.4} metalness={0.4} />
-        </mesh>
-      ))}
-
-      <group ref={sparks} visible={false}>
-        {SPARK_DIRS.map((_, i) => (
-          <mesh key={i}>
-            <sphereGeometry args={[0.035, 8, 8]} />
-            <meshBasicMaterial
-              ref={i === 0 ? sparkMat : undefined}
-              color={SPARK}
-              transparent
-              depthWrite={false}
-            />
-          </mesh>
-        ))}
-      </group>
-      <mesh ref={flash} visible={false}>
-        <sphereGeometry args={[0.18, 12, 12]} />
-        <meshBasicMaterial ref={flashMat} color={SPARK} transparent opacity={0} depthWrite={false} />
-      </mesh>
-
-      <group ref={marker} visible={false} renderOrder={10}>
-        <mesh renderOrder={10}>
-          <circleGeometry args={[0.15, 20]} />
-          <meshBasicMaterial color={SHUTDOWN_RED} depthTest={false} />
-        </mesh>
-        {[Math.PI / 4, -Math.PI / 4].map((rot) => (
-          <mesh key={rot} rotation={[0, 0, rot]} position={[0, 0, 0.002]} renderOrder={11}>
-            <planeGeometry args={[0.2, 0.038]} />
-            <meshBasicMaterial color="#FFFFFF" depthTest={false} />
-          </mesh>
-        ))}
-      </group>
-
-      {[0, 1].map((i) => (
-        <mesh key={i} ref={(m) => { dots.current[i] = m; }} visible={false}>
-          <sphereGeometry args={[0.07, 12, 12]} />
-          <meshBasicMaterial color="#FFE2A8" />
-          <mesh>
-            <sphereGeometry args={[0.15, 12, 12]} />
-            <meshBasicMaterial color={live} transparent opacity={0.35} depthWrite={false} />
-          </mesh>
-        </mesh>
-      ))}
-    </group>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* animation driver (the only thing that decides when to render)       */
-/* ------------------------------------------------------------------ */
-
-function Driver({ sim }: { sim: Sim }) {
-  const { invalidate } = useThree();
-
-  // a new energy packet every few seconds while the hub is linked and online
   useEffect(() => {
-    const fire = () => {
-      if (sim.flowing) {
-        sim.burst = performance.now();
-        invalidate();
-      }
-    };
-    fire();
-    const id = setInterval(fire, PULSE_EVERY_MS);
-    return () => clearInterval(id);
-  }, [sim, invalidate]);
+    const anim = Animated.sequence([
+      Animated.delay(delay),
+      Animated.timing(t, {
+        toValue: 1,
+        duration,
+        easing: Easing.inOut(Easing.quad),
+        useNativeDriver: false,
+      }),
+    ]);
+    anim.start(({ finished }) => {
+      if (finished) onArrive();
+    });
+    return () => anim.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  useFrame((_, rawDt) => {
-    const dt = Math.min(rawDt, 0.05);
-    if (sim.p !== sim.target) {
-      const up = sim.target > sim.p;
-      const step = dt / (up ? CUT_SECONDS : RELINK_SECONDS);
-      sim.p = up ? Math.min(sim.target, sim.p + step) : Math.max(sim.target, sim.p - step);
-    }
-    const bursting = performance.now() - sim.burst < PULSE_MS;
-    if (sim.p !== sim.target || sim.restarting || (sim.flowing && bursting)) invalidate();
-  });
-  return null;
-}
+  const clean: V2[] = [];
+  for (const p of points) {
+    const last = clean[clean.length - 1];
+    if (!last || Math.hypot(p[0] - last[0], p[1] - last[1]) > 0.5) clean.push(p);
+  }
+  if (clean.length < 2) return null;
 
-/* ------------------------------------------------------------------ */
-/* camera + labels (same as the tile scene)                            */
-/* ------------------------------------------------------------------ */
-
-type ViewState = {
-  yaw: number;
-  pitch: number;
-  tYaw: number;
-  tPitch: number;
-  vel: number;
-  dragging: boolean;
-};
-type Label = { id: string; text: string; color?: string; pos: V3 };
-type LabelAnim = { x: Animated.Value; y: Animated.Value; o: Animated.Value };
-const LABEL_W = 150;
-
-function Bridge({ inv }: { inv: React.MutableRefObject<(() => void) | null> }) {
-  const { invalidate } = useThree();
-  inv.current = invalidate;
-  return null;
-}
-
-function CameraRig({ view, cx, cy, R }: { view: React.MutableRefObject<ViewState>; cx: number; cy: number; R: number }) {
-  const { camera, size, invalidate, gl } = useThree();
-  const target = useMemo(() => new THREE.Vector3(cx, 0.45, cy), [cx, cy]);
-  const dist = useMemo(() => {
-    const t = Math.tan((FOV * Math.PI) / 360);
-    const aspect = size.width && size.height ? size.width / size.height : SCENE_ASPECT;
-    const dH = R / (t * aspect);
-    const dV = (R * 0.68 + 1.2) / t;
-    return Math.max(dH, dV) * 1.04;
-  }, [R, size.width, size.height]);
-
-  useFrame((_, rawDt) => {
-    const dt = Math.min(rawDt, 0.05);
-    const v = view.current;
-    let moving = v.dragging;
-
-    if (!v.dragging && Math.abs(v.vel) > 0.02) {
-      v.tYaw += v.vel * dt;
-      v.vel *= Math.pow(ORBIT_FRICTION, dt * 60);
-      moving = true;
-    } else if (!v.dragging) v.vel = 0;
-
-    const k = 1 - Math.exp(-dt * ORBIT_DAMPING);
-    const dYaw = v.tYaw - v.yaw;
-    const dPitch = v.tPitch - v.pitch;
-    if (Math.abs(dYaw) > 0.0004 || Math.abs(dPitch) > 0.0004) {
-      v.yaw += dYaw * k;
-      v.pitch += dPitch * k;
-      moving = true;
-    } else {
-      v.yaw = v.tYaw;
-      v.pitch = v.tPitch;
-    }
-
-    const cp = Math.cos(v.pitch);
-    camera.position.set(
-      target.x + dist * cp * Math.sin(v.yaw),
-      target.y + dist * Math.sin(v.pitch),
-      target.z + dist * cp * Math.cos(v.yaw),
+  const cum = [0];
+  for (let i = 1; i < clean.length; i += 1) {
+    cum.push(
+      cum[i - 1] +
+        Math.hypot(clean[i][0] - clean[i - 1][0], clean[i][1] - clean[i - 1][1]),
     );
-    camera.lookAt(target);
-
-    gl.shadowMap.needsUpdate = !moving;
-    if (moving) invalidate();
+  }
+  const total = cum[cum.length - 1];
+  const inputRange = cum.map((v) => v / total);
+  const cx = t.interpolate({ inputRange, outputRange: clean.map((p) => p[0]) });
+  const cy = t.interpolate({ inputRange, outputRange: clean.map((p) => p[1]) });
+  const fade = t.interpolate({
+    inputRange: [0, 0.08, 0.92, 1],
+    outputRange: [0, 1, 1, 0],
   });
-  useEffect(() => {
-    invalidate();
-  }, [size.width, size.height, invalidate]);
-  return null;
-}
-
-function LabelProjector({
-  labels,
-  anims,
-  view,
-}: {
-  labels: Label[];
-  anims: LabelAnim[];
-  view: React.MutableRefObject<ViewState>;
-}) {
-  const { camera, size } = useThree();
-  const v = useMemo(() => new THREE.Vector3(), []);
-  const lastXY = useRef<number[]>([]);
-  const lastO = useRef<number[]>([]);
-  const lastAt = useRef(0);
-  useFrame(() => {
-    const vs = view.current;
-    const busy =
-      vs.dragging ||
-      Math.abs(vs.vel) > 0.02 ||
-      Math.abs(vs.tYaw - vs.yaw) > 0.0004 ||
-      Math.abs(vs.tPitch - vs.pitch) > 0.0004;
-    const now = performance.now();
-    if (busy && now - lastAt.current < LABEL_MIN_INTERVAL_MS) return;
-    lastAt.current = now;
-
-    camera.updateMatrixWorld();
-    labels.forEach((l, i) => {
-      const a = anims[i];
-      if (!a) return;
-      v.set(l.pos[0], l.pos[2], l.pos[1]).project(camera);
-      const o = v.z > 1 ? 0 : 1;
-      if (lastO.current[i] !== o) {
-        lastO.current[i] = o;
-        a.o.setValue(o);
-      }
-      if (o === 0) return;
-      const x = (v.x * 0.5 + 0.5) * size.width - LABEL_W / 2;
-      const y = (-v.y * 0.5 + 0.5) * size.height - scale(10);
-      const lx = lastXY.current[i * 2];
-      const ly = lastXY.current[i * 2 + 1];
-      if (lx === undefined || Math.abs(lx - x) > 0.4 || Math.abs(ly - y) > 0.4) {
-        lastXY.current[i * 2] = x;
-        lastXY.current[i * 2 + 1] = y;
-        a.x.setValue(x);
-        a.y.setValue(y);
-      }
-    });
+  const glow = t.interpolate({
+    inputRange: [0, 0.08, 0.92, 1],
+    outputRange: [0, 0.35, 0.35, 0],
   });
-  return null;
-}
-
-function Sun({ cx, cy, R }: { cx: number; cy: number; R: number }) {
-  const ref = useRef<THREE.DirectionalLight>(null);
-  return (
-    <>
-      <directionalLight
-        ref={ref}
-        position={[cx + R * 0.7, R * 1.7, cy + R * 0.9]}
-        intensity={SUN}
-        castShadow={SHADOWS}
-        shadow-mapSize-width={1024}
-        shadow-mapSize-height={1024}
-        shadow-camera-left={-R - 1}
-        shadow-camera-right={R + 1}
-        shadow-camera-top={R + 1}
-        shadow-camera-bottom={-R - 1}
-        shadow-camera-near={0.5}
-        shadow-camera-far={R * 5}
-        shadow-bias={-0.0006}
-      />
-      <object3D
-        position={[cx, 0, cy]}
-        ref={(t: THREE.Object3D | null) => {
-          if (t && ref.current) ref.current.target = t;
-        }}
-      />
-    </>
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/* scene graph                                                         */
-/* ------------------------------------------------------------------ */
-
-type SceneProps = {
-  dark: boolean;
-  sim: Sim;
-  view: React.MutableRefObject<ViewState>;
-  inv: React.MutableRefObject<(() => void) | null>;
-  labels: Label[];
-  labelAnims: LabelAnim[];
-};
-
-function SceneContents({ dark, sim, view, inv, labels, labelAnims }: SceneProps) {
-  const w = WORLD;
-  const { X, Y, pad, cx, cy, R, rows, cables } = w;
-  const padColor = dark ? "#FFFFFF" : "#0A2A4A";
 
   return (
     <>
-      <Bridge inv={inv} />
-      <Driver sim={sim} />
-      <CameraRig view={view} cx={cx} cy={cy} R={R} />
-      <ambientLight intensity={AMBIENT} />
-      <hemisphereLight args={["#FFFFFF", "#B8C2D0", 0.35]} />
-      <Sun cx={cx} cy={cy} R={R} />
-
-      {/* ground shadow catcher */}
-      {SHADOWS && (
-        <mesh position={[cx, -0.003, cy]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
-          <planeGeometry args={[R * 3, R * 3]} />
-          <shadowMaterial opacity={dark ? 0.45 : 0.18} />
-        </mesh>
-      )}
-
-      <DashedPad rect={pad} color={padColor} />
-
-      {/* the three cables into the control box */}
-      {cables.map((c) => (
-        <CutCable key={c.key} a={c.a} b={c.b} live={c.live} delay={c.delay} cutAt={c.cutAt} sim={sim} />
-      ))}
-
-      {/* floor slab + triangular tiles */}
-      <Box p={[0, 0, 0]} s={[X, Y, SLAB_H]} color={dark ? "#E6E8EE" : "#FFFFFF"} roughness={0.5} />
-      {TILE_TRAFFIC.map((t, k) => (
-        <TileTri key={k} k={k} rows={rows} traffic={t} sim={sim} />
-      ))}
-
-      <ControlBox w={w} sim={sim} />
-      <Battery w={w} sim={sim} />
-      <GridUnit w={w} sim={sim} />
-
-      <LabelProjector labels={labels} anims={labelAnims} view={view} />
+      <AnimatedCircle cx={cx} cy={cy} r={6} fill={color} fillOpacity={glow} />
+      <AnimatedCircle cx={cx} cy={cy} r={2.8} fill="#FFE2A8" fillOpacity={fade} />
     </>
   );
 }
@@ -980,159 +417,628 @@ function SceneContents({ dark, sim, view, inv, labels, labelAnims }: SceneProps)
 
 export function DeviceLinkScene({ state, online = true, restarting = false }: Props) {
   const { colors: c } = useTheme();
-  const surface = parseColor(c.surface) ?? [255, 255, 255];
+  const surface = parseColor(c.surface) ?? [255, 255, 255, 1];
   const dark = (0.299 * surface[0] + 0.587 * surface[1] + 0.114 * surface[2]) / 255 < 0.4;
 
-  /* ---- shared animation state (refs only: frames never re-render React) ---- */
+  /* ---- cut animation (0 = linked .. 1 = fully cut) ---- */
   const initial = state === "unlinked" ? 1 : 0;
-  const sim = useRef<Sim>({
-    p: initial,
-    target: initial,
-    flowing: false,
-    restarting: false,
-    online: true,
-    burst: 0,
-  }).current;
-  sim.target = state === "linked" ? 0 : 1;
-  sim.flowing = state === "linked" && online && !restarting;
-  sim.restarting = restarting;
-  sim.online = online;
+  const cut = useRef(new Animated.Value(initial)).current;
+  const target = useRef(initial);
+  const [p, setP] = useState(initial);
 
-  const inv = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (sim.flowing) sim.burst = performance.now();
-    inv.current?.();
-  }, [state, online, restarting, sim]);
+    const id = cut.addListener(({ value }) => setP(value));
+    return () => cut.removeListener(id);
+  }, [cut]);
 
-  /* ---- camera orbit (refs only: dragging never re-renders React) ---- */
-  const view = useRef<ViewState>({
-    ...START_VIEW,
-    tYaw: START_VIEW.yaw,
-    tPitch: START_VIEW.pitch,
-    vel: 0,
-    dragging: false,
+  useEffect(() => {
+    const next = state === "linked" ? 0 : 1;
+    if (next === target.current) return;
+    target.current = next;
+    cut.stopAnimation();
+    Animated.timing(cut, {
+      toValue: next,
+      duration: next === 1 ? CUT_MS : RELINK_MS,
+      easing: Easing.inOut(Easing.cubic),
+      useNativeDriver: false,
+    }).start();
+  }, [state, cut]);
+
+  /* ---- energy packets + control box lamp ---- */
+  const led = useRef(new Animated.Value(0)).current;
+  const ledOp = useMemo(() => led.interpolate({ inputRange: [0, 1], outputRange: [0.25, 1] }), [led]);
+  const [flow, setFlow] = useState<{ id: number } | null>(null);
+  const flowing = state === "linked" && online && !restarting;
+
+  useEffect(() => {
+    if (!flowing) {
+      setFlow(null);
+      return;
+    }
+    const fire = () => setFlow({ id: Date.now() });
+    fire();
+    const id = setInterval(fire, PULSE_EVERY_MS);
+    return () => clearInterval(id);
+  }, [flowing]);
+
+  const handleArrive = () => {
+    led.setValue(1);
+    Animated.timing(led, { toValue: 0, duration: 650, useNativeDriver: false }).start();
+  };
+
+  useEffect(() => {
+    if (!restarting) return;
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(led, { toValue: 1, duration: 350, useNativeDriver: false }),
+        Animated.timing(led, { toValue: 0, duration: 350, useNativeDriver: false }),
+      ]),
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+      led.setValue(0);
+    };
+  }, [restarting, led]);
+
+  /* ---------------------------------------------------------------- */
+  /* build this frame                                                  */
+  /* ---------------------------------------------------------------- */
+  const { rows, X, Y, yf, ctrl, bat, grid, backPad, cx, cy, U, sx0, sy0, midX, bx, gx, cables } = WORLD;
+  const pr = (pt: V3): V2 => {
+    const dx = pt[0] - cx;
+    const dy = pt[1] - cy;
+    return [(dx - dy) * 0.866 * U + sx0, ((dx + dy) * 0.5 - pt[2] * 0.92) * U + sy0];
+  };
+  const visible = (v: V3) => v[0] + v[1] + VIEW_Z * v[2] > 0.001;
+  const depthOf = (pt: V3) => pt[0] - cx + (pt[1] - cy);
+  const ptsStr = (pts: V3[]) =>
+    pts
+      .map((pt) => {
+        const [x, y] = pr(pt);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+
+  const shadowFill = dark ? "rgba(0,0,0,0.5)" : "rgba(10,42,74,0.16)";
+  const slabTop = dark ? "#F2F3F7" : "#FFFFFF";
+  const edge = dark ? undefined : "rgba(10,42,74,0.12)";
+  const BODY = "#E3E6EC";
+  const UP: V3 = [0, 0, 1];
+
+  // per-cable progress, split geometry and colour
+  const links = cables.map((cb) => {
+    const lp = cableProgress(p, cb.delay);
+    const len = polyLen(cb.path);
+    const gapMax = Math.min(0.9, len * 0.45);
+    const gap = gapMax * lp;
+    const s = len * cb.cutAt;
+    const a = Math.max(0, s - gap / 2);
+    const b = Math.min(len, s + gap / 2);
+    return {
+      ...cb,
+      lp,
+      gap,
+      first: slicePath(cb.path, 0, a),
+      second: slicePath(cb.path, b, len),
+      e1: pointAt(cb.path, a),
+      e2: pointAt(cb.path, b),
+      mid: pointAt(cb.path, s),
+      color: mixColor(cb.live, IDLE_GREY, lp),
+    };
   });
-  const startView = useRef({ yaw: 0, pitch: 0 });
-  const pan = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => false,
-      onMoveShouldSetPanResponderCapture: (_, g) =>
-        Math.abs(g.dx) > 5 && Math.abs(g.dx) > Math.abs(g.dy),
-      onPanResponderGrant: () => {
-        const v = view.current;
-        v.dragging = true;
-        v.vel = 0;
-        startView.current = { yaw: v.tYaw, pitch: v.tPitch };
-      },
-      onPanResponderMove: (_, g) => {
-        const v = view.current;
-        v.tYaw = startView.current.yaw - g.dx * ORBIT_SPEED;
-        v.tPitch = Math.min(1.2, Math.max(0.4, startView.current.pitch + g.dy * 0.004));
-        inv.current?.();
-      },
-      onPanResponderRelease: (_, g) => {
-        const v = view.current;
-        v.dragging = false;
-        v.vel = Math.max(-MAX_SPIN, Math.min(MAX_SPIN, -g.vx * 1000 * ORBIT_SPEED));
-        inv.current?.();
-      },
-      onPanResponderTerminate: () => {
-        view.current.dragging = false;
-        inv.current?.();
-      },
-      onPanResponderTerminationRequest: () => false,
-    }),
-  ).current;
-
-  /* ---- name labels (RN overlay, positioned from the 3D anchors) ---- */
-  const ink = dark ? "#FFFFFF" : "#0A2A4A";
-  const hintColor = dark ? "rgba(255,255,255,0.55)" : "rgba(10,42,74,0.55)";
-  const { X, Y, ctrl, bat, grid } = WORLD;
+  const tilesLp = links[0].lp;
+  const batLp = links[1].lp;
+  const gridLp = links[2].lp;
+  const cutAmount = ramp(p, 0.2, 1);
   const isCut = state === "unlinked";
-  const labels: Label[] = [
-    { id: "tiles", text: "TILES", pos: [X / 2, Y / 2, 0.55] },
-    {
+
+  const groups: Group[] = [];
+
+  /* ground: shadows + pad + cables */
+  const groundFaces: Face[] = [];
+  const padFill = dark ? "rgba(255,255,255,0.045)" : "rgba(10,42,74,0.045)";
+  const padStroke = dark ? "rgba(255,255,255,0.22)" : "rgba(10,42,74,0.22)";
+  groundFaces.push({
+    key: "pad-power",
+    n: UP,
+    noShade: true,
+    doubleSided: true,
+    fill: padFill,
+    stroke: padStroke,
+    sw: 0.8,
+    dash: "3 3",
+    pts: [
+      [backPad.x0, backPad.y0, 0],
+      [backPad.x1, backPad.y0, 0],
+      [backPad.x1, backPad.y1, 0],
+      [backPad.x0, backPad.y1, 0],
+    ],
+  });
+  const shadowQuad = (id: string, x: number, y: number, w: number, d: number, off: number) =>
+    groundFaces.push({
+      key: `sh-${id}`,
+      n: UP,
+      noShade: true,
+      doubleSided: true,
+      fill: shadowFill,
+      pts: [
+        [x + off, y + off, 0],
+        [x + w + off, y + off, 0],
+        [x + w + off, y + d + off, 0],
+        [x + off, y + d + off, 0],
+      ],
+    });
+  shadowQuad("slab", 0, 0, X, Y, 0.3);
+  shadowQuad("ctrl", ctrl.x, ctrl.y, ctrl.w, ctrl.d, 0.25);
+  shadowQuad("bat", bat.x, bat.y, bat.w, bat.d, 0.22);
+  shadowQuad("grid", grid.x, grid.y, grid.w, grid.d, 0.22);
+
+  const wireLines: LineItem[] = [];
+  const wireOp = (online || state !== "linked" ? 0.95 : 0.5) * (1 - 0.35 * 0);
+  links.forEach((lk) => {
+    const op = wireOp * (1 - 0.4 * lk.lp);
+    [lk.first, lk.second].forEach((half) => {
+      for (let i = 0; i < half.length - 1; i += 1) {
+        wireLines.push({
+          a: [half[i][0], half[i][1], CABLE_Z],
+          b: [half[i + 1][0], half[i + 1][1], CABLE_Z],
+          stroke: lk.color,
+          w: 2.2,
+          opacity: op,
+        });
+      }
+    });
+    // where the cable used to run
+    if (lk.gap > 0.05) {
+      wireLines.push({
+        a: [lk.e1[0], lk.e1[1], CABLE_Z],
+        b: [lk.e2[0], lk.e2[1], CABLE_Z],
+        stroke: IDLE_GREY,
+        w: 1,
+        opacity: 0.35 * ramp(lk.lp, 0.3, 0.7),
+      });
+    }
+  });
+  groups.push({
+    id: "ground",
+    center: [cx, cy, 0],
+    layer: 0,
+    parts: [{ id: "ground", center: [cx, cy, 0], faces: groundFaces, lines: wireLines }],
+  });
+
+  /* floor: slab + triangular tiles */
+  const slabPart: Part = {
+    id: "slab",
+    center: [X / 2, Y / 2, 0],
+    order: -1,
+    faces: boxFaces("slab", 0, 0, 0, X, Y, SLAB_H, (nv) => (nv[2] > 0 ? slabTop : "#D3D8E2"), {
+      stroke: edge,
+      sw: 0.8,
+    }),
+  };
+
+  const tileParts: Part[] = TILE_TRAFFIC.map((traffic, k) => {
+    const { col, row, half } = cellRC(k, rows);
+    const bx0 = MARGIN + col;
+    const by0 = MARGIN + row;
+    const base: V2[] =
+      half === 0
+        ? [[bx0, by0], [bx0 + 1, by0], [bx0, by0 + 1]]
+        : [[bx0 + 1, by0], [bx0 + 1, by0 + 1], [bx0, by0 + 1]];
+    const cx0 = (base[0][0] + base[1][0] + base[2][0]) / 3;
+    const cy0 = (base[0][1] + base[1][1] + base[2][1]) / 3;
+    const tri: V2[] = base.map(([x, y]) => [cx0 + (x - cx0) * 0.9, cy0 + (y - cy0) * 0.9]);
+    const z = SLAB_H;
+    const zt = z + TILE_H;
+    const color = mixColor(getHeatmapTileColor(traffic), IDLE_GREY, tilesLp);
+    const faces: Face[] = [];
+
+    for (let i = 0; i < 3; i += 1) {
+      const a = tri[i];
+      const b = tri[(i + 1) % 3];
+      let nx = b[1] - a[1];
+      let ny = -(b[0] - a[0]);
+      const mx = (a[0] + b[0]) / 2 - cx0;
+      const my = (a[1] + b[1]) / 2 - cy0;
+      if (nx * mx + ny * my < 0) {
+        nx = -nx;
+        ny = -ny;
+      }
+      const len = Math.hypot(nx, ny) || 1;
+      faces.push({
+        key: `tile${k}s${i}`,
+        n: [nx / len, ny / len, 0],
+        fill: color,
+        pts: [[a[0], a[1], z], [b[0], b[1], z], [b[0], b[1], zt], [a[0], a[1], zt]],
+      });
+    }
+    faces.push({
+      key: `tile${k}t`,
+      n: UP,
+      fill: color,
+      stroke: "rgba(255,255,255,0.28)",
+      sw: 0.5,
+      pts: tri.map(([x, y]) => [x, y, zt] as V3),
+    });
+    return { id: `tile${k}`, center: [cx0, cy0, zt] as V3, faces };
+  });
+  tileParts.sort((a, b) => depthOf(a.center) - depthOf(b.center));
+  groups.push({
+    id: "floor",
+    center: [X / 2, Y / 2, 0],
+    layer: 1,
+    parts: [slabPart, ...tileParts],
+  });
+
+  /* control box */
+  {
+    const faces = boxFaces("ctrl", ctrl.x, ctrl.y, 0, ctrl.w, ctrl.d, ctrl.h, () => BODY);
+    const fy = yf + 0.004;
+    const front = (id: string, x0: number, x1: number, z0: number, z1: number, extra: Partial<Face>): Face => ({
+      key: id,
+      n: [0, 1, 0],
+      fill: "none",
+      pts: [[x0, fy, z0], [x1, fy, z0], [x1, fy, z1], [x0, fy, z1]],
+      ...extra,
+    });
+    faces.push(
+      front("ctrl-door", ctrl.x + 0.1, ctrl.x + ctrl.w - 0.1, 0.15, ctrl.h - 0.15, {
+        fill: "rgba(0,0,0,0.05)",
+        stroke: "rgba(0,0,0,0.16)",
+        sw: 0.7,
+        noShade: true,
+      }),
+      front("ctrl-disp", ctrl.x + 0.17, ctrl.x + ctrl.w - 0.17, ctrl.h - 0.75, ctrl.h - 0.5, {
+        fill: "#1F2430",
+        noShade: true,
+      }),
+      front("ctrl-disp-bar", ctrl.x + 0.22, ctrl.x + ctrl.w - 0.3, ctrl.h - 0.67, ctrl.h - 0.58, {
+        fill: mixColor(BRAND_ORANGE, SHUTDOWN_RED, cutAmount),
+        noShade: true,
+      }),
+      front("ctrl-led", ctrl.x + 0.17, ctrl.x + 0.27, ctrl.h - 1.0, ctrl.h - 0.9, {
+        fill: "#7C8798",
+        noShade: true,
+      }),
+      front("ctrl-led-sd", ctrl.x + 0.14, ctrl.x + 0.3, ctrl.h - 1.03, ctrl.h - 0.87, {
+        fill: SHUTDOWN_RED,
+        fillOpacity: cutAmount,
+        noShade: true,
+      }),
+      front("ctrl-led-on", ctrl.x + 0.17, ctrl.x + 0.27, ctrl.h - 1.0, ctrl.h - 0.9, {
+        fill: "#38BDF8",
+        noShade: true,
+        anim: cutAmount > 0.5 ? undefined : ledOp,
+        fillOpacity: cutAmount > 0.5 ? 0 : undefined,
+      }),
+    );
+    const center: V3 = [ctrl.x + ctrl.w / 2, ctrl.y + ctrl.d / 2, ctrl.h / 2];
+    groups.push({
       id: "ctrl",
-      text: isCut ? "CONTROL BOX · NOT LINKED" : "CONTROL BOX",
-      color: isCut ? SHUTDOWN_RED : undefined,
-      pos: [ctrl.x + ctrl.w / 2, ctrl.y + ctrl.d / 2, ctrl.h + 0.2],
-    },
-    { id: "bat", text: "BATTERY", pos: [bat.x + bat.w / 2, bat.y + bat.d / 2, bat.h + 0.2] },
-    { id: "grid", text: "GRID", pos: [grid.x + grid.w / 2, grid.y + grid.d / 2, grid.h + 1.15] },
-  ];
-  const labelAnims = useRef<LabelAnim[]>([]);
-  while (labelAnims.current.length < labels.length) {
-    labelAnims.current.push({
-      x: new Animated.Value(0),
-      y: new Animated.Value(0),
-      o: new Animated.Value(0),
+      layer: 2,
+      center,
+      parts: [
+        {
+          id: "ctrl",
+          center,
+          faces,
+          lines: [
+            {
+              a: [ctrl.x + ctrl.w - 0.2, fy + 0.004, ctrl.h * 0.3],
+              b: [ctrl.x + ctrl.w - 0.2, fy + 0.004, ctrl.h * 0.42],
+              stroke: "#8A93A3",
+              w: 2.2,
+            },
+          ],
+        },
+      ],
     });
   }
 
-  /* ---- status chip (same style as the tile scene's supplier chip) ---- */
-  const chipColor =
-    state === "unlinked" ? SHUTDOWN_RED : state === "unlinking" ? BRAND_ORANGE : online ? GRID_GREEN : BRAND_ORANGE;
-  const chipText =
-    state === "unlinked"
-      ? "DISCONNECTED · hardware cut from control box"
-      : state === "unlinking"
-        ? "Cutting links to the control box..."
-        : restarting
-          ? "Restarting hub..."
-          : online
-            ? "Linked to the control box"
-            : "Linked · waiting for the hub";
-  const chipDetail =
-    state === "unlinked" ? "Tiles · battery · grid" : state === "unlinking" ? "" : "Tiles · battery · grid";
+  /* battery */
+  {
+    const faces = boxFaces("bat", bat.x, bat.y, 0, bat.w, bat.d, bat.h, () => BODY);
+    const fy = yf + 0.004;
+    const sx0b = bat.x + 0.12;
+    const sx1b = bat.x + bat.w - 0.12;
+    const segW = (sx1b - sx0b) / 5;
+    const filled = 4;
+    const front = (id: string, x0: number, x1: number, z0: number, z1: number, extra: Partial<Face>): Face => ({
+      key: id,
+      n: [0, 1, 0],
+      fill: "none",
+      noShade: true,
+      pts: [[x0, fy, z0], [x1, fy, z0], [x1, fy, z1], [x0, fy, z1]],
+      ...extra,
+    });
+    faces.push(front("bat-screen", sx0b, sx1b, 0.22, bat.h - 0.22, { fill: "#1F2430" }));
+    for (let i = 0; i < 5; i += 1) {
+      faces.push(
+        front(`bat-seg${i}`, sx0b + i * segW + 0.03, sx0b + (i + 1) * segW - 0.03, 0.27, bat.h - 0.27, {
+          fill: i < filled ? mixColor(BRAND_ORANGE, IDLE_GREY, batLp) : "#3A4150",
+        }),
+      );
+    }
+    const center: V3 = [bat.x + bat.w / 2, bat.y + bat.d / 2, bat.h / 2];
+    groups.push({
+      id: "bat",
+      layer: 2,
+      center,
+      parts: [{ id: "bat", center, faces }],
+    });
+  }
 
-  return (
-    <View style={{ width: "100%", aspectRatio: SCENE_ASPECT }} {...pan.panHandlers}>
-      <Canvas
-        frameloop="demand"
-        shadows={SHADOWS}
-        camera={{ fov: FOV, near: 0.1, far: 120, position: [WORLD.cx + 8, 8, WORLD.cy + 8] }}
-        style={{ flex: 1 }}
-        onCreated={({ gl }) => {
-          gl.setClearColor(0x000000, 0);
-          gl.shadowMap.autoUpdate = false;
-          gl.shadowMap.needsUpdate = true;
-        }}
-      >
-        <SceneContents
-          dark={dark}
-          sim={sim}
-          view={view}
-          inv={inv}
-          labels={labels}
-          labelAnims={labelAnims.current}
+  /* utility grid: transformer cabinet + pylon */
+  {
+    const faces = boxFaces("grid", grid.x, grid.y, 0, grid.w, grid.d, grid.h, () => "#CBD5E1");
+    const fy = yf + 0.004;
+    const accent = mixColor(GRID_GREEN, IDLE_GREY, gridLp);
+    const front = (id: string, x0: number, x1: number, z0: number, z1: number, extra: Partial<Face>): Face => ({
+      key: id,
+      n: [0, 1, 0],
+      noShade: true,
+      fill: "none",
+      pts: [[x0, fy, z0], [x1, fy, z0], [x1, fy, z1], [x0, fy, z1]],
+      ...extra,
+    });
+    faces.push(
+      front("grid-band", grid.x, grid.x + grid.w, grid.h - 0.28, grid.h - 0.08, { fill: accent }),
+      front("grid-panel", grid.x + 0.12, grid.x + grid.w - 0.12, 0.2, grid.h - 0.4, {
+        fill: "#1F2430",
+        stroke: "rgba(0,0,0,0.2)",
+        sw: 0.6,
+      }),
+      front("grid-led", grid.x + 0.2, grid.x + 0.3, grid.h - 0.62, grid.h - 0.52, {
+        fill: mixColor(GRID_GREEN, "#475569", gridLp),
+      }),
+      front("grid-bar", grid.x + 0.2, grid.x + grid.w - 0.2, 0.3, 0.38, {
+        fill: mixColor(GRID_GREEN, "#3A4150", gridLp),
+      }),
+    );
+    const px = grid.x + grid.w / 2;
+    const py = grid.y + grid.d / 2;
+    const top = grid.h;
+    const pole = "#64748B";
+    const center: V3 = [px, py, grid.h / 2];
+    groups.push({
+      id: "grid",
+      layer: 2,
+      center,
+      parts: [
+        {
+          id: "grid",
+          center,
+          faces,
+          lines: [
+            { a: [px, py, top], b: [px, py, top + 0.85], stroke: pole, w: 2 },
+            { a: [px - 0.3, py, top + 0.7], b: [px + 0.3, py, top + 0.7], stroke: pole, w: 1.8 },
+            { a: [px - 0.22, py, top + 0.45], b: [px + 0.22, py, top + 0.45], stroke: pole, w: 1.6 },
+            { a: [px - 0.3, py, top + 0.7], b: [px - 0.3, py, top + 0.6], stroke: pole, w: 1.2 },
+            { a: [px + 0.3, py, top + 0.7], b: [px + 0.3, py, top + 0.6], stroke: pole, w: 1.2 },
+          ],
+          sprites: [
+            { p: [px - 0.3, py, top + 0.58], r: 0.05, minPx: 2, fill: accent },
+            { p: [px + 0.3, py, top + 0.58], r: 0.05, minPx: 2, fill: accent },
+            { p: [px, py, top + 0.88], r: 0.05, minPx: 2, fill: accent },
+            { p: [px, yf, grid.h / 2], r: 0.8, fill: GRID_GREEN, opacity: 0.16 * (1 - gridLp) },
+          ],
+        },
+      ],
+    });
+  }
+
+  groups.sort((a, b) => a.layer - b.layer || depthOf(a.center) - depthOf(b.center));
+
+  /* ---- painter ---- */
+  const renderFace = (f: Face) => {
+    if (!f.doubleSided && !visible(f.n)) return null;
+    const points = ptsStr(f.pts);
+    let fill = f.fill;
+    let ov: { fill: string; opacity: number } | undefined;
+    if (!f.noShade && fill !== "none") {
+      const k = shadeK(f.n);
+      if (k < 0.995) {
+        const d = darken(fill, k);
+        if (d) fill = d;
+        else ov = { fill: "#000000", opacity: 1 - k };
+      }
+    }
+    const Poly: any = f.anim ? AnimatedPolygon : Polygon;
+    return (
+      <React.Fragment key={f.key}>
+        <Poly
+          points={points}
+          fill={fill}
+          fillOpacity={f.anim ?? f.fillOpacity}
+          stroke={f.stroke}
+          strokeWidth={f.sw}
+          strokeDasharray={f.dash}
         />
-      </Canvas>
+        {ov && <Polygon points={points} fill={ov.fill} fillOpacity={ov.opacity} />}
+      </React.Fragment>
+    );
+  };
 
-      {/* box names */}
-      {labels.map((l, i) => {
-        const a = labelAnims.current[i];
+  const renderPart = (part: Part) => (
+    <React.Fragment key={part.id}>
+      {part.faces.map(renderFace)}
+      {part.lines?.map((l, i) => {
+        const [x1, y1] = pr(l.a);
+        const [x2, y2] = pr(l.b);
         return (
-          <Animated.View
-            key={l.id}
-            pointerEvents="none"
-            style={{
-              position: "absolute",
-              left: 0,
-              top: 0,
-              width: LABEL_W,
-              alignItems: "center",
-              opacity: a.o,
-              transform: [{ translateX: a.x }, { translateY: a.y }],
-            }}
-          >
-            <Text style={{ fontSize: scale(6.5), fontWeight: "700", color: l.color ?? ink }}>
-              {l.text}
-            </Text>
-          </Animated.View>
+          <Line
+            key={`${part.id}-l${i}`}
+            x1={x1}
+            y1={y1}
+            x2={x2}
+            y2={y2}
+            stroke={l.stroke}
+            strokeWidth={l.w}
+            strokeOpacity={l.opacity}
+            strokeLinecap="round"
+          />
         );
       })}
+      {part.sprites?.map((s, i) => {
+        if ((s.opacity ?? 1) <= 0.005) return null;
+        const [sx, sy] = pr(s.p);
+        return (
+          <Circle
+            key={`${part.id}-s${i}`}
+            cx={sx}
+            cy={sy}
+            r={Math.max(s.minPx ?? 0, s.r * U)}
+            fill={s.fill}
+            fillOpacity={s.opacity ?? 1}
+          />
+        );
+      })}
+    </React.Fragment>
+  );
 
-      {/* link status */}
+  /* ---- status chip (same style as the tile scene's supplier chip) ---- */
+  const ink = dark ? "#FFFFFF" : "#0A2A4A";
+  const hintColor = dark ? "rgba(255,255,255,0.55)" : "rgba(10,42,74,0.55)";
+  const chipColor =
+    isCut ? SHUTDOWN_RED : state === "unlinking" ? BRAND_ORANGE : online ? GRID_GREEN : BRAND_ORANGE;
+  const chipText = isCut
+    ? "DISCONNECTED · hardware cut from control box"
+    : state === "unlinking"
+      ? "Cutting links to the control box..."
+      : restarting
+        ? "Restarting hub..."
+        : online
+          ? "Linked to the control box"
+          : "Linked · waiting for the hub";
+
+  const a11y = isCut
+    ? "3D diagram: tiles, battery and grid are cut from the control panel"
+    : state === "unlinking"
+      ? "3D diagram: cutting the cables between the control panel, tiles, battery and grid"
+      : "3D diagram: tiles, battery and grid are linked to the control panel";
+
+  return (
+    <View
+      style={{ width: "100%", aspectRatio: VB_W / VB_H }}
+      accessible
+      accessibilityRole="image"
+      accessibilityLabel={a11y}
+    >
+      <Svg width="100%" height="100%" viewBox={`0 0 ${VB_W} ${VB_H}`}>
+        {groups.map((g) => {
+          const parts = [...g.parts].sort(
+            (a, b) =>
+              (a.order ?? 0) - (b.order ?? 0) ||
+              ((a.order ?? 0) < 0 ? 0 : depthOf(a.center) - depthOf(b.center)),
+          );
+          return <G key={g.id}>{parts.map(renderPart)}</G>;
+        })}
+
+        {/* plugs, sparks and break markers on top of the scene */}
+        {links.map((lk) => {
+          const [mx, my] = pr([lk.mid[0], lk.mid[1], 0.14]);
+          const burst = Math.sin(Math.PI * ramp(lk.lp, 0, 0.5));
+          const mark = ramp(lk.lp, 0.8, 1);
+          const [m2x, m2y] = pr([lk.mid[0], lk.mid[1], 0.6]);
+          return (
+            <G key={`fx-${lk.key}`}>
+              {lk.lp > 0.02
+                ? [lk.e1, lk.e2].map((e, i) => {
+                    const [px, py] = pr([e[0], e[1], CABLE_Z]);
+                    return (
+                      <Circle
+                        key={i}
+                        cx={px}
+                        cy={py}
+                        r={2.4}
+                        fill={mixColor("#E2E8F0", "#64748B", lk.lp * 0.5)}
+                        stroke="rgba(10,42,74,0.35)"
+                        strokeWidth={0.6}
+                      />
+                    );
+                  })
+                : null}
+              {burst > 0.02 ? (
+                <G>
+                  <Circle cx={mx} cy={my} r={4 + 7 * burst} fill={SPARK} fillOpacity={0.35 * burst} />
+                  {Array.from({ length: 8 }, (_, k) => {
+                    const ang = (k / 8) * Math.PI * 2 + 0.3;
+                    const r1 = 5 + 9 * burst;
+                    return (
+                      <Line
+                        key={k}
+                        x1={mx + Math.cos(ang) * 3}
+                        y1={my + Math.sin(ang) * 3}
+                        x2={mx + Math.cos(ang) * r1}
+                        y2={my + Math.sin(ang) * r1}
+                        stroke={SPARK}
+                        strokeWidth={1.6}
+                        strokeLinecap="round"
+                        strokeOpacity={burst}
+                      />
+                    );
+                  })}
+                </G>
+              ) : null}
+              {mark > 0.02 ? (
+                <G opacity={mark}>
+                  <Circle cx={m2x} cy={m2y} r={5} fill={SHUTDOWN_RED} stroke={dark ? "#0A2A4A" : "#FFFFFF"} strokeWidth={1.2} />
+                  <Line x1={m2x - 2} y1={m2y - 2} x2={m2x + 2} y2={m2y + 2} stroke="#FFFFFF" strokeWidth={1.4} strokeLinecap="round" />
+                  <Line x1={m2x + 2} y1={m2y - 2} x2={m2x - 2} y2={m2y + 2} stroke="#FFFFFF" strokeWidth={1.4} strokeLinecap="round" />
+                </G>
+              ) : null}
+            </G>
+          );
+        })}
+
+        {/* box names */}
+        {(() => {
+          const lbl = (key: string, pt: V3, text: string, color: string = ink) => {
+            const [lx, ly] = pr(pt);
+            return (
+              <SvgText
+                key={key}
+                x={lx}
+                y={ly}
+                fontSize={6.5}
+                fontWeight="700"
+                fill={color}
+                textAnchor="middle"
+              >
+                {text}
+              </SvgText>
+            );
+          };
+          return [
+            lbl("l-tiles", [X / 2, -0.05, 0.45], "TILES"),
+            lbl(
+              "l-ctrl",
+              [midX, ctrl.y + ctrl.d / 2, ctrl.h + 0.25],
+              "CONTROL BOX",
+              isCut ? SHUTDOWN_RED : ink,
+            ),
+            lbl("l-bat", [bx, bat.y + bat.d / 2, bat.h + 0.25], "BATTERY"),
+            lbl("l-grid", [gx, grid.y + grid.d / 2, grid.h + 1.2], "GRID", flowing ? GRID_GREEN : ink),
+          ];
+        })()}
+
+        {/* energy flowing from each part into the control box */}
+        {flow &&
+          cables.flatMap((cb) =>
+            [0, 1].map((i) => (
+              <FlowParticle
+                key={`${flow.id}-${cb.key}-${i}`}
+                points={cb.path.map(([x, y]) => pr([x, y, 0.1]))}
+                delay={i * 150}
+                duration={1100}
+                color={cb.live}
+                onArrive={handleArrive}
+              />
+            )),
+          )}
+      </Svg>
+
       <View pointerEvents="none" style={{ position: "absolute", left: scale(2), top: scale(2) }}>
         <View
           style={{
@@ -1157,43 +1063,27 @@ export function DeviceLinkScene({ state, online = true, restarting = false }: Pr
           <Text
             style={{
               fontSize: scale(7),
-              fontWeight: state === "unlinked" ? "700" : undefined,
-              color: state === "unlinked" ? SHUTDOWN_RED : ink,
+              fontWeight: isCut ? "700" : undefined,
+              color: isCut ? SHUTDOWN_RED : ink,
             }}
           >
             {chipText}
           </Text>
         </View>
-        {chipDetail ? (
-          <Text style={{ fontSize: scale(6), color: hintColor, marginLeft: scale(6), marginTop: scale(2) }}>
-            {chipDetail}
-          </Text>
-        ) : null}
       </View>
 
       <Text
         pointerEvents="none"
-        style={{ position: "absolute", left: scale(2), bottom: 0, fontSize: scale(6.5), color: hintColor }}
-      >
-        Drag to rotate 360°
-      </Text>
-      <Pressable
-        onPress={() => {
-          const v = view.current;
-          const turn = Math.PI * 2;
-          const turns = Math.round((v.tYaw - START_VIEW.yaw) / turn);
-          v.tYaw = START_VIEW.yaw + turns * turn;
-          v.tPitch = START_VIEW.pitch;
-          v.vel = 0;
-          inv.current?.();
+        style={{
+          position: "absolute",
+          left: scale(2),
+          bottom: 0,
+          fontSize: scale(6.5),
+          color: hintColor,
         }}
-        hitSlop={8}
-        accessibilityRole="button"
-        accessibilityLabel="Reset view"
-        style={{ position: "absolute", right: scale(2), top: scale(2) }}
       >
-        <Ionicons name="refresh" size={scale(13)} color={hintColor} />
-      </Pressable>
+        Tiles · Control box · Battery · Grid
+      </Text>
     </View>
   );
 }

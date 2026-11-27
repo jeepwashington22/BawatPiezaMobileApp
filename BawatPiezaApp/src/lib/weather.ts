@@ -16,9 +16,18 @@ export type DashboardWeatherReport = {
   /** 0-100. Drives how much cloud the sky scene draws. */
   cloudCoverPct: number;
   isDay: boolean;
+  timeZone: string | null;
+  sunriseTime: string | null;
+  sunsetTime: string | null;
   isThunderstorm: boolean;
   /** Which sky the dashboard scene should show: rain beats wind beats sun. */
   sky: SkyKind;
+};
+
+export type SolarClockState = {
+  isDay: boolean;
+  dayProgress: number;
+  nightProgress: number;
 };
 
 /** Breezy when it is blowing now, or when today's peak wind is clearly strong. */
@@ -31,6 +40,108 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function readTime(value: unknown): string | null {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)
+    ? value
+    : null;
+}
+
+function minutesOfDay(value: string): number | null {
+  const match = value.match(/T(\d{2}):(\d{2})/);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  return hours < 24 && minutes < 60 ? hours * 60 + minutes : null;
+}
+
+function localMinutesOfDay(timestamp: number, timeZone: string | null): number {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: timeZone ?? undefined,
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(new Date(timestamp));
+    const hours = Number(parts.find((part) => part.type === "hour")?.value);
+    const minutes = Number(parts.find((part) => part.type === "minute")?.value);
+    if (Number.isFinite(hours) && Number.isFinite(minutes)) {
+      return hours * 60 + minutes;
+    }
+  } catch {
+    // Fall back to the device clock if the weather response has an invalid time zone.
+  }
+  const localDate = new Date(timestamp);
+  return localDate.getHours() * 60 + localDate.getMinutes();
+}
+
+export function getSolarClockState(
+  timestamp: number,
+  timeZone: string | null,
+  sunriseTime: string | null,
+  sunsetTime: string | null,
+  fallbackIsDay: boolean,
+): SolarClockState {
+  const sunrise = sunriseTime ? minutesOfDay(sunriseTime) : null;
+  const sunset = sunsetTime ? minutesOfDay(sunsetTime) : null;
+  if (sunrise === null || sunset === null) {
+    return {
+      isDay: fallbackIsDay,
+      dayProgress: 0.85,
+      nightProgress: 0.15,
+    };
+  }
+
+  const current = localMinutesOfDay(timestamp, timeZone);
+  const daylightDuration = (sunset - sunrise + 1440) % 1440;
+  if (daylightDuration === 0) {
+    return {
+      isDay: fallbackIsDay,
+      dayProgress: 0.85,
+      nightProgress: 0.15,
+    };
+  }
+
+  const dayElapsed = (current - sunrise + 1440) % 1440;
+  if (dayElapsed < daylightDuration) {
+    return {
+      isDay: true,
+      dayProgress: dayElapsed / daylightDuration,
+      nightProgress: 0.5,
+    };
+  }
+
+  const nightDuration = 1440 - daylightDuration;
+  const nightElapsed = (current - sunset + 1440) % 1440;
+  return {
+    isDay: false,
+    dayProgress: 0.5,
+    nightProgress: nightDuration > 0 ? nightElapsed / nightDuration : 0.5,
+  };
+}
+
+export function getMoonPhaseFraction(timestamp: number): number {
+  const synodicMonthDays = 29.530588853;
+  const knownNewMoon = Date.UTC(2000, 0, 6, 18, 14);
+  const ageDays =
+    (((timestamp - knownNewMoon) / 86_400_000) % synodicMonthDays +
+      synodicMonthDays) %
+    synodicMonthDays;
+  return ageDays / synodicMonthDays;
+}
+
+export function getMoonPhaseLabel(timestamp: number): string {
+  const phase = getMoonPhaseFraction(timestamp);
+
+  if (phase < 0.03 || phase >= 0.97) return "New moon";
+  if (phase < 0.22) return "Waxing crescent";
+  if (phase < 0.28) return "First quarter";
+  if (phase < 0.47) return "Waxing gibbous";
+  if (phase < 0.53) return "Full moon";
+  if (phase < 0.72) return "Waning gibbous";
+  if (phase < 0.78) return "Last quarter";
+  return "Waning crescent";
 }
 
 function weatherDescription(code: number): string {
@@ -91,7 +202,7 @@ export async function fetchDashboardWeather(
   );
   url.searchParams.set(
     "daily",
-    "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max",
+    "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max,sunrise,sunset",
   );
   url.searchParams.set("timezone", "auto");
   url.searchParams.set("forecast_days", "1");
@@ -114,6 +225,10 @@ export async function fetchDashboardWeather(
   const minimums = payload.daily.temperature_2m_min;
   const probabilities = payload.daily.precipitation_probability_max;
   const peakWinds = payload.daily.wind_speed_10m_max;
+  const sunrises = payload.daily.sunrise;
+  const sunsets = payload.daily.sunset;
+  const timeZone =
+    typeof payload.timezone === "string" ? payload.timezone : null;
   const date =
     Array.isArray(dates) && typeof dates[0] === "string" ? dates[0] : null;
   const code = Array.isArray(codes) ? readNumber(codes[0]) : null;
@@ -162,6 +277,9 @@ export async function fetchDashboardWeather(
     maximumWindKmh,
     cloudCoverPct,
     isDay,
+    timeZone,
+    sunriseTime: Array.isArray(sunrises) ? readTime(sunrises[0]) : null,
+    sunsetTime: Array.isArray(sunsets) ? readTime(sunsets[0]) : null,
     isThunderstorm:
       currentWeatherCode >= 95 && currentWeatherCode <= 99,
     sky: pickSky(isRainy, windSpeedKmh, maximumWindKmh),

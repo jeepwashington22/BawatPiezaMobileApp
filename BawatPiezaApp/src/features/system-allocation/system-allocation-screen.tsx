@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   DeviceEventEmitter,
+  Dimensions,
   Modal,
   Pressable,
   ScrollView,
@@ -23,6 +24,7 @@ import { ScreenShell } from "../../components/screen-shell";
 import { scale } from "../../components/glass-ui";
 import { AllocationRecoveryModal } from "../../components/power-management-subtab/shared";
 import { ZONES_STORAGE_KEY } from "../../components/zone-management-screen";
+import { useAuth } from "../../hooks/use-auth";
 import {
   fetchHardwareTestSettings,
   getApplicationDate,
@@ -36,8 +38,11 @@ import {
   systemAllocationRequiresNewPlan,
 } from "../../lib/system-allocation-status";
 import {
+  getSystemAllocationAccess,
   isAllocationSummary,
+  requestSystemAllocationAccess,
   requestSystemAllocation,
+  type AllocationAccessStatus,
 } from "./allocation-api";
 import {
   type AllocationPriority,
@@ -241,12 +246,21 @@ export function SystemAllocationScreen({
   const router = useRouter();
   const rootNavigationState = useRootNavigationState();
   const { colors: c, mode } = useTheme();
+  const { user } = useAuth();
   const { autoMeasure, returnTo } = useLocalSearchParams<{
     autoMeasure?: string;
     returnTo?: string;
   }>();
   const autoMeasureOnOpen = autoMeasure === "true";
   const returnToPowerAllocation = returnTo === "power-allocation";
+  const [ownerAccess, setOwnerAccess] = useState<
+    "checking" | "owner" | "approved_shared" | "denied"
+  >("checking");
+  const [accessRequestStatus, setAccessRequestStatus] =
+    useState<AllocationAccessStatus | null>(null);
+  const [accessRequestError, setAccessRequestError] = useState("");
+  const [requestingAccess, setRequestingAccess] = useState(false);
+  const [accessReloadKey, setAccessReloadKey] = useState(0);
   const [rooms, setRooms] = useState<RoomSchedule[]>([]);
   const [expandedRoomChannels, setExpandedRoomChannels] = useState<Set<number>>(
     () => new Set(),
@@ -600,6 +614,9 @@ export function SystemAllocationScreen({
     updatedRooms: RoomSchedule[],
     settings?: { highWeight: number; efficiency: number },
   ): Promise<string | null> => {
+    if (ownerAccess !== "owner" && ownerAccess !== "approved_shared") {
+      throw new Error("Allocation access has not been approved by the device owner.");
+    }
     const hubId = hubIdRef.current;
     const oldPayload = setupPayloadRef.current;
     if (!hubId || !oldPayload || !Array.isArray(oldPayload.channels)) {
@@ -707,7 +724,7 @@ export function SystemAllocationScreen({
       return "Settings were saved to the device setup, but the local dashboard watt cache could not update.";
     }
     return null;
-  }, []);
+  }, [ownerAccess]);
 
   const measureRoomWatts = useCallback(async () => {
     const client = clientRef.current;
@@ -867,6 +884,10 @@ export function SystemAllocationScreen({
   ]);
 
   const requestWattScan = useCallback(async () => {
+    if (ownerAccess !== "owner" && ownerAccess !== "approved_shared") {
+      setError("Allocation access has not been approved by the device owner.");
+      return;
+    }
     setError("");
     setStatus("");
     const latest = telemetryRef.current[telemetryRef.current.length - 1];
@@ -899,7 +920,35 @@ export function SystemAllocationScreen({
         );
       }
     }
-  }, [measureRoomWatts]);
+  }, [measureRoomWatts, ownerAccess]);
+
+  const submitAccessRequest = useCallback(async () => {
+    const hubId = hubIdRef.current;
+    if (!hubId) {
+      setAccessRequestError("The paired hub is unavailable.");
+      return;
+    }
+    setRequestingAccess(true);
+    setAccessRequestError("");
+    try {
+      const status = await requestSystemAllocationAccess(hubId);
+      setAccessRequestStatus(status);
+      if (status === "approved") setAccessReloadKey((current) => current + 1);
+    } catch (requestError) {
+      setAccessRequestError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Could not request allocation access.",
+      );
+    } finally {
+      setRequestingAccess(false);
+    }
+  }, []);
+
+  const checkAccessApproval = () => {
+    setAccessRequestError("");
+    setAccessReloadKey((current) => current + 1);
+  };
 
   useEffect(() => {
     measureRoomWattsRef.current = requestWattScan;
@@ -911,10 +960,41 @@ export function SystemAllocationScreen({
     const loadSystem = async () => {
       setLoading(true);
       setError("");
+      setOwnerAccess("checking");
+      setAccessRequestStatus(null);
+      let accessVerified = false;
       try {
+        if (!user?.id) {
+          throw new Error("Sign in to verify system allocation access.");
+        }
         const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
         if (!hubId) throw new Error("No paired hub was found on this device.");
         hubIdRef.current = hubId;
+        const { data: ownerPairing, error: ownerError } = await supabase
+          .from("device_pairings")
+          .select("hub_id")
+          .eq("hub_id", hubId)
+          .eq("user_id", user.id)
+          .maybeSingle();
+        if (ownerError) {
+          throw new Error(`Could not verify hub ownership: ${ownerError.message}`);
+        }
+        if (!ownerPairing) {
+          const access = await getSystemAllocationAccess(hubId);
+          if (cancelled) return;
+          setAccessRequestStatus(access.status);
+          if (access.status !== "approved") {
+            setOwnerAccess("denied");
+            accessVerified = true;
+            return;
+          }
+          accessVerified = true;
+          setOwnerAccess("approved_shared");
+        } else {
+          accessVerified = true;
+          if (!cancelled) setOwnerAccess("owner");
+        }
+
         const mustCalculateNewPlan =
           await systemAllocationRequiresNewPlan(hubId);
         if (!cancelled) {
@@ -1051,6 +1131,7 @@ export function SystemAllocationScreen({
       } catch (loadError) {
         console.error("[system-allocation] Setup load failed:", loadError);
         if (!cancelled) {
+          if (!accessVerified) setOwnerAccess("denied");
           setError(
             loadError instanceof Error
               ? loadError.message
@@ -1069,7 +1150,7 @@ export function SystemAllocationScreen({
       clientRef.current = null;
       if (client?.isConnected()) client.disconnect();
     };
-  }, [autoMeasureOnOpen, waitForReadings]);
+  }, [accessReloadKey, autoMeasureOnOpen, user?.id, waitForReadings]);
 
   const updateRoom = (
     channel: number,
@@ -1491,6 +1572,10 @@ export function SystemAllocationScreen({
     }
   };
   const startAllocation = async () => {
+    if (ownerAccess !== "owner" && ownerAccess !== "approved_shared") {
+      setError("Allocation access has not been approved by the device owner.");
+      return;
+    }
     if (!canStartAllocation || !hasMeasuredRoomWatts || startingAllocation) {
       return;
     }
@@ -1557,6 +1642,117 @@ export function SystemAllocationScreen({
       setStartingAllocation(false);
     }
   };
+
+  if (ownerAccess !== "owner" && ownerAccess !== "approved_shared") {
+    const checkingOwner = loading || ownerAccess === "checking";
+    const accessMessage =
+      accessRequestStatus === "pending"
+        ? "Your request is waiting for the device owner to approve it."
+        : accessRequestStatus === "rejected"
+          ? "Your previous request was declined. You can request access again."
+          : error ||
+            "Request permission from the device owner to manage system allocation.";
+    return (
+      <SystemAllocationShell embedded={embedded}>
+        <View
+          style={[
+            styles.content,
+            {
+              minHeight: Math.max(
+                scale(420),
+                Dimensions.get("window").height - scale(250),
+              ),
+              justifyContent: "center",
+              alignItems: "center",
+              paddingHorizontal: scale(18),
+            },
+          ]}
+        >
+          {checkingOwner ? (
+            <ActivityIndicator color={c.accent} />
+          ) : (
+            <Ionicons
+              name="lock-closed-outline"
+              size={scale(28)}
+              color={c.orange}
+            />
+          )}
+          <Text style={[styles.heading, { color: c.text, textAlign: "center" }]}>
+            {checkingOwner
+              ? "Verifying allocation access..."
+              : accessRequestStatus === null
+                ? "Could not verify access"
+                : "Owner approval required"}
+          </Text>
+          <Text style={[styles.copy, { color: c.muted, textAlign: "center" }]}>
+            {checkingOwner ? "Checking access to this hub." : accessMessage}
+          </Text>
+          {!checkingOwner &&
+          ownerAccess === "denied" &&
+          accessRequestStatus !== null ? (
+            <Pressable
+              onPress={
+                accessRequestStatus === "pending"
+                  ? checkAccessApproval
+                  : () => void submitAccessRequest()
+              }
+              disabled={requestingAccess}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                {
+                  alignSelf: "stretch",
+                  backgroundColor: c.accent,
+                  opacity: requestingAccess ? 0.6 : pressed ? 0.82 : 1,
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityState={{
+                busy: requestingAccess || loading,
+                disabled: requestingAccess,
+              }}
+              accessibilityLabel={
+                accessRequestStatus === "pending"
+                  ? "Check allocation access approval"
+                  : accessRequestStatus === "rejected"
+                    ? "Request allocation access again"
+                    : "Request allocation access"
+              }
+            >
+              <View style={styles.actionButtonContent}>
+                {requestingAccess || loading ? (
+                  <ActivityIndicator color={c.bg} />
+                ) : (
+                  <Ionicons
+                    name={
+                      accessRequestStatus === "pending"
+                        ? "refresh-outline"
+                        : "key-outline"
+                    }
+                    size={scale(16)}
+                    color={c.bg}
+                  />
+                )}
+                <Text style={[styles.primaryButtonText, { color: c.bg }]}>
+                  {requestingAccess
+                    ? "Sending request..."
+                    : accessRequestStatus === "pending"
+                      ? "Check approval status"
+                      : accessRequestStatus === "rejected"
+                        ? "Request access again"
+                        : "Request allocation access"}
+                </Text>
+              </View>
+            </Pressable>
+          ) : null}
+          {accessRequestError ? (
+            <Text style={[styles.copy, { color: c.danger, textAlign: "center" }]}>
+              {accessRequestError}
+            </Text>
+          ) : null}
+        </View>
+      </SystemAllocationShell>
+    );
+  }
 
   return (
     <SystemAllocationShell embedded={embedded}>

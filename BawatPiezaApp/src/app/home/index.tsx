@@ -35,6 +35,7 @@ import { ZONES_STORAGE_KEY } from "../../components/zone-management-screen";
 import {
   SITE_SPECS_STORAGE_KEY,
   siteKey,
+  type RoomKind,
   type SiteSpec,
 } from "../../components/home-dashboard/room-kind";
 import { scale } from "../../components/glass-ui";
@@ -432,13 +433,22 @@ export default function HomeScreen() {
           rooms?: {
             name?: string;
             bulbs?: number;
+            place_type?: RoomKind | "auto";
             site?: SiteSpec;
           }[];
         }[];
 
         fetchedZones = payloadChannels.map((ch) => {
-          const roomName = ch.rooms?.[0]?.name || `Room Channel ${ch.channel}`;
-          const bulbs = ch.rooms?.[0]?.bulbs || 1;
+          const room = ch.rooms?.[0];
+          const roomName = room?.name || `Room Channel ${ch.channel}`;
+          const bulbs = room?.bulbs || 1;
+          const site =
+            room?.site || room?.place_type
+              ? {
+                  ...room?.site,
+                  kind: room?.place_type ?? room?.site?.kind,
+                }
+              : savedSiteSpecs[siteKey(roomName)];
           return {
             id: `ch-${ch.channel}`,
             name: roomName,
@@ -446,8 +456,7 @@ export default function HomeScreen() {
             detail: `Relay CH${ch.channel} · ${bulbs} bulb${bulbs > 1 ? "s" : ""}`,
             on: false,
             channel: ch.channel,
-            site:
-              ch.rooms?.[0]?.site ?? savedSiteSpecs[siteKey(roomName)],
+            site,
           };
         });
       }
