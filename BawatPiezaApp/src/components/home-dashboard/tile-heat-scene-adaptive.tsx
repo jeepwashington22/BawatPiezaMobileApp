@@ -23,6 +23,7 @@ function scenePropsEqual(prev: SceneProps, next: SceneProps) {
   return (
     prev.mode === next.mode &&
     prev.isActive === next.isActive &&
+    prev.deviceStatus === next.deviceStatus &&
     prev.installedTileCount === next.installedTileCount &&
     prev.footsteps === next.footsteps &&
     prev.activeTile === next.activeTile &&
