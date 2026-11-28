@@ -98,12 +98,20 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
       return { icon: 'people-outline', tone: 'success' };
     case 'share_declined':
       return { icon: 'close-circle-outline', tone: 'warning' };
+    case 'device_access_changed':
+      return { icon: 'link-outline', tone: 'warning' };
+    case 'system_allocation_access_revoked':
+      return { icon: 'people-outline', tone: 'warning' };
     case 'battery_full':
       return { icon: 'battery-full-outline', tone: 'success' };
     case 'battery_usable':
       return { icon: 'battery-half-outline', tone: 'success' };
     case 'battery_low':
       return { icon: 'battery-dead-outline', tone: 'warning' };
+    case 'hub_offline':
+      return { icon: 'cloud-offline-outline', tone: 'danger' };
+    case 'hub_online':
+      return { icon: 'cloud-done-outline', tone: 'success' };
     case 'power_mode_changed':
       return { icon: 'flash-outline', tone: 'notice' };
     case 'system_allocation_ended':
