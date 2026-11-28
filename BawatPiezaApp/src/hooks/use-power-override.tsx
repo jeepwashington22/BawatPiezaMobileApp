@@ -46,6 +46,8 @@ type PowerOverrideContextValue = {
   shortCircuitZone: string;
   gridUnavailableConfirmationOpen: boolean;
   cancelGridUnavailable: () => void;
+  hubOfflineWarningOpen: boolean;
+  closeHubOfflineWarning: () => void;
   shutdownConfirmationOpen: boolean;
   shutdownConfirmationPercentage: number | null;
   confirmShutdown: () => void;
@@ -75,6 +77,7 @@ const SMOKE_EMERGENCY_STORAGE_KEY = "bawatpieza.smoke.emergency";
 const SHORT_CIRCUIT_STORAGE_KEY = "bawatpieza.short-circuit.emergency";
 const HUB_STORAGE_KEY = "bawatpieza_hub_id";
 const TELEMETRY_TOPIC_PREFIX = "bawatpieza/devices/";
+const HUB_TELEMETRY_STALE_MS = 15_000;
 /** How long the optimistic mode is trusted while waiting for the hub to confirm. */
 const PENDING_CONFIRM_MS = 8000;
 /**
@@ -138,6 +141,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
     useState(false);
   const [gridAvailable, setGridAvailable] = useState<boolean | null>(null);
   const [gridUnavailableConfirmationOpen, setGridUnavailableConfirmationOpen] = useState(false);
+  const [hubOfflineWarningOpen, setHubOfflineWarningOpen] = useState(false);
   const [shutdownConfirmationOpen, setShutdownConfirmationOpen] = useState(false);
   const [shutdownConfirmationPercentage, setShutdownConfirmationPercentage] =
     useState<number | null>(null);
@@ -148,6 +152,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
   const [batteryReservePercentage, setBatteryReservePercentage] = useState<number | null>(null);
   const mqttClientRef = useRef<Paho.Client | null>(null);
   const hubIdRef = useRef<string | null>(null);
+  const lastHubTelemetryAtRef = useRef<number | null>(null);
   const lastPowerModeEventByHubRef = useRef(new Map<string, string>());
   const overrideRef = useRef<PowerOverride>(null);
   const pendingOverrideRef = useRef<PowerOverride>(null);
@@ -207,6 +212,24 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
     if (shortCircuitActiveRef.current) {
       throw new Error("Power controls are locked until the short circuit is checked and reset at the hub.");
     }
+  }, []);
+
+  const blockIfHubOffline = useCallback(() => {
+    const lastTelemetryAt = lastHubTelemetryAtRef.current;
+    const now = Date.now();
+    if (
+      lastTelemetryAt !== null &&
+      now >= lastTelemetryAt &&
+      now - lastTelemetryAt <= HUB_TELEMETRY_STALE_MS
+    ) {
+      return false;
+    }
+    setHubOfflineWarningOpen(true);
+    return true;
+  }, []);
+
+  const closeHubOfflineWarning = useCallback(() => {
+    setHubOfflineWarningOpen(false);
   }, []);
 
   const ensureBatteryUsable = useCallback(() => {
@@ -374,6 +397,9 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
       if (client?.isConnected()) client.disconnect();
       activeHubId = hubId;
       hubIdRef.current = hubId;
+      lastHubTelemetryAtRef.current = null;
+      const telemetryTopic = `${TELEMETRY_TOPIC_PREFIX}${hubId}/telemetry`;
+      const statusTopic = `${TELEMETRY_TOPIC_PREFIX}${hubId}/status`;
 
       const nextClient = new Paho.Client(
         "broker.hivemq.com",
@@ -389,6 +415,19 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
         }
       };
       nextClient.onMessageArrived = (message: Paho.Message) => {
+        if (message.destinationName === statusTopic) {
+          try {
+            const status = JSON.parse(message.payloadString) as { status?: unknown };
+            if (status.status === "online" || status.status === "offline") {
+              lastHubTelemetryAtRef.current = null;
+            }
+          } catch (error) {
+            console.warn("[power-override] failed to parse hub connection status", error);
+          }
+          return;
+        }
+        if (message.destinationName !== telemetryTopic) return;
+        lastHubTelemetryAtRef.current = Date.now();
         try {
           const telemetry = JSON.parse(message.payloadString) as {
             power_mode?: unknown;
@@ -532,7 +571,8 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
         keepAliveInterval: 30,
         onSuccess: () => {
           if (!active || hubIdRef.current !== hubId) return;
-          nextClient.subscribe(`${TELEMETRY_TOPIC_PREFIX}${hubId}/telemetry`);
+          nextClient.subscribe(telemetryTopic);
+          nextClient.subscribe(statusTopic);
           const pending = pendingOverrideRef.current;
           if (
             pending &&
@@ -682,6 +722,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const applyOverride = useCallback(async (o: PowerOverride) => {
+    if (o !== null && blockIfHubOffline()) return;
     try {
       assertPowerControlsAvailable();
     } catch {
@@ -741,7 +782,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
           clearPendingMode();
         }
       });
-  }, [assertPowerControlsAvailable, clearPendingMode, startPendingMode]);
+  }, [assertPowerControlsAvailable, blockIfHubOffline, clearPendingMode, startPendingMode]);
 
   const performOverride = useCallback(async (o: PowerOverride) => {
     if (o === "battery" && !ensureBatteryUsable()) return;
@@ -768,6 +809,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
   ]);
 
   const setOverride = useCallback(async (o: PowerOverride) => {
+    if (o !== null && blockIfHubOffline()) return;
     try {
       assertPowerControlsAvailable();
     } catch {
@@ -797,6 +839,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
     await performOverride(o);
   }, [
     assertPowerControlsAvailable,
+    blockIfHubOffline,
     gridAvailable,
     performOverride,
     runWithAllocationInterlock,
@@ -838,6 +881,8 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
       shortCircuitZone,
       gridUnavailableConfirmationOpen,
       cancelGridUnavailable,
+      hubOfflineWarningOpen,
+      closeHubOfflineWarning,
       shutdownConfirmationOpen,
       shutdownConfirmationPercentage,
       confirmShutdown,
@@ -868,6 +913,8 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
       shortCircuitZone,
       gridUnavailableConfirmationOpen,
       cancelGridUnavailable,
+      hubOfflineWarningOpen,
+      closeHubOfflineWarning,
       shutdownConfirmationOpen,
       shutdownConfirmationPercentage,
       confirmShutdown,

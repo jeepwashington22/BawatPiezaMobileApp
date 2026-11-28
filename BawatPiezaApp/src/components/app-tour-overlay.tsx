@@ -111,8 +111,8 @@ function TourWelcome({ onStart, onDismiss }: { onStart: () => void; onDismiss: (
         </View>
         <Text style={[styles.welcomeTitle, { color: c.text }]}>Welcome to Bawat Pieza</Text>
         <Text style={[styles.welcomeBody, { color: c.muted }]}>
-          Take a 30-second quick tour to learn where your battery, live readings, zones and
-          foot-traffic heatmap live.
+          Take a quick tour of the live 3D simulation, power mode, grid readings,
+          energy graph, room controls and navigation.
         </Text>
 
         <Pressable
