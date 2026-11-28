@@ -49,6 +49,8 @@ import {
 
 const BRAND_ORANGE = "#F5A220";
 const BRAND_ORANGE_DARK = "#E6641F";
+const DEVICE_TELEMETRY_TIMEOUT_MS = 15_000;
+const DEVICE_STATUS_CACHE_PREFIX = "bawatpieza_device_status:";
 
 const getDateKey = (d: Date) => {
   const year = d.getFullYear();
@@ -93,6 +95,12 @@ type HubTelemetry = {
   smoke_zone?: unknown;
   smoke_event_id?: unknown;
   event?: unknown;
+};
+
+type HubConnectionStatus = "online" | "offline";
+type CachedHubConnectionStatus = {
+  status: HubConnectionStatus;
+  updatedAtMs: number;
 };
 
 type HardwareTestSettings = {
@@ -207,7 +215,7 @@ export default function HomeScreen() {
 
   const [batteryPct, setBatteryPct] = useState<number | null>(null);
   const [livePower, setLivePower] = useState<number | null>(null);
-  const [displayVoltage, setDisplayVoltage] = useState<string>("--");
+  const [displayVoltage, setDisplayVoltage] = useState<string>("0.00");
   const [gridVoltage, setGridVoltage] = useState<number | null>(null);
   const [gridCurrent, setGridCurrent] = useState<number | null>(null);
   const [gridPower, setGridPower] = useState<number | null>(null);
@@ -221,6 +229,28 @@ export default function HomeScreen() {
   const [mqttStatus, setMqttStatus] = useState<
     "Connecting..." | "Live" | "Offline"
   >("Connecting...");
+  const [mqttHubStatus, setMqttHubStatus] =
+    useState<HubConnectionStatus | null>(null);
+  const [mqttHubStatusAtMs, setMqttHubStatusAtMs] = useState<number | null>(
+    null,
+  );
+  const [cachedHubStatus, setCachedHubStatus] =
+    useState<CachedHubConnectionStatus | null>(null);
+  const [lastTelemetryAtMs, setLastTelemetryAtMs] = useState<number | null>(
+    null,
+  );
+  const [mqttConnectedAtMs, setMqttConnectedAtMs] = useState<number | null>(
+    null,
+  );
+  const [deviceStatusClockMs, setDeviceStatusClockMs] = useState(() => Date.now());
+  const statusHubIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    const interval = setInterval(
+      () => setDeviceStatusClockMs(Date.now()),
+      5_000,
+    );
+    return () => clearInterval(interval);
+  }, []);
   const [systemAllocationStatus, setSystemAllocationStatus] =
     useState<SystemAllocationStatus | null>(null);
   const [systemAllocationClockMs, setSystemAllocationClockMs] = useState(
@@ -228,6 +258,34 @@ export default function HomeScreen() {
   );
   const [refreshing, setRefreshing] = useState(false);
   const [isSharedUser, setIsSharedUser] = useState(false);
+  const hasFreshTelemetry =
+    lastTelemetryAtMs !== null &&
+    deviceStatusClockMs - lastTelemetryAtMs <= DEVICE_TELEMETRY_TIMEOUT_MS;
+  const hasFreshMqttStatus =
+    mqttHubStatusAtMs !== null &&
+    deviceStatusClockMs - mqttHubStatusAtMs <= DEVICE_TELEMETRY_TIMEOUT_MS;
+  const hasFreshCachedStatus =
+    cachedHubStatus !== null &&
+    deviceStatusClockMs - cachedHubStatus.updatedAtMs <= DEVICE_TELEMETRY_TIMEOUT_MS;
+  const deviceStatus =
+    mqttHubStatus === "offline"
+      ? "Offline"
+      : hasFreshTelemetry
+        ? "Online"
+        : mqttHubStatus === "online" && hasFreshMqttStatus
+          ? "Online"
+          : mqttStatus === "Offline"
+            ? "Offline"
+            : hasFreshCachedStatus
+              ? cachedHubStatus.status === "online"
+                ? "Online"
+                : "Offline"
+              : mqttConnectedAtMs !== null &&
+                  deviceStatusClockMs - mqttConnectedAtMs <= DEVICE_TELEMETRY_TIMEOUT_MS
+                ? "Connecting..."
+                : mqttStatus === "Connecting..."
+                  ? "Connecting..."
+                  : "Offline";
 
   const [zones, setZones] = useState<DashboardZone[]>([]);
 
@@ -538,7 +596,7 @@ export default function HomeScreen() {
       const day = getDateKey(new Date(log.created_at));
       const total = dailyTotals.get(day) ?? { footsteps: 0, energyJ: 0 };
       total.footsteps += 1;
-      total.energyJ += Number(log.energy_j ?? 0);
+      total.energyJ += readTelemetryNumber(log.energy_j) ?? 0;
       dailyTotals.set(day, total);
     }
 
@@ -601,7 +659,7 @@ export default function HomeScreen() {
     }
     setBatteryPct(null);
     setLivePower(null);
-    setDisplayVoltage("--");
+    setDisplayVoltage("0.00");
     setGridVoltage(null);
     setGridCurrent(null);
     setGridPower(null);
@@ -611,6 +669,12 @@ export default function HomeScreen() {
     setZones([]);
     setHubPowerMode(null);
     setGridAcAvailable(null);
+    setMqttHubStatus(null);
+    setMqttHubStatusAtMs(null);
+    setCachedHubStatus(null);
+    statusHubIdRef.current = null;
+    setLastTelemetryAtMs(null);
+    setMqttConnectedAtMs(null);
     setHasLoadedGenerationSummary(true);
     setMqttStatus("Offline");
   }, [hasDevice]);
@@ -622,10 +686,48 @@ export default function HomeScreen() {
     try {
       const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
       if (!hubId) {
+        setMqttHubStatus(null);
+        setMqttHubStatusAtMs(null);
+        setCachedHubStatus(null);
+        statusHubIdRef.current = null;
+        setLastTelemetryAtMs(null);
+        setMqttConnectedAtMs(null);
         setMqttStatus("Offline");
         setRefreshing(false);
         return;
       }
+
+      const statusCacheKey = `${DEVICE_STATUS_CACHE_PREFIX}${hubId}`;
+      const telemetryTopic = `bawatpieza/devices/${hubId}/telemetry`;
+      const statusTopic = `bawatpieza/devices/${hubId}/status`;
+      if (statusHubIdRef.current !== hubId) {
+        statusHubIdRef.current = hubId;
+        setMqttHubStatus(null);
+        setMqttHubStatusAtMs(null);
+        setCachedHubStatus(null);
+        setLastTelemetryAtMs(null);
+        setMqttConnectedAtMs(null);
+      }
+      void AsyncStorage.getItem(statusCacheKey)
+        .then((cachedValue) => {
+          if (!cachedValue || statusHubIdRef.current !== hubId) return;
+          const parsed = JSON.parse(cachedValue) as Partial<CachedHubConnectionStatus>;
+          if (
+            (parsed.status === "online" || parsed.status === "offline") &&
+            typeof parsed.updatedAtMs === "number" &&
+            Number.isFinite(parsed.updatedAtMs) &&
+            parsed.updatedAtMs <= Date.now()
+          ) {
+            setCachedHubStatus({
+              status: parsed.status,
+              updatedAtMs: parsed.updatedAtMs,
+            });
+            setDeviceStatusClockMs(Date.now());
+          }
+        })
+        .catch((error) => {
+          console.warn("[dashboard] failed to load cached hub status", error);
+        });
 
       const clientId = `app-home-${Math.random().toString(16).substring(2, 8)}`;
       client = new Paho.Client("broker.hivemq.com", 8884, clientId);
@@ -641,6 +743,35 @@ export default function HomeScreen() {
       };
 
       client.onMessageArrived = (message: Paho.Message) => {
+        const receivedAtMs = Date.now();
+        if (message.destinationName === statusTopic) {
+          try {
+            const data = JSON.parse(message.payloadString) as {
+              status?: unknown;
+            };
+            if (data.status !== "online" && data.status !== "offline") return;
+            const status: HubConnectionStatus = data.status;
+            const cachedStatus = { status, updatedAtMs: receivedAtMs };
+            setMqttHubStatus(status);
+            setMqttHubStatusAtMs(receivedAtMs);
+            setCachedHubStatus(cachedStatus);
+            setDeviceStatusClockMs(receivedAtMs);
+            void AsyncStorage.setItem(
+              statusCacheKey,
+              JSON.stringify(cachedStatus),
+            ).catch((error) => {
+              console.warn("[dashboard] failed to cache hub status", error);
+            });
+          } catch (error) {
+            console.error("[dashboard] could not parse hub status", error);
+          }
+          return;
+        }
+        if (message.destinationName !== telemetryTopic) return;
+        setLastTelemetryAtMs(receivedAtMs);
+        setMqttHubStatus("online");
+        setMqttHubStatusAtMs(receivedAtMs);
+        setDeviceStatusClockMs(receivedAtMs);
         try {
           const data = JSON.parse(message.payloadString) as HubTelemetry;
 
@@ -758,9 +889,13 @@ export default function HomeScreen() {
 
       client.connect({
         onSuccess: () => {
+          const connectedAtMs = Date.now();
+          setMqttConnectedAtMs(connectedAtMs);
+          setDeviceStatusClockMs(connectedAtMs);
           setMqttStatus("Live");
           setRefreshing(false);
-          client?.subscribe(`bawatpieza/devices/${hubId}/telemetry`);
+          client?.subscribe(statusTopic);
+          client?.subscribe(telemetryTopic);
         },
         onFailure: () => {
           setMqttStatus("Offline");
@@ -964,11 +1099,19 @@ export default function HomeScreen() {
   const displayedBatteryPct = hardwareTestSettings?.enabled
     ? hardwareTestSettings.battery_percentage
     : batteryPct;
+  const isCheckingDeviceStatus =
+    isActive && deviceStatus === "Connecting...";
   const isLoadingDashboardData =
-    hasDevice === null || (isActive && !hasLoadedGenerationSummary);
+    hasDevice === null ||
+    (isActive && (!hasLoadedGenerationSummary || isCheckingDeviceStatus));
 
   const stats = [
-    { label: "Voltage", value: Number(displayVoltage), decimals: 2, unit: "V" },
+    {
+      label: "Voltage",
+      value: readTelemetryNumber(displayVoltage) ?? 0,
+      decimals: 2,
+      unit: "V",
+    },
     { label: "Power", value: livePower ?? 0, unit: "W" },
     { label: "Footsteps", value: footsteps.toLocaleString(), unit: "Steps" },
   ];
@@ -976,7 +1119,10 @@ export default function HomeScreen() {
   const generationTotalsByDay = new Map(
     generationByDay.map((row) => [
       row.log_day,
-      { footsteps: Number(row.footsteps), kwh: Number(row.generated_kwh) },
+      {
+        footsteps: readTelemetryNumber(row.footsteps) ?? 0,
+        kwh: readTelemetryNumber(row.generated_kwh) ?? 0,
+      },
     ]),
   );
 
@@ -1121,7 +1267,14 @@ export default function HomeScreen() {
         }
       >
         {isLoadingDashboardData ? (
-          <LoadingScreen label="Loading dashboard..." size="md" />
+          <LoadingScreen
+            label={
+              isCheckingDeviceStatus
+                ? "Checking device status..."
+                : "Loading dashboard..."
+            }
+            size="md"
+          />
         ) : (
           <>
             <View
@@ -1261,7 +1414,7 @@ export default function HomeScreen() {
               gridCurrent={gridCurrent}
               gridPower={gridPower}
               gridEnergyKwh={gridEnergyKwh}
-              mqttStatus={mqttStatus}
+              deviceStatus={deviceStatus}
               batteryCardInk={batteryCardInk}
               batteryCardMutedInk={batteryCardMutedInk}
               statsPop={statsPop}

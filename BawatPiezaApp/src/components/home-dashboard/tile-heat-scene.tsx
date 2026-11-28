@@ -427,6 +427,7 @@ function FlowParticle({
 type Props = {
   mode: Mode;
   isActive: boolean;
+  deviceStatus: "Connecting..." | "Online" | "Offline";
   installedTileCount: number;
   footsteps: number;
   batteryPct: number | null;
@@ -448,6 +449,7 @@ type Props = {
 export function TileHeatScene({
   mode,
   isActive,
+  deviceStatus,
   installedTileCount,
   footsteps,
   batteryPct,
@@ -479,7 +481,11 @@ export function TileHeatScene({
     [cells, n, traffic],
   );
 
-  const roomList = bulbs.slice(0, MAX_ROOMS).map((b) => b && powerMode !== "shutdown");
+  const isHubOnline = isActive && deviceStatus === "Online";
+  const isHubOffline = isActive && deviceStatus === "Offline";
+  const roomList = bulbs
+    .slice(0, MAX_ROOMS)
+    .map((b) => isHubOnline && b && powerMode !== "shutdown");
   const world = useMemo(
     () => buildWorld(cells, roomList.length),
     [cells, roomList.length],
@@ -668,15 +674,23 @@ export function TileHeatScene({
   rooms.forEach((r, i) => shadowQuad(`room${i}`, r.x0, r.y0, ROOM_W, ROOM_D, 0.25));
 
   const mode3 = powerMode === "grid" || powerMode === "battery" || powerMode === "shutdown" ? powerMode : null;
-  const gridLive = isActive && mode3 === "grid";
-  const batLive = isActive && mode3 === "battery";
-  const isShutdown = isActive && mode3 === "shutdown";
-  const supplyColor = gridLive ? GRID_GREEN : batLive ? BRAND_ORANGE : isShutdown ? SHUTDOWN_RED : IDLE_GREY;
-  const supplyOp = gridLive || batLive ? 0.95 : isShutdown ? 0.6 : 0.3;
+  const gridLive = isActive && isHubOnline && mode3 === "grid";
+  const batLive = isActive && isHubOnline && mode3 === "battery";
+  const isShutdown = isActive && isHubOnline && mode3 === "shutdown";
+  const supplyColor = isHubOffline
+    ? SHUTDOWN_RED
+    : gridLive
+      ? GRID_GREEN
+      : batLive
+        ? BRAND_ORANGE
+        : isShutdown
+          ? SHUTDOWN_RED
+          : IDLE_GREY;
+  const supplyOp = gridLive || batLive ? 0.95 : isShutdown ? 0.6 : isHubOnline ? 0.3 : 0.12;
 
   const wireLines: LineItem[] = [];
   const wireColor = BRAND_ORANGE;
-  const wireOp = isActive ? 0.55 : 0.2;
+  const wireOp = isActive && isHubOnline ? 0.55 : 0.2;
   const midX = ctrl.x + ctrl.w / 2;
   const trunkY = Y + ZONE_GAP / 2;
   // generation path: tiles -> battery
@@ -689,8 +703,8 @@ export function TileHeatScene({
   const gridY = yf + 0.36;
   const bc = batLive ? BRAND_ORANGE : IDLE_GREY;
   const gc = gridLive ? GRID_GREEN : IDLE_GREY;
-  const bo = batLive ? 0.95 : 0.3;
-  const go = gridLive ? 0.95 : 0.3;
+  const bo = batLive ? 0.95 : isHubOnline ? 0.3 : 0.12;
+  const go = gridLive ? 0.95 : isHubOnline ? 0.3 : 0.12;
   wireLines.push({ a: [bx, yf, 0.05], b: [bx, batY, 0.05], stroke: bc, w: 2, opacity: bo });
   wireLines.push({ a: [bx, batY, 0.05], b: [midX, batY, 0.05], stroke: bc, w: 2, opacity: bo });
   wireLines.push({ a: [gx, yf, 0.05], b: [gx, gridY, 0.05], stroke: gc, w: 2, opacity: go });
@@ -821,7 +835,11 @@ export function TileHeatScene({
         noShade: true,
       }),
       front("ctrl-disp-bar", ctrl.x + 0.22, ctrl.x + ctrl.w - 0.3, ctrl.h - 0.67, ctrl.h - 0.58, {
-        fill: isShutdown ? SHUTDOWN_RED : BRAND_ORANGE,
+        fill: isHubOffline || isShutdown
+          ? SHUTDOWN_RED
+          : isHubOnline
+            ? BRAND_ORANGE
+            : IDLE_GREY,
         noShade: true,
       }),
       front("ctrl-led", ctrl.x + 0.17, ctrl.x + 0.27, ctrl.h - 1.0, ctrl.h - 0.9, {
@@ -831,11 +849,15 @@ export function TileHeatScene({
       ...(isShutdown
         ? [front("ctrl-led-sd", ctrl.x + 0.14, ctrl.x + 0.3, ctrl.h - 1.03, ctrl.h - 0.87, { fill: SHUTDOWN_RED, noShade: true })]
         : []),
-      front("ctrl-led-on", ctrl.x + 0.17, ctrl.x + 0.27, ctrl.h - 1.0, ctrl.h - 0.9, {
-        fill: "#38BDF8",
-        noShade: true,
-        anim: pulseLed,
-      }),
+      ...(isHubOffline
+        ? [front("ctrl-led-offline", ctrl.x + 0.14, ctrl.x + 0.3, ctrl.h - 1.03, ctrl.h - 0.87, { fill: SHUTDOWN_RED, noShade: true })]
+        : isHubOnline
+          ? [front("ctrl-led-on", ctrl.x + 0.17, ctrl.x + 0.27, ctrl.h - 1.0, ctrl.h - 0.9, {
+              fill: "#38BDF8",
+              noShade: true,
+              anim: pulseLed,
+            })]
+          : []),
     );
     const center: V3 = [ctrl.x + ctrl.w / 2, ctrl.y + ctrl.d / 2, ctrl.h / 2];
     groups.push({
@@ -880,11 +902,11 @@ export function TileHeatScene({
     for (let i = 0; i < 5 && !interacting; i += 1) {
       faces.push(
         front(`bat-seg${i}`, sx0b + i * segW + 0.03, sx0b + (i + 1) * segW - 0.03, 0.27, bat.h - 0.27, {
-          fill: i < filled ? BRAND_ORANGE : "#3A4150",
+          fill: isHubOnline && i < filled ? BRAND_ORANGE : "#3A4150",
         }),
       );
     }
-    if (!interacting) faces.push(
+    if (!interacting && isHubOnline) faces.push(
       front("bat-glow", bat.x, bat.x + bat.w, 0, bat.h, {
         fill: BRAND_ORANGE,
         anim: pulseGlow,
@@ -901,7 +923,7 @@ export function TileHeatScene({
           id: "bat",
           center,
           faces,
-          sprites: interacting ? [] : [
+          sprites: interacting || !isHubOnline ? [] : [
             {
               p: [bat.x + bat.w / 2, yf, bat.h / 2],
               r: 0.9,
@@ -1487,14 +1509,18 @@ export function TileHeatScene({
   const hintColor = dark ? "rgba(255,255,255,0.55)" : "rgba(10,42,74,0.55)";
   const supplyLabel = !isActive
     ? "no device"
-    : mode3 === "grid"
-      ? "Utility grid"
-      : mode3 === "battery"
-        ? "Battery"
-        : mode3 === "shutdown"
-          ? "nothing (shutdown)"
-          : "unknown";
-  const supplyDetail = !isActive
+    : isHubOffline
+      ? "hub offline"
+      : !isHubOnline
+        ? "checking hub"
+        : mode3 === "grid"
+          ? "Utility grid"
+          : mode3 === "battery"
+            ? "Battery"
+            : mode3 === "shutdown"
+              ? "nothing (shutdown)"
+              : "unknown";
+  const supplyDetail = !isActive || !isHubOnline
     ? ""
     : mode3 === "grid"
       ? [
@@ -1546,7 +1572,15 @@ export function TileHeatScene({
             lbl(
               "l-ctrl",
               [midX, ctrl.y + ctrl.d / 2, ctrl.h + 0.25],
-              isShutdown ? "CONTROL BOX · SHUTDOWN" : "CONTROL BOX",
+              !isActive
+                ? "NO DEVICE"
+                : isHubOffline
+                  ? "CONTROL BOX"
+                  : !isHubOnline
+                    ? "CHECKING HUB"
+                    : isShutdown
+                      ? "CONTROL BOX · SHUTDOWN"
+                      : "CONTROL BOX",
               isShutdown ? SHUTDOWN_RED : ink,
             ),
             lbl("l-bat", [bx, bat.y + bat.d / 2, bat.h + 0.25], "BATTERY"),
@@ -1572,52 +1606,60 @@ export function TileHeatScene({
           ))}
       </Svg>
 
-      <View
-        pointerEvents="none"
-        style={{ position: "absolute", left: scale(2), top: scale(2) }}
-      >
+      {!isHubOffline ? (
         <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingHorizontal: scale(6),
-            paddingVertical: scale(3),
-            borderRadius: scale(10),
-            backgroundColor: dark ? "rgba(255,255,255,0.1)" : "rgba(10,42,74,0.07)",
-            alignSelf: "flex-start",
-          }}
+          pointerEvents="none"
+          style={{ position: "absolute", left: scale(2), top: scale(2) }}
         >
           <View
             style={{
-              width: scale(6),
-              height: scale(6),
-              borderRadius: scale(3),
-              marginRight: scale(4),
-              backgroundColor: supplyColor,
-            }}
-          />
-          <Text
-            style={{
-              fontSize: scale(7),
-              fontWeight: isShutdown ? "700" : undefined,
-              color: isShutdown ? SHUTDOWN_RED : dark ? "#FFFFFF" : "#0A2A4A",
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: scale(6),
+              paddingVertical: scale(3),
+              borderRadius: scale(10),
+              backgroundColor: dark ? "rgba(255,255,255,0.1)" : "rgba(10,42,74,0.07)",
+              alignSelf: "flex-start",
             }}
           >
-            {isShutdown ? "SHUTDOWN · no power to bulbs" : `Bulbs powered by ${supplyLabel}`}
-          </Text>
+            <View
+              style={{
+                width: scale(6),
+                height: scale(6),
+                borderRadius: scale(3),
+                marginRight: scale(4),
+                backgroundColor: supplyColor,
+              }}
+            />
+            <Text
+              style={{
+                fontSize: scale(7),
+                fontWeight: isShutdown ? "700" : undefined,
+                color: isShutdown ? SHUTDOWN_RED : dark ? "#FFFFFF" : "#0A2A4A",
+              }}
+            >
+              {!isActive
+                ? "NO PAIRED HUB"
+                : !isHubOnline
+                  ? "CHECKING HUB STATUS"
+                  : isShutdown
+                    ? "SHUTDOWN · no power to bulbs"
+                    : `Bulbs powered by ${supplyLabel}`}
+            </Text>
+          </View>
+          {supplyDetail ? (
+            <Text style={{ fontSize: scale(6), color: hintColor, marginLeft: scale(6), marginTop: scale(2) }}>
+              {supplyDetail}
+            </Text>
+          ) : null}
         </View>
-        {supplyDetail ? (
-          <Text style={{ fontSize: scale(6), color: hintColor, marginLeft: scale(6), marginTop: scale(2) }}>
-            {supplyDetail}
-          </Text>
-        ) : null}
-      </View>
+      ) : null}
 
       {/* in-scene light switch for every room (same action as the switch below) */}
       {rooms.map((r, i) => {
         const [lx, ly] = pr([(r.x0 + r.x1) / 2, r.y0, CEIL_Z + 0.2]);
-        const on = !!bulbs[i];
-        const off = roomSwitchDisabled || !onToggleRoom;
+        const on = !!roomList[i];
+        const off = roomSwitchDisabled || !isHubOnline || !onToggleRoom;
         const TW = scale(26);
         const TH = scale(14);
         const K = scale(10);
