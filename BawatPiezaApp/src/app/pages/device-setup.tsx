@@ -91,28 +91,34 @@ export default function DeviceSetupScreen() {
   const [saving, setSaving] = useState(false);
   const [setupComplete, setSetupComplete] = useState(false);
   const [activeHubId, setActiveHubId] = useState<string>("");
+  const [showAllocationInfo, setShowAllocationInfo] = useState(false);
+  const [navigationError, setNavigationError] = useState("");
+  const [navigatingAfterSetup, setNavigatingAfterSetup] = useState(false);
 
-  useEffect(() => {
-    if (!setupComplete) return;
-    const redirectTimer = setTimeout(() => {
-      void (async () => {
-        try {
-          if (user?.id) {
-            await AsyncStorage.removeItem(deviceSetupRequiredKey(user.id));
-          }
-          if (returnTo === "heatmap") {
-            router.back();
-            return;
-          }
-          router.replace("/pages/system-allocation?autoMeasure=true");
-        } catch (redirectError) {
-          console.error("[device-setup] Redirect error:", redirectError);
-          setError("Setup was saved, but the dashboard could not be opened.");
-        }
-      })();
-    }, 2000);
-    return () => clearTimeout(redirectTimer);
-  }, [router, returnTo, setupComplete, user]);
+  const continueAfterSetup = async (
+    destination: "allocation" | "dashboard" | "heatmap",
+  ) => {
+    if (navigatingAfterSetup) return;
+    setNavigatingAfterSetup(true);
+    setNavigationError("");
+    try {
+      if (user?.id) {
+        await AsyncStorage.removeItem(deviceSetupRequiredKey(user.id));
+      }
+      if (destination === "heatmap") {
+        router.back();
+      } else if (destination === "allocation") {
+        router.replace("/pages/system-allocation?autoMeasure=true");
+      } else {
+        router.replace("/home");
+      }
+    } catch (navigationErr) {
+      console.error("[device-setup] Post-setup navigation failed:", navigationErr);
+      setNavigationError("Setup was saved, but the selected screen could not be opened.");
+    } finally {
+      setNavigatingAfterSetup(false);
+    }
+  };
 
   useEffect(() => {
     void loadLocalHardwareConfiguration();
@@ -755,7 +761,18 @@ export default function DeviceSetupScreen() {
         )}
       </ScreenShell>
 
-      <Modal visible={setupComplete} transparent animationType="fade">
+      <Modal
+        visible={setupComplete}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          if (showAllocationInfo) {
+            setShowAllocationInfo(false);
+          } else {
+            void continueAfterSetup(returnTo === "heatmap" ? "heatmap" : "dashboard");
+          }
+        }}
+      >
         <View style={styles.successOverlay}>
           <View
             style={[
@@ -764,20 +781,113 @@ export default function DeviceSetupScreen() {
             ]}
           >
             <Ionicons
-              name="checkmark-circle"
+              name={showAllocationInfo ? "flash-outline" : "checkmark-circle"}
               size={scale(46)}
-              color="#16A34A"
+              color={showAllocationInfo ? "#F97316" : "#16A34A"}
               style={styles.successIcon}
             />
             <Text style={[styles.successTitle, { color: c.text }]}>
-              Setup Complete
+              {showAllocationInfo ? "What is System Allocation?" : "Setup Complete"}
             </Text>
             <Text style={[styles.successCopy, { color: c.muted }]}>
-              F1 hub pairing and hardware configuration saved successfully.
-              {returnTo === "heatmap"
-                ? " Returning to Heatmap..."
-                : " Redirecting to your dashboard..."}
+              {showAllocationInfo
+                ? "System Allocation uses each room's measured power, priority, schedule, and available battery capacity to estimate how long rooms can run. It creates a runtime plan and can switch room relays at their scheduled times. This is optional; you can still monitor the hub and switch Grid or Battery from the dashboard."
+                : returnTo === "heatmap"
+                  ? "Your F1 hub and hardware configuration are saved. Return to Heatmap when you are ready."
+                  : "Your F1 hub pairing and room configuration are saved. Choose whether to set up a room runtime plan or go straight to the dashboard."}
             </Text>
+            {navigationError ? (
+              <Text style={styles.navigationError}>{navigationError}</Text>
+            ) : null}
+            <View style={styles.successActions}>
+              {showAllocationInfo ? (
+                <>
+                  <Pressable
+                    onPress={() => void continueAfterSetup("allocation")}
+                    disabled={navigatingAfterSetup}
+                    style={[
+                      styles.successPrimaryButton,
+                      navigatingAfterSetup && { opacity: 0.65 },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Continue to System Allocation setup"
+                  >
+                    {navigatingAfterSetup ? (
+                      <ActivityIndicator color="#FFFFFF" />
+                    ) : (
+                      <Ionicons name="arrow-forward" size={scale(16)} color="#FFFFFF" />
+                    )}
+                    <Text style={styles.successPrimaryText}>
+                      Continue to System Allocation
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => setShowAllocationInfo(false)}
+                    disabled={navigatingAfterSetup}
+                    style={[
+                      styles.successSecondaryButton,
+                      { borderColor: c.line },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Back to setup choices"
+                  >
+                    <Text style={[styles.successSecondaryText, { color: c.text }]}>
+                      Back
+                    </Text>
+                  </Pressable>
+                </>
+              ) : returnTo === "heatmap" ? (
+                <Pressable
+                  onPress={() => void continueAfterSetup("heatmap")}
+                  disabled={navigatingAfterSetup}
+                  style={[
+                    styles.successPrimaryButton,
+                    navigatingAfterSetup && { opacity: 0.65 },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Return to Heatmap"
+                >
+                  {navigatingAfterSetup ? (
+                    <ActivityIndicator color="#FFFFFF" />
+                  ) : (
+                    <Ionicons name="arrow-back" size={scale(16)} color="#FFFFFF" />
+                  )}
+                  <Text style={styles.successPrimaryText}>Return to Heatmap</Text>
+                </Pressable>
+              ) : (
+                <>
+                  <Pressable
+                    onPress={() => {
+                      setNavigationError("");
+                      setShowAllocationInfo(true);
+                    }}
+                    style={styles.successPrimaryButton}
+                    accessibilityRole="button"
+                    accessibilityLabel="Learn about System Allocation"
+                  >
+                    <Ionicons name="flash-outline" size={scale(16)} color="#FFFFFF" />
+                    <Text style={styles.successPrimaryText}>
+                      Set up System Allocation
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void continueAfterSetup("dashboard")}
+                    disabled={navigatingAfterSetup}
+                    style={[
+                      styles.successSecondaryButton,
+                      { borderColor: c.line },
+                      navigatingAfterSetup && { opacity: 0.65 },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Go to Dashboard"
+                  >
+                    <Text style={[styles.successSecondaryText, { color: c.text }]}>
+                      Go to Dashboard
+                    </Text>
+                  </Pressable>
+                </>
+              )}
+            </View>
           </View>
         </View>
       </Modal>
@@ -1005,6 +1115,46 @@ const styles = StyleSheet.create({
     fontSize: scale(11),
     fontFamily: fonts.medium,
     lineHeight: scale(17),
+    textAlign: "center",
+    marginTop: scale(8),
+  },
+  successActions: {
+    alignSelf: "stretch",
+    gap: scale(9),
+    marginTop: scale(18),
+  },
+  successPrimaryButton: {
+    minHeight: scale(46),
+    borderRadius: scale(14),
+    backgroundColor: "#F97316",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: scale(8),
+    paddingHorizontal: scale(14),
+  },
+  successPrimaryText: {
+    color: "#FFFFFF",
+    fontSize: scale(11),
+    fontFamily: fonts.extrabold,
+  },
+  successSecondaryButton: {
+    minHeight: scale(44),
+    borderRadius: scale(14),
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: scale(14),
+  },
+  successSecondaryText: {
+    fontSize: scale(11),
+    fontFamily: fonts.extrabold,
+  },
+  navigationError: {
+    color: "#DC2626",
+    fontSize: scale(10),
+    fontFamily: fonts.semibold,
+    lineHeight: scale(15),
     textAlign: "center",
     marginTop: scale(8),
   },

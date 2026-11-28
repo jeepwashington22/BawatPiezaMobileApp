@@ -45,6 +45,7 @@ export default function DeviceScreen() {
 
   // Real-time status state for this screen
   const [deviceStatus, setDeviceStatus] = useState("Offline");
+  const deviceStatusRef = useRef(deviceStatus);
   const [waitingForRestart, setWaitingForRestart] = useState(false);
   const [mqttPing, setMqttPing] = useState(8);
 
@@ -174,6 +175,10 @@ export default function DeviceScreen() {
   }, []);
 
   // === REAL-TIME STATUS WATCHDOG ===
+  useEffect(() => {
+    deviceStatusRef.current = deviceStatus;
+  }, [deviceStatus]);
+
   useEffect(() => {
     if (!hubId) return;
 
@@ -332,8 +337,21 @@ export default function DeviceScreen() {
     }
   };
 
+  const requireOnlineHub = (action: "restart" | "disconnect") => {
+    if (deviceStatusRef.current === "Online") return true;
+    showModal(
+      "Hub Must Be Online",
+      action === "restart"
+        ? "Power on the hub and connect it to Wi-Fi before restarting. Wait until Network Status shows Online so the hub can receive the restart command."
+        : "Power on the hub and connect it to Wi-Fi before disconnecting. Wait until Network Status shows Online, then try again. This lets the hub receive the unlink command before its pairing is removed.",
+      "warning",
+    );
+    return false;
+  };
+
   // --- RESTART LOGIC ---
   const confirmRestart = () => {
+    if (!requireOnlineHub("restart")) return;
     showModal(
       "Restart Hub",
       "This will reboot the hub. It will reconnect automatically after a few seconds. Continue?",
@@ -345,6 +363,7 @@ export default function DeviceScreen() {
   };
 
   const performRestart = async () => {
+    if (!requireOnlineHub("restart")) return;
     setRestarting(true);
     if (hubId) {
       const cleanHubId = hubId.replace(/:/g, "").toLowerCase();
@@ -407,6 +426,7 @@ export default function DeviceScreen() {
 
   // --- UNLINK LOGIC ---
   const confirmUnlink = () => {
+    if (!requireOnlineHub("disconnect")) return;
     showModal(
       canUnlink ? "Unlink Hub" : "Disconnect Shared Device",
       canUnlink
@@ -420,6 +440,7 @@ export default function DeviceScreen() {
   };
 
   const performUnlink = async () => {
+    if (!requireOnlineHub("disconnect")) return;
     setUnlinking(true);
     unlinkInProgressRef.current = true;
     accessRefreshIdRef.current += 1;
@@ -434,6 +455,38 @@ export default function DeviceScreen() {
       const user = data.session?.user;
       if (!user) {
         throw new Error("Your session expired. Please sign in again.");
+      }
+
+      const token = data.session?.access_token;
+      let accessCleanupSucceeded = false;
+      if (token && targetHubId) {
+        try {
+          const response = await apiFetch("/accounts/device-access", {
+            method: "DELETE",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              hub_id: targetHubId,
+              disconnect_mode: canUnlink ? "owner" : "shared",
+            }),
+            timeoutMs: 6_000,
+          });
+          if (!response.ok) {
+            const responseText = await response.text();
+            throw new Error(
+              `Device access notification failed (${response.status})${responseText ? `: ${responseText.slice(0, 300)}` : ""}`,
+            );
+          }
+          accessCleanupSucceeded = true;
+          clearApiGetCache("/accounts/device-access");
+        } catch (apiErr) {
+          console.warn(
+            "[device-unlink] Backend notification failed before local cleanup.",
+            apiErr,
+          );
+        }
       }
 
       if (targetHubId) {
@@ -503,26 +556,34 @@ export default function DeviceScreen() {
         await supabase.from("device_pairings").delete().eq("user_id", user.id);
       }
 
-      // API backend route deletion fallback
-      try {
-        const token = data.session?.access_token;
-        if (token && targetHubId) {
-          await apiFetch("/accounts/device-access", {
+      // Retry after local cleanup if the backend could not run before the wipe.
+      if (!accessCleanupSucceeded && token && targetHubId) {
+        try {
+          const response = await apiFetch("/accounts/device-access", {
             method: "DELETE",
             headers: {
               Authorization: `Bearer ${token}`,
               "Content-Type": "application/json",
             },
-            body: JSON.stringify({ hub_id: targetHubId }),
+            body: JSON.stringify({
+              hub_id: targetHubId,
+              disconnect_mode: canUnlink ? "owner" : "shared",
+            }),
             timeoutMs: 6_000,
           });
+          if (!response.ok) {
+            const responseText = await response.text();
+            throw new Error(
+              `Device access notification failed (${response.status})${responseText ? `: ${responseText.slice(0, 300)}` : ""}`,
+            );
+          }
           clearApiGetCache("/accounts/device-access");
+        } catch (apiErr) {
+          console.warn(
+            "[device-unlink] Backend access notification retry failed after local cleanup.",
+            apiErr,
+          );
         }
-      } catch (apiErr) {
-        console.warn(
-          "[device-unlink] API endpoint unreachable, proceeding with local clean up.",
-          apiErr,
-        );
       }
 
       // Clear local storage cache
