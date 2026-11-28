@@ -220,6 +220,7 @@ function AuthedShell({ fontsLoaded }: { fontsLoaded: boolean }) {
       </Stack>
       <GlobalOverridesSheet />
       <GlobalGridUnavailableConfirmation />
+      <GlobalHubOfflineWarning />
       <GlobalAllocationStopConfirmation />
       <GlobalShutdownConfirmation />
       <GlobalShortCircuitEmergency />
@@ -273,6 +274,55 @@ function GlobalGridUnavailableConfirmation() {
           <View style={confirmationStyles.actions}>
             <Pressable
               onPress={cancelGridUnavailable}
+              style={({ pressed }) => [
+                confirmationStyles.button,
+                { backgroundColor: c.orange },
+                pressed && confirmationStyles.pressed,
+              ]}
+              accessibilityRole="button"
+            >
+              <Text style={{ color: "#FFFFFF", fontFamily: f.bold }}>Okay, I get it</Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function GlobalHubOfflineWarning() {
+  const { colors: c, fonts: f } = useTheme();
+  const { hubOfflineWarningOpen, closeHubOfflineWarning } = usePowerOverride();
+
+  return (
+    <Modal
+      visible={hubOfflineWarningOpen}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={closeHubOfflineWarning}
+    >
+      <View style={confirmationStyles.overlay}>
+        <View
+          style={[
+            confirmationStyles.card,
+            { backgroundColor: c.surface, borderColor: c.line },
+          ]}
+          accessibilityViewIsModal
+        >
+          <View style={[confirmationStyles.iconWrap, { backgroundColor: `${c.danger}18` }]}>
+            <Ionicons name="cloud-offline-outline" size={30} color={c.danger} />
+          </View>
+          <Text style={[confirmationStyles.title, { color: c.text, fontFamily: f.extrabold }]}>
+            Hub is offline
+          </Text>
+          <Text style={[confirmationStyles.message, { color: c.muted, fontFamily: f.regular }]}>
+            The hub is not sending recent telemetry. It may have lost power or network
+            connectivity, so power mode cannot be changed until the connection is restored.
+          </Text>
+          <View style={confirmationStyles.actions}>
+            <Pressable
+              onPress={closeHubOfflineWarning}
               style={({ pressed }) => [
                 confirmationStyles.button,
                 { backgroundColor: c.orange },
