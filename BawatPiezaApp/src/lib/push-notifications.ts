@@ -49,7 +49,6 @@ export const NOTIFICATION_SOUND_OPTIONS: Record<
     { id: "confirmation_tone", label: "Confirmation tone", description: "confirmation_tone.wav" },
     { id: "correct_tone", label: "Correct tone", description: "correct_tone.wav" },
     { id: "default_tone", label: "Default tone", description: "default.wav" },
-    { id: "emergency", label: "Emergency tone", description: "emergency.wav" },
     { id: "option_preference_tone", label: "Option preference", description: "Option_Preference.wav" },
     { id: "wrong_answer_fail", label: "Wrong answer fail", description: "wrong answer fail.wav" },
   ],
@@ -126,7 +125,10 @@ export async function fetchNotificationSoundPreferences(
   ) {
     throw new Error("Backend returned unsupported notification sound preferences");
   }
-  return { emergency, default: defaultSound };
+  return {
+    emergency,
+    default: defaultSound === "emergency" ? "default_tone" : defaultSound,
+  };
 }
 
 export async function saveNotificationSoundPreferences(
