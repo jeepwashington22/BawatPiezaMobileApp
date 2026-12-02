@@ -33,6 +33,7 @@ export type SolarClockState = {
 /** Breezy when it is blowing now, or when today's peak wind is clearly strong. */
 const BREEZY_NOW_KMH = 20;
 const BREEZY_PEAK_KMH = 30;
+const RAIN_SCENE_PROBABILITY_THRESHOLD = 50;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -263,6 +264,9 @@ export async function fetchDashboardWeather(
   const cloudCoverPct = readNumber(payload.current.cloud_cover) ?? 0;
   const isDay = (readNumber(payload.current.is_day) ?? 1) === 1;
   const isRainy = isRainCode(currentWeatherCode);
+  const forecastIsRainy =
+    isRainCode(code) ||
+    precipitationProbability >= RAIN_SCENE_PROBABILITY_THRESHOLD;
 
   return {
     date,
@@ -282,6 +286,6 @@ export async function fetchDashboardWeather(
     sunsetTime: Array.isArray(sunsets) ? readTime(sunsets[0]) : null,
     isThunderstorm:
       currentWeatherCode >= 95 && currentWeatherCode <= 99,
-    sky: pickSky(isRainy, windSpeedKmh, maximumWindKmh),
+    sky: pickSky(isRainy || forecastIsRainy, windSpeedKmh, maximumWindKmh),
   };
 }

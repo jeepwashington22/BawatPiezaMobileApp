@@ -6,7 +6,7 @@ import {
   type DashboardWeatherReport,
 } from "../lib/weather";
 
-const WEATHER_CACHE_KEY = "bawatpieza_dashboard_weather:v1";
+const WEATHER_CACHE_KEY = "bawatpieza_dashboard_weather:v2";
 const WEATHER_CACHE_TTL_MS = 15 * 60 * 1000;
 
 export type LocatedDashboardWeatherReport = DashboardWeatherReport & {
