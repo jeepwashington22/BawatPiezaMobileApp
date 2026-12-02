@@ -11,6 +11,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Ionicons } from "@expo/vector-icons";
 import Svg, {
   Circle,
+  ClipPath,
   Defs,
   Ellipse,
   G,
@@ -39,7 +40,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { useRouter } from "expo-router";
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { fonts } from "../../theme";
+import { brand, useBrandFonts } from "../../components/brand-fonts";
 import { AnimatedPressable, scale } from "../../components/glass-ui";
 
 const { width: SCREEN_W, height: SCREEN_H } = Dimensions.get("window");
@@ -53,8 +54,14 @@ const FILL = {
   bottom: 0,
 };
 
-/** The 3D scene sits in the top part; the copy sits directly on the orange screen. */
-const HERO_H = SCREEN_H * 0.44;
+/** The 3D scene sits in the top part; the copy sits directly on the light screen. */
+const HERO_H = SCREEN_H * 0.54;
+
+/** Gap between the hero and the copy block (negative = tucks up under the hero). */
+const COPY_OVERLAP = -4;
+
+/** Headline font. Swap to brand.script to get the old handwritten look back. */
+const TITLE_FONT = brand.extrabold;
 
 /** 3D scenes are authored on a 360x400 canvas and scaled to fit the hero. */
 const SCENE_H = Math.min(HERO_H * 0.97, (SCREEN_W * 400) / 360);
@@ -64,49 +71,46 @@ const K = SCENE_W / 360; // scene units -> screen px
 const ONBOARDING_SEEN_KEY = "bawatpieza.onboarding.seen";
 
 /* ------------------------------ brand tokens ------------------------------ */
-const ACCENT = "#EA580C";
-const ACCENT_DARK = "#C2410C";
-const TEXT_PRIMARY = "#0F172A";
+const ACCENT = "#F97316";
+const INK = "#0A2A4A";
+/** Muted navy: body text, button, icons. */
+const MUTED = "rgba(10, 42, 74, 0.60)";
+const BUTTON = INK;
+const LINE = "rgba(10, 42, 74, 0.14)";
 
 /* --------------------------------- slides --------------------------------- */
 
 interface SlideDef {
+  /** Pill in the top-left corner. */
+  badge: string;
+  /** Small label above the headline. */
+  eyebrow: string;
   title: string;
   body: string;
   visual: "tile" | "dynamo" | "power";
-  steps: string[];
 }
 
 const SLIDES: SlideDef[] = [
   {
-    title: "Meet BawatPieza",
+    badge: "Get started",
+    eyebrow: "Smart floor tile",
+    title: "Welcome to BawatPieza",
     body: "Every pieza, accounted for. A smart floor tile that feels every step across your zones.",
     visual: "tile",
-    steps: [
-      "Someone steps on the tile",
-      "The top plate presses down onto the springs",
-      "The springs push it back up, ready for the next step",
-    ],
   },
   {
+    badge: "How it works",
+    eyebrow: "Inside the tile",
     title: "The dynamo inside",
     body: "Each step presses the springs and spins a gear. A tiny dynamo turns that motion into electricity.",
     visual: "dynamo",
-    steps: [
-      "The pressing motion drives the central shaft",
-      "The shaft spins the gear and the copper coils",
-      "The spinning dynamo generates an electric current",
-    ],
   },
   {
+    badge: "The result",
+    eyebrow: "Clean energy",
     title: "Steps into power",
     body: "Every step becomes clean electricity, and AI turns your data into clear answers for every piece of your work.",
     visual: "power",
-    steps: [
-      "Each step sends power from the tile into the battery",
-      "The battery stores it and feeds the bulb",
-      "AI reads the data and turns it into insights",
-    ],
   },
 ];
 
@@ -140,6 +144,7 @@ const MAT = {
   ink: grad("ink"),
   cream: grad("cr"),
   steel: grad("st"),
+  plat: grad("pl"),
 };
 
 /** A shaded isometric box: left face, right face, lit top face. */
@@ -206,6 +211,52 @@ function Defs3D() {
       {lin("steelH", "#6B7480", "#F1F4F8", 1, 0)}
       {lin("copSide", "#B45A22", "#7C3A12", 1, 0)}
       {lin("sheen", "#FFFFFF", "#FFFFFF", 1, 1)}
+      {lin("plT", "#FFF9EE", "#EBDCC4", 1, 1)}
+      {lin("plL", "#DCCDB3", "#C2B196")}
+      {lin("plR", "#E9DBC3", "#CFBEA3")}
+      <LinearGradient id="cylBody" x1="0" y1="0" x2="1" y2="0">
+        <Stop offset="0" stopColor="#12161B" />
+        <Stop offset="0.28" stopColor="#58636F" />
+        <Stop offset="0.55" stopColor="#2A3038" />
+        <Stop offset="1" stopColor="#0B0E11" />
+      </LinearGradient>
+      <LinearGradient id="cylSteel" x1="0" y1="0" x2="1" y2="0">
+        <Stop offset="0" stopColor="#6B7480" />
+        <Stop offset="0.3" stopColor="#F4F7FA" />
+        <Stop offset="0.62" stopColor="#AEB6C2" />
+        <Stop offset="1" stopColor="#4B535E" />
+      </LinearGradient>
+      <LinearGradient id="cylBand" x1="0" y1="0" x2="1" y2="0">
+        <Stop offset="0" stopColor="#9A3412" />
+        <Stop offset="0.3" stopColor="#FDA25A" />
+        <Stop offset="0.6" stopColor="#EA6A12" />
+        <Stop offset="1" stopColor="#7C2D0C" />
+      </LinearGradient>
+      <LinearGradient id="cylCream" x1="0" y1="0" x2="1" y2="0">
+        <Stop offset="0" stopColor="#B7AE9B" />
+        <Stop offset="0.3" stopColor="#F6F1E6" />
+        <Stop offset="0.65" stopColor="#D3CBB9" />
+        <Stop offset="1" stopColor="#9E9582" />
+      </LinearGradient>
+      <RadialGradient id="glass" cx="38%" cy="32%" r="75%">
+        <Stop offset="0" stopColor="#FFFDF2" stopOpacity="0.95" />
+        <Stop offset="0.5" stopColor="#FDE68A" stopOpacity="0.92" />
+        <Stop offset="1" stopColor="#F59E0B" stopOpacity="0.85" />
+      </RadialGradient>
+      <RadialGradient id="bulbCore" cx="50%" cy="50%" r="50%">
+        <Stop offset="0" stopColor="#FFFFFF" stopOpacity="0.95" />
+        <Stop offset="0.45" stopColor="#FEF08A" stopOpacity="0.75" />
+        <Stop offset="1" stopColor="#FDBA74" stopOpacity="0" />
+      </RadialGradient>
+      <RadialGradient id="pool" cx="50%" cy="50%" r="50%">
+        <Stop offset="0" stopColor="#FB923C" stopOpacity="0.45" />
+        <Stop offset="0.55" stopColor="#FDBA74" stopOpacity="0.2" />
+        <Stop offset="1" stopColor="#FDBA74" stopOpacity="0" />
+      </RadialGradient>
+      <RadialGradient id="plShadow" cx="50%" cy="50%" r="50%">
+        <Stop offset="0" stopColor="#0A2A4A" stopOpacity="0.32" />
+        <Stop offset="1" stopColor="#0A2A4A" stopOpacity="0" />
+      </RadialGradient>
       <LinearGradient id="batt" x1="0" y1="0" x2="1" y2="0">
         <Stop offset="0" stopColor="#1B2026" />
         <Stop offset="0.35" stopColor="#4A525D" />
@@ -334,7 +385,7 @@ function StepRing({
             flex: 1,
             borderRadius: size * K,
             borderWidth: 3,
-            borderColor: "rgba(255,255,255,0.9)",
+            borderColor: "rgba(249,115,22,0.85)",
           },
           s,
         ]}
@@ -357,13 +408,13 @@ function ScreenBackdrop() {
       >
         <Defs>
           <LinearGradient id="bg" x1="0" y1="0" x2="0.6" y2="1">
-            <Stop offset="0" stopColor="#F4511E" />
-            <Stop offset="0.5" stopColor="#E2410F" />
-            <Stop offset="1" stopColor="#A82E08" />
+            <Stop offset="0" stopColor="#FFFFFF" />
+            <Stop offset="0.55" stopColor="#FFF8F1" />
+            <Stop offset="1" stopColor="#FFEBD6" />
           </LinearGradient>
           <RadialGradient id="spot" cx="50%" cy="50%" r="50%">
-            <Stop offset="0" stopColor="#FFB070" stopOpacity="0.55" />
-            <Stop offset="1" stopColor="#FF8A3D" stopOpacity="0" />
+            <Stop offset="0" stopColor="#FDBA74" stopOpacity="0.38" />
+            <Stop offset="1" stopColor="#FDBA74" stopOpacity="0" />
           </RadialGradient>
         </Defs>
         <Rect x="0" y="0" width="100" height="100" fill="url(#bg)" />
@@ -431,7 +482,7 @@ function TileScene() {
   }));
 
   return (
-    <View style={st.scene}>
+    <View style={[st.scene, { transform: [{ translateY: 14 * K }] }]}>
       <Layer>
         <Ellipse cx={180} cy={292} rx={150} ry={50} fill="url(#shadow)" />
       </Layer>
@@ -561,14 +612,29 @@ function ExLayer({
   return <Layer style={s}>{children}</Layer>;
 }
 
-function Tag({ text, top, side }: { text: string; top: number; side: "l" | "r" }) {
+function Tag({
+  text,
+  top,
+  side,
+  x,
+}: {
+  text: string;
+  top: number;
+  side?: "l" | "r";
+  /** Left offset in scene units; overrides `side`. */
+  x?: number;
+}) {
   return (
     <View
       pointerEvents="none"
       style={[
         st.tag,
         { top: top * K },
-        side === "l" ? { left: 2 * K } : { right: 2 * K },
+        x !== undefined
+          ? { left: x * K }
+          : side === "l"
+            ? { left: 2 * K }
+            : { right: 2 * K },
       ]}
     >
       <View style={st.tagDot} />
@@ -709,17 +775,106 @@ function DynamoScene({ isActive }: { isActive: boolean }) {
 
 /* =============== SCENE 3: STEPS BECOME ELECTRICITY (power) ================= */
 
-/** A cable with glowing energy dots that flow from the first point to the last. */
+/**
+ * A small isometric diorama: tile -> battery -> bulb on one plinth, built from
+ * the same iso() kit as the other scenes. Objects are spread along one line (x = AXIS)
+ * so the energy reads as a diagonal climbing from the front-left to the back-right.
+ */
+const PW = 184; // plinth width and depth
+const PZ = 12; // plinth top height
+const POY = 147; // scene y of the world origin
+const AXIS = 92; // x line all three objects sit on
+const TILE_Y = 150;
+const BATT_Y = 88;
+const BULB_Y = 26;
+/** The three objects are drawn at base size and scaled up around their base point. */
+const OBJ_S = 1.18;
+const scaleAbout = (cx: number, cy: number, s: number) =>
+  `translate(${cx} ${cy}) scale(${s}) translate(${-cx} ${-cy})`;
+const TILE_S = 44; // tile footprint
+/** A true isometric circle becomes an ellipse with these radius ratios. */
+const ERX = 1.2247;
+const ERY = 0.7071;
+
+/** Point on the plinth top (or z above it). */
+const wp = (x: number, y: number, z = PZ): Pt => iso(x, y, z, POY);
+
+/** Vertical cylinder in the iso view. (cx, cy) is the centre of its base circle. */
+function Cyl({
+  cx,
+  cy,
+  r,
+  h,
+  body,
+  top,
+  stroke = "rgba(0,0,0,0.3)",
+}: {
+  cx: number;
+  cy: number;
+  r: number;
+  h: number;
+  body: string;
+  top: string;
+  stroke?: string;
+}) {
+  const rx = r * ERX;
+  const ry = r * ERY;
+  return (
+    <G>
+      <Path
+        d={`M${cx - rx},${cy - h} L${cx - rx},${cy} A${rx},${ry} 0 0 0 ${cx + rx},${cy} L${cx + rx},${cy - h} Z`}
+        fill={body}
+      />
+      <Ellipse cx={cx} cy={cy - h} rx={rx} ry={ry} fill={top} stroke={stroke} strokeWidth={0.8} />
+    </G>
+  );
+}
+
+/** Floor cable as a cubic curve through four plinth points (x, y), lying just above the floor. */
+function cablePath(p: [number, number][]) {
+  const [a, b, c, d] = p.map(([x, y]) => wp(x, y, PZ + 2));
+  return `M${a[0]},${a[1]} C${b[0]},${b[1]} ${c[0]},${c[1]} ${d[0]},${d[1]}`;
+}
+/** Both cables leave through the side of an object and bend around it, so none is hidden behind a body. */
+const CABLE_1 = cablePath([
+  [110, TILE_Y],
+  [142, TILE_Y],
+  [138, BATT_Y + 14],
+  [100, BATT_Y + 6],
+]);
+const CABLE_2 = cablePath([
+  [100, BATT_Y - 4],
+  [132, BATT_Y - 4],
+  [130, BULB_Y + 8],
+  [98, BULB_Y + 6],
+]);
+
+/** A rubber cable with glowing energy dots that flow from its first point to its last. */
 function EnergyCable({ d, flow }: { d: string; flow: SharedValue<number> }) {
   const props = useAnimatedProps(() => ({ strokeDashoffset: -flow.value * 14 }));
   return (
     <G>
-      <Path d={d} stroke="rgba(0,0,0,0.3)" strokeWidth={8} strokeLinecap="round" fill="none" />
-      <Path d={d} stroke="rgba(255,255,255,0.35)" strokeWidth={4} strokeLinecap="round" fill="none" />
+      <G transform="translate(1.5 2.8)">
+        <Path d={d} stroke="rgba(10,42,74,0.28)" strokeWidth={6} strokeLinecap="round" fill="none" />
+      </G>
+      <Path d={d} stroke="#2B323A" strokeWidth={4.4} strokeLinecap="round" fill="none" />
+      <G transform="translate(-0.6 -1)">
+        <Path d={d} stroke="rgba(255,255,255,0.3)" strokeWidth={1.4} strokeLinecap="round" fill="none" />
+      </G>
+      <AnimatedPath
+        d={d}
+        stroke="#FB923C"
+        strokeWidth={7}
+        strokeLinecap="round"
+        strokeDasharray="0.1 14"
+        strokeOpacity={0.35}
+        fill="none"
+        animatedProps={props}
+      />
       <AnimatedPath
         d={d}
         stroke="#FEF08A"
-        strokeWidth={5}
+        strokeWidth={3.4}
         strokeLinecap="round"
         strokeDasharray="0.1 14"
         fill="none"
@@ -738,40 +893,310 @@ function Led({ pts: p, i, charge }: { pts: string; i: number; charge: SharedValu
   return <AnimatedPolygon points={p} fill="#FDE047" animatedProps={props} />;
 }
 
-/** A 3D power-bank style battery built from the same isometric kit as the tile. */
-function BatteryArt({ charge }: { charge: SharedValue<number> }) {
-  const OYB = 204;
-  const z = 26;
-  const q = (x: number, y: number, zz: number) => iso(x, y, zz, OYB);
-  const ledXs: [number, number][] = [
-    [8, 17],
-    [19, 28],
-    [30, 39],
-  ];
+const rectPts = (x: number, y: number, w: number, h: number) =>
+  `${x},${y} ${x + w},${y} ${x + w},${y + h} ${x},${y + h}`;
+
+/** The cream plinth everything stands on: soft shadow, grid, brand inlay, sheen. */
+function Plinth() {
+  const g = (k: number) => (PW * k) / 6;
+  const lines = [1, 2, 3, 4, 5].flatMap((k) => [
+    [wp(g(k), 0), wp(g(k), PW)],
+    [wp(0, g(k)), wp(PW, g(k))],
+  ]);
+  const inset = 9;
+  const frontL = wp(0, PW);
+  const corner = wp(PW, PW);
+  const frontR = wp(PW, 0);
   return (
     <G>
-      <Ellipse cx={180} cy={246} rx={48} ry={11} fill="rgba(0,0,0,0.3)" />
-      <Box x={0} y={0} z={0} w={44} d={44} h={z} oy={OYB} c={MAT.slate} />
-      {/* orange label on the front-left face */}
+      <Ellipse cx={OX} cy={wp(PW, PW, 0)[1] + 4} rx={150} ry={30} fill="url(#plShadow)" opacity={0.75} />
+      <Box x={0} y={0} z={0} w={PW} d={PW} h={PZ} oy={POY} c={MAT.plat} />
+      {/* orange inlay along the two front faces */}
+      <Polygon points={pts([wp(0, PW, 3), wp(PW, PW, 3), wp(PW, PW, 5.4), wp(0, PW, 5.4)])} fill="#F97316" />
+      <Polygon points={pts([wp(PW, 0, 3), wp(PW, PW, 3), wp(PW, PW, 5.4), wp(PW, 0, 5.4)])} fill="#EA6A12" />
+      {/* floor grid + inset border */}
+      {lines.map(([a, b], i) => (
+        <Path
+          key={i}
+          d={`M${a[0]},${a[1]} L${b[0]},${b[1]}`}
+          stroke="rgba(10,42,74,0.055)"
+          strokeWidth={0.9}
+        />
+      ))}
       <Polygon
-        points={pts([q(7, 44, 7), q(37, 44, 7), q(37, 44, 19), q(7, 44, 19)])}
-        fill="url(#battBand)"
+        points={pts([wp(inset, inset), wp(PW - inset, inset), wp(PW - inset, PW - inset), wp(inset, PW - inset)])}
+        fill="none"
+        stroke="rgba(10,42,74,0.13)"
+        strokeWidth={1}
+        strokeLinejoin="round"
       />
-      {/* LED slot + LEDs on the lid */}
+      {/* sheen + lit front rim */}
+      <Polygon points={pts([wp(0, 0), wp(62, 0), wp(0, 62)])} fill="#FFFFFF" opacity={0.3} />
       <Polygon
-        points={pts([q(6, 18, z), q(41, 18, z), q(41, 26, z), q(6, 26, z)])}
-        fill="rgba(0,0,0,0.45)"
+        points={pts([wp(0, 0), wp(PW, 0), wp(PW, PW), wp(0, PW)])}
+        fill="none"
+        stroke="rgba(10,42,74,0.1)"
+        strokeWidth={0.9}
+        strokeLinejoin="round"
       />
-      {ledXs.map(([a, b], i) => (
+      <Path
+        d={`M${frontL[0]},${frontL[1]} L${corner[0]},${corner[1]} L${frontR[0]},${frontR[1]}`}
+        fill="none"
+        stroke="#FFFFFF"
+        strokeWidth={1.4}
+        strokeOpacity={0.95}
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
+    </G>
+  );
+}
+
+/** Contact shadows for the three objects (light comes from the upper left). */
+function ContactShadows() {
+  const [tx, ty] = wp(AXIS, TILE_Y);
+  const [bx, by] = wp(AXIS, BATT_Y);
+  const [lx, ly] = wp(AXIS, BULB_Y);
+  return (
+    <G>
+      <Ellipse cx={tx + 12} cy={ty + 6} rx={58} ry={27} fill="url(#plShadow)" />
+      <Ellipse cx={tx + 5} cy={ty + 3} rx={44} ry={21} fill="url(#shadow)" opacity={0.7} />
+      <Ellipse cx={bx + 10} cy={by + 5} rx={34} ry={16} fill="url(#plShadow)" />
+      <Ellipse cx={bx + 4} cy={by + 2} rx={24} ry={11.5} fill="url(#shadow)" opacity={0.75} />
+      <Ellipse cx={lx + 10} cy={ly + 5} rx={32} ry={15} fill="url(#plShadow)" />
+      <Ellipse cx={lx + 4} cy={ly + 2} rx={22} ry={10.5} fill="url(#shadow)" opacity={0.7} />
+    </G>
+  );
+}
+
+/** Glass bulb on a dark pedestal with a threaded socket and a glowing filament. */
+function BulbArt() {
+  const [cx, by] = wp(AXIS, BULB_Y);
+  const pr = 13; // pedestal radius
+  const ph = 9;
+  const sr = 10; // socket radius
+  const sh = 13;
+  const cr = 11; // ceramic collar
+  const ch = 4;
+  const socketBase = by - ph;
+  const collarBase = socketBase - sh;
+  const neck = collarBase - ch; // where the glass starts
+  const jy = neck - 14; // where the neck meets the globe
+  const R = 34;
+  const gy = jy - Math.sqrt(R * R - 24 * 24); // globe centre
+  const srx = sr * ERX;
+  const sry = sr * ERY;
+  const glass =
+    `M${cx - 12},${neck} Q${cx - 14},${neck - 8} ${cx - 24},${jy} ` +
+    `A${R},${R} 0 1 1 ${cx + 24},${jy} Q${cx + 14},${neck - 8} ${cx + 12},${neck} Z`;
+  const prx = pr * ERX;
+  const pry = pr * ERY;
+  const fy = gy + 8; // filament base height
+  return (
+    <G transform={scaleAbout(cx, by, OBJ_S)}>
+      {/* pedestal with a glowing orange ring */}
+      <Cyl cx={cx} cy={by} r={pr} h={ph} body="url(#cylBody)" top="url(#inkT)" stroke="rgba(255,255,255,0.18)" />
+      <Ellipse
+        cx={cx}
+        cy={by - ph}
+        rx={prx * 0.78}
+        ry={pry * 0.78}
+        fill="none"
+        stroke="#FB923C"
+        strokeWidth={1.1}
+        strokeOpacity={0.9}
+      />
+      {/* threaded steel socket */}
+      <Cyl cx={cx} cy={socketBase} r={sr} h={sh} body="url(#cylSteel)" top="url(#chrome)" />
+      {[0.33, 0.66].map((k) => (
+        <G key={k}>
+          <Path
+            d={`M${cx - srx},${socketBase - sh * k} A${srx},${sry} 0 0 0 ${cx + srx},${socketBase - sh * k}`}
+            fill="none"
+            stroke="rgba(0,0,0,0.38)"
+            strokeWidth={1.3}
+          />
+          <Path
+            d={`M${cx - srx},${socketBase - sh * k - 1.3} A${srx},${sry} 0 0 0 ${cx + srx},${socketBase - sh * k - 1.3}`}
+            fill="none"
+            stroke="rgba(255,255,255,0.55)"
+            strokeWidth={0.8}
+          />
+        </G>
+      ))}
+      {/* ceramic collar */}
+      <Cyl cx={cx} cy={collarBase} r={cr} h={ch} body="url(#cylCream)" top="#E6DFD0" stroke="rgba(0,0,0,0.22)" />
+      {/* glass */}
+      <Path d={glass} fill="url(#glass)" />
+      <Circle cx={cx} cy={gy - 2} r={29} fill="url(#bulbCore)" />
+      {/* filament + supports */}
+      <Path
+        d={`M${cx - 4},${neck - 2} L${cx - 9},${fy - 6} M${cx + 4},${neck - 2} L${cx + 9},${fy - 6}`}
+        stroke="rgba(120,70,20,0.7)"
+        strokeWidth={1.1}
+        strokeLinecap="round"
+        fill="none"
+      />
+      <Path
+        d={`M${cx - 9},${fy - 6} L${cx - 6},${fy - 12} L${cx - 3},${fy - 4} L${cx},${fy - 14} L${cx + 3},${fy - 4} L${cx + 6},${fy - 12} L${cx + 9},${fy - 6}`}
+        stroke="#F59E0B"
+        strokeWidth={5}
+        strokeOpacity={0.5}
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        fill="none"
+      />
+      <Path
+        d={`M${cx - 9},${fy - 6} L${cx - 6},${fy - 12} L${cx - 3},${fy - 4} L${cx},${fy - 14} L${cx + 3},${fy - 4} L${cx + 6},${fy - 12} L${cx + 9},${fy - 6}`}
+        stroke="#FFFBE0"
+        strokeWidth={2}
+        strokeLinejoin="round"
+        strokeLinecap="round"
+        fill="none"
+      />
+      {/* glass edge + reflections */}
+      <Path d={glass} fill="none" stroke="rgba(217,119,6,0.3)" strokeWidth={2.4} strokeLinejoin="round" />
+      <Path d={glass} fill="none" stroke="rgba(255,255,255,0.75)" strokeWidth={1.1} strokeLinejoin="round" />
+      <Path
+        d={`M${cx - 26},${gy - 2} A27,27 0 0 1 ${cx - 9},${gy - 25}`}
+        stroke="#FFFFFF"
+        strokeWidth={3.4}
+        strokeLinecap="round"
+        strokeOpacity={0.85}
+        fill="none"
+      />
+      <Circle cx={cx - 17} cy={gy - 21} r={1.6} fill="#FFFFFF" opacity={0.9} />
+      <Path
+        d={`M${cx + 25},${gy + 4} A27,27 0 0 1 ${cx + 15},${gy + 20}`}
+        stroke="#FFFFFF"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeOpacity={0.4}
+        fill="none"
+      />
+    </G>
+  );
+}
+
+/** A cylindrical power cell: steel body, orange label with a bolt, charge LEDs, terminal. */
+function BatteryArt({ charge }: { charge: SharedValue<number> }) {
+  const [bx, by] = wp(AXIS, BATT_Y);
+  const r = 14;
+  const h = 44;
+  const rx = r * ERX;
+  const ry = r * ERY;
+  const x0 = bx - rx;
+  const x1 = bx + rx;
+  const top = by - h;
+  const b1 = by - 27; // label band, top edge
+  const b2 = by - 10; // label band, bottom edge
+  const front = (dx: number) => ry * Math.sqrt(1 - (dx / rx) ** 2);
+  const ledZ = by - 36;
+  const bolt = (cx: number, cy: number) =>
+    [
+      [2.6, -7.5],
+      [-4.2, 1],
+      [-0.5, 1],
+      [-2.4, 7.5],
+      [4.4, -1.6],
+      [0.7, -1.6],
+    ]
+      .map(([a, b]) => `${(cx + a).toFixed(1)},${(cy + b).toFixed(1)}`)
+      .join(" ");
+  const boltY = (b1 + b2) / 2 + ry;
+  const gx = bx - rx * 0.52;
+  const nrx = 4.9;
+  const nry = 2.8;
+  return (
+    <G transform={scaleAbout(bx, by, OBJ_S)}>
+      {/* body */}
+      <Path d={`M${x0},${top} L${x0},${by} A${rx},${ry} 0 0 0 ${x1},${by} L${x1},${top} Z`} fill="url(#cylBody)" />
+      {/* label band */}
+      <Path
+        d={`M${x0},${b1} A${rx},${ry} 0 0 0 ${x1},${b1} L${x1},${b2} A${rx},${ry} 0 0 1 ${x0},${b2} Z`}
+        fill="url(#cylBand)"
+      />
+      <Polygon points={bolt(bx, boltY)} fill="#FFFFFF" opacity={0.95} />
+      {/* LED slot + LEDs */}
+      <Polygon points={rectPts(bx - 15, ledZ + ry - 3.8, 30, 7.6)} fill="rgba(0,0,0,0.55)" />
+      {[-9.5, 0, 9.5].map((dx, i) => (
         <Led
           key={i}
           i={i}
           charge={charge}
-          pts={pts([q(a, 19.5, z), q(b, 19.5, z), q(b, 24.5, z), q(a, 24.5, z)])}
+          pts={rectPts(bx + dx - 3.4, ledZ + front(dx) - 1.8, 6.8, 3.6)}
         />
       ))}
-      {/* shine */}
-      <Polygon points={pts([q(0, 0, z), q(26, 0, z), q(0, 26, z)])} fill="#FFFFFF" opacity={0.08} />
+      {/* long highlight down the left, soft rim on the right */}
+      <Polygon
+        points={rectPts(gx - 1.6, top + ry * 0.85, 3.2, h)}
+        fill="#FFFFFF"
+        opacity={0.2}
+      />
+      <Polygon
+        points={rectPts(bx + rx * 0.8, top + ry * 0.6, 2.6, h - 3)}
+        fill="#FDBA74"
+        opacity={0.3}
+      />
+      {/* base bevel */}
+      <Path
+        d={`M${x0},${by - 1.5} A${rx},${ry} 0 0 0 ${x1},${by - 1.5}`}
+        fill="none"
+        stroke="rgba(255,255,255,0.14)"
+        strokeWidth={1}
+      />
+      {/* top cap + terminal */}
+      <Ellipse cx={bx} cy={top} rx={rx} ry={ry} fill="url(#chrome)" stroke="rgba(0,0,0,0.35)" strokeWidth={0.8} />
+      <Ellipse cx={bx} cy={top} rx={rx * 0.72} ry={ry * 0.72} fill="rgba(0,0,0,0.16)" />
+      <Path
+        d={`M${bx - nrx},${top - 3.2} L${bx - nrx},${top} A${nrx},${nry} 0 0 0 ${bx + nrx},${top} L${bx + nrx},${top - 3.2} Z`}
+        fill="url(#cylSteel)"
+      />
+      <Ellipse cx={bx} cy={top - 3.2} rx={nrx} ry={nry} fill="#EEF2F6" stroke="rgba(0,0,0,0.25)" strokeWidth={0.6} />
+    </G>
+  );
+}
+
+/** The footstep tile, redrawn small so it fits the plinth. */
+function MiniTile() {
+  const x0 = AXIS - TILE_S / 2;
+  const y0 = TILE_Y - TILE_S / 2;
+  const zTop = PZ + 21;
+  const p = (x: number, y: number) => iso(x, y, zTop, POY);
+  const [ex, ey] = p(AXIS, TILE_Y);
+  const [ex0, ey0] = wp(AXIS, TILE_Y);
+  const ins = 7;
+  return (
+    <G transform={scaleAbout(ex0, ey0, OBJ_S)}>
+      <Box x={x0} y={y0} z={PZ} w={TILE_S} d={TILE_S} h={12} oy={POY} c={MAT.ink} />
+      {/* chrome studs on the front-left face */}
+      {[0.28, 0.72].map((k) => {
+        const [sx, sy] = iso(x0 + TILE_S * k, y0 + TILE_S, PZ + 6, POY);
+        return <Ellipse key={k} cx={sx} cy={sy} rx={2.4} ry={2.8} fill="url(#chrome)" />;
+      })}
+      <Box x={x0 - 2} y={y0 - 2} z={PZ + 12} w={TILE_S + 4} d={TILE_S + 4} h={3} oy={POY} c={MAT.ink} />
+      <Box x={x0 - 1} y={y0 - 1} z={PZ + 15} w={TILE_S + 2} d={TILE_S + 2} h={6} oy={POY} c={MAT.slate} />
+      {/* lid details */}
+      <Polygon
+        points={pts([p(x0 - 1, y0 - 1), p(x0 + TILE_S * 0.62, y0 - 1), p(x0 - 1, y0 + TILE_S * 0.62)])}
+        fill="#FFFFFF"
+        opacity={0.1}
+      />
+      <Polygon
+        points={pts([
+          p(x0 + ins, y0 + ins),
+          p(x0 + TILE_S - ins, y0 + ins),
+          p(x0 + TILE_S - ins, y0 + TILE_S - ins),
+          p(x0 + ins, y0 + TILE_S - ins),
+        ])}
+        fill="none"
+        stroke="#FB923C"
+        strokeWidth={1}
+        strokeOpacity={0.7}
+        strokeLinejoin="round"
+      />
+      <Ellipse cx={ex} cy={ey} rx={8} ry={4.6} fill="#F97316" opacity={0.3} />
+      <Ellipse cx={ex} cy={ey} rx={3} ry={1.7} fill="#FDBA74" />
     </G>
   );
 }
@@ -795,70 +1220,62 @@ function PowerScene() {
   }, [charge, flow]);
 
   const tile = useAnimatedStyle(() => ({
-    transform: [{ translateY: (95 + press.value * 4) * K }, { scale: 0.5 }],
+    transform: [{ translateY: press.value * 3 * K }],
   }));
-  const glow = useAnimatedStyle(() => ({
-    opacity: 0.55 + pulse.value * 0.45,
-    transform: [{ scale: 0.92 + pulse.value * 0.14 }],
-  }));
+  const halo = useAnimatedStyle(() => ({ opacity: 0.6 + pulse.value * 0.4 }));
+  const pool = useAnimatedStyle(() => ({ opacity: 0.55 + pulse.value * 0.45 }));
+
+  const [tx, ty] = wp(AXIS, TILE_Y);
+  const [lx, ly] = wp(AXIS, BULB_Y);
+  const [bx, by] = wp(AXIS, BATT_Y);
+  const gy = ly + (-9 - 13 - 4 - 14 - Math.sqrt(34 * 34 - 24 * 24)) * OBJ_S; // bulb globe centre
+  const floor = pts([wp(0, 0), wp(PW, 0), wp(PW, PW), wp(0, PW)]);
 
   return (
     <View style={st.scene}>
-      <Layer style={glow}>
-        <Circle cx={180} cy={72} r={92} fill="url(#glow)" />
+      <Layer>
+        <Plinth />
+        <ContactShadows />
       </Layer>
 
-      {/* bulb */}
-      <Layer>
-        <G transform="translate(50.4 0) scale(0.72)">
-          <Path
-            d="M148 138 A50 50 0 1 1 212 138 L204 156 L156 156 Z"
-            fill="url(#bulb)"
-            stroke="rgba(255,255,255,0.65)"
-            strokeWidth={1.5}
-          />
-          <Path
-            d="M166 150 L166 112 Q173 94 180 112 Q187 94 194 112 L194 150"
-            fill="none"
-            stroke="#B45309"
-            strokeWidth={2.6}
-            strokeLinecap="round"
-          />
-          <Ellipse cx={163} cy={78} rx={9} ry={17} fill="#FFFFFF" opacity={0.6} rotation={-28} origin="163, 78" />
-          <Rect x={155} y={156} width={50} height={10} rx={2} fill="url(#steelH)" />
-          <Rect x={157} y={167} width={46} height={8} rx={2} fill="url(#steelH)" />
-          <Rect x={159} y={176} width={42} height={8} rx={2} fill="url(#steelH)" />
-          <Rect x={168} y={185} width={24} height={7} rx={3} fill="#2B323A" />
+      <StepRing ring={ring} cx={tx} cy={ty} size={104} />
+
+      {/* warm light from the bulb: soft pool on the plinth + halo around the glass */}
+      <Layer style={pool}>
+        <Defs>
+          <ClipPath id="floorClip">
+            <Polygon points={floor} />
+          </ClipPath>
+        </Defs>
+        <G clipPath="url(#floorClip)">
+          <Ellipse cx={lx} cy={ly} rx={92} ry={53} fill="url(#pool)" />
         </G>
       </Layer>
 
-      {/* tile */}
       <Layer>
-        <Ellipse cx={180} cy={352} rx={100} ry={22} fill="url(#shadow)" />
-      </Layer>
-      <StepRing ring={ring} cx={180} cy={348} size={140} />
-      <Layer style={tile}>
-        <TileArt oy={190} />
+        <EnergyCable d={CABLE_1} flow={flow} />
+        <EnergyCable d={CABLE_2} flow={flow} />
       </Layer>
 
-      {/* cable: tile -> battery (runs behind the battery) */}
-      <Layer>
-        <EnergyCable d="M180 298 L180 236" flow={flow} />
+      <Layer style={halo}>
+        <Circle cx={lx} cy={gy} r={84} fill="url(#glow)" />
       </Layer>
 
-      {/* battery */}
+      {/* back to front: bulb, battery, tile */}
+      <Layer>
+        <BulbArt />
+      </Layer>
       <Layer>
         <BatteryArt charge={charge} />
       </Layer>
-
-      {/* cable: battery -> bulb */}
-      <Layer>
-        <EnergyCable d="M180 200 L180 142" flow={flow} />
+      <Layer style={tile}>
+        <MiniTile />
       </Layer>
 
-      <Tag text="Bulb" top={58} side="r" />
-      <Tag text="Battery" top={196} side="r" />
-      <Tag text="Tile" top={318} side="r" />
+      {/* labels sit in free space beside their own object, clear of the cables */}
+      <Tag text="Bulb" top={gy - 9} x={lx + 58} />
+      <Tag text="Battery" top={by - 62} x={bx - 138} />
+      <Tag text="Tile" top={ty - 6} x={tx + 66} />
     </View>
   );
 }
@@ -903,7 +1320,7 @@ function Dot({ index, scrollX }: { index: number; scrollX: SharedValue<number> }
     );
     return {
       width: withSpring(6 + t * 16, { damping: 20, stiffness: 260 }),
-      backgroundColor: interpolateColor(t, [0, 1], ["rgba(255,255,255,0.4)", "#FFFFFF"]),
+      backgroundColor: interpolateColor(t, [0, 1], ["rgba(10,42,74,0.16)", INK]),
     };
   });
   return <Animated.View style={[st.dot, style]} />;
@@ -932,6 +1349,7 @@ function Slide({
   scrollX: SharedValue<number>;
   isActive: boolean;
 }) {
+  const insets = useSafeAreaInsets();
   const content = useAnimatedStyle(() => ({
     opacity: interpolate(
       scrollX.value,
@@ -946,21 +1364,25 @@ function Slide({
     <View style={{ width: SCREEN_W }}>
       <Visual slide={slide} index={index} scrollX={scrollX} isActive={isActive} />
 
+      {/* top-left pill (mirrors the Skip pill on the right) */}
+      <Animated.View
+        pointerEvents="none"
+        style={[content, st.badgeWrap, { top: insets.top + scale(8) }]}
+      >
+        <View style={st.badgePill}>
+          <Ionicons name="sparkles" size={scale(12)} color={ACCENT} />
+          <Text style={st.badgeText}>{slide.badge}</Text>
+        </View>
+      </Animated.View>
+
+      {/* left-aligned copy block */}
       <Animated.View style={[content, st.copy]}>
+        <View style={st.eyebrowRow}>
+          <View style={st.eyebrowDot} />
+          <Text style={st.eyebrow}>{slide.eyebrow}</Text>
+        </View>
         <Text style={st.title}>{slide.title}</Text>
         <Text style={st.body}>{slide.body}</Text>
-
-        <View style={st.how}>
-          <Text style={st.howTitle}>How it works</Text>
-          {slide.steps.map((t, n) => (
-            <View key={n} style={st.howRow}>
-              <View style={st.howBadge}>
-                <Text style={st.howBadgeText}>{n + 1}</Text>
-              </View>
-              <Text style={st.howText}>{t}</Text>
-            </View>
-          ))}
-        </View>
       </Animated.View>
     </View>
   );
@@ -975,6 +1397,7 @@ export default function OnboardingScreen({ onDone }: { onDone?: () => void }) {
   const scrollRef = useRef<Animated.ScrollView>(null);
   const [active, setActive] = useState(0);
   const isLast = active === SLIDES.length - 1;
+  const fontsReady = useBrandFonts();
 
   const scrollHandler = useAnimatedScrollHandler({
     onScroll: (e) => {
@@ -1000,6 +1423,8 @@ export default function OnboardingScreen({ onDone }: { onDone?: () => void }) {
     else router.replace("/");
   };
 
+  if (!fontsReady) return <View style={st.screen} />;
+
   return (
     <View style={st.screen}>
       <ScreenBackdrop />
@@ -1024,40 +1449,22 @@ export default function OnboardingScreen({ onDone }: { onDone?: () => void }) {
         <AnimatedPressable onPress={finish}>
           <View style={st.skipPill}>
             <Text style={st.skipText}>Skip</Text>
-            <Ionicons name="chevron-forward" size={scale(13)} color="#FFFFFF" />
+            <Ionicons name="chevron-forward" size={scale(13)} color={MUTED} />
           </View>
         </AnimatedPressable>
       </View>
 
-      <View
-        style={[st.dotsOverlay, { top: HERO_H + scale(2) }]}
-        pointerEvents="none"
-      >
-        <Dots scrollX={scrollX} />
-      </View>
-
       <View style={[st.bottom, { paddingBottom: insets.bottom + scale(16) }]}>
+        <View style={st.dotsWrap} pointerEvents="none">
+          <Dots scrollX={scrollX} />
+        </View>
         <View style={st.actionsRow}>
-          {active > 0 ? (
-            <AnimatedPressable style={{ width: scale(54) }} onPress={() => goTo(active - 1)}>
-              <View style={st.backButton}>
-                <Ionicons name="arrow-back" size={scale(20)} color="#FFFFFF" />
-              </View>
-            </AnimatedPressable>
-          ) : null}
-
           <AnimatedPressable
             style={{ flex: 1 }}
             onPress={() => (isLast ? finish() : goTo(active + 1))}
           >
             <View style={st.primaryButton}>
               <Text style={st.primaryText}>{isLast ? "Get started" : "Next"}</Text>
-              <Ionicons
-                name={isLast ? "arrow-forward" : "chevron-forward"}
-                size={scale(16)}
-                color={ACCENT_DARK}
-                style={st.primaryIcon}
-              />
             </View>
           </AnimatedPressable>
         </View>
@@ -1069,7 +1476,7 @@ export default function OnboardingScreen({ onDone }: { onDone?: () => void }) {
 /* --------------------------------- styles --------------------------------- */
 
 const st = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: "#E2410F" },
+  screen: { flex: 1, backgroundColor: "#FFFFFF" },
   pager: { flex: 1 },
 
   hero: {
@@ -1089,9 +1496,9 @@ const st = StyleSheet.create({
     left: -SCREEN_W * 0.04,
     width: SCREEN_W * 1.08,
     textAlign: "center",
-    color: "rgba(255,255,255,0.09)",
+    color: "rgba(249,115,22,0.07)",
     fontSize: scale(84),
-    fontFamily: fonts.extrabold,
+    fontFamily: brand.extrabold,
     letterSpacing: -2,
   },
 
@@ -1102,7 +1509,14 @@ const st = StyleSheet.create({
     paddingHorizontal: scale(8),
     paddingVertical: scale(3),
     borderRadius: 99,
-    backgroundColor: "rgba(255,255,255,0.92)",
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: LINE,
+    shadowColor: "#0F172A",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.08,
+    shadowRadius: 4,
+    elevation: 2,
   },
   tagDot: {
     width: scale(6),
@@ -1112,64 +1526,67 @@ const st = StyleSheet.create({
     marginRight: scale(5),
   },
   tagText: {
-    color: TEXT_PRIMARY,
+    color: INK,
     fontSize: scale(10.5),
-    fontFamily: fonts.bold,
+    fontFamily: brand.bold,
   },
 
-  copy: {
-    paddingHorizontal: scale(28),
-    paddingTop: scale(24),
+  badgeWrap: {
+    position: "absolute",
+    left: scale(20),
+    zIndex: 10,
+  },
+  badgePill: {
+    flexDirection: "row",
     alignItems: "center",
-  },
-  title: {
-    color: "#FFFFFF",
-    fontSize: scale(27),
-    fontFamily: fonts.extrabold,
-    textAlign: "center",
-    marginBottom: scale(8),
-  },
-  body: {
-    color: "rgba(255,255,255,0.88)",
-    fontSize: scale(13.5),
-    lineHeight: scale(20),
-    fontFamily: fonts.medium,
-    textAlign: "center",
-    maxWidth: scale(330),
-  },
-  how: {
-    alignSelf: "stretch",
-    marginTop: scale(16),
-    paddingVertical: scale(12),
-    paddingHorizontal: scale(14),
-    borderRadius: scale(20),
-    backgroundColor: "rgba(255,255,255,0.14)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.25)",
-  },
-  howTitle: {
-    color: "#FFFFFF",
-    fontSize: scale(13),
-    fontFamily: fonts.extrabold,
-    marginBottom: scale(8),
-  },
-  howRow: { flexDirection: "row", alignItems: "center", marginTop: scale(6) },
-  howBadge: {
-    width: scale(20),
-    height: scale(20),
+    gap: scale(6),
+    paddingHorizontal: scale(13),
+    paddingVertical: scale(7),
     borderRadius: 99,
     backgroundColor: "#FFFFFF",
-    alignItems: "center",
-    justifyContent: "center",
-    marginRight: scale(10),
+    borderWidth: 1,
+    borderColor: LINE,
   },
-  howBadgeText: { color: ACCENT_DARK, fontSize: scale(11), fontFamily: fonts.extrabold },
-  howText: {
-    flex: 1,
-    color: "#FFFFFF",
-    fontSize: scale(12.5),
-    lineHeight: scale(17),
-    fontFamily: fonts.medium,
+  badgeText: { color: INK, fontSize: scale(12.5), fontFamily: brand.bold },
+
+  copy: {
+    marginTop: -scale(COPY_OVERLAP),
+    paddingHorizontal: scale(24),
+    alignItems: "flex-start",
+  },
+  eyebrowRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginBottom: scale(8),
+  },
+  eyebrowDot: {
+    width: scale(6),
+    height: scale(6),
+    borderRadius: 99,
+    backgroundColor: ACCENT,
+    marginRight: scale(7),
+  },
+  eyebrow: {
+    color: MUTED,
+    fontSize: scale(13),
+    fontFamily: brand.bold,
+  },
+  title: {
+    color: INK,
+    fontSize: scale(46),
+    lineHeight: scale(50),
+    letterSpacing: -1.2,
+    fontFamily: TITLE_FONT,
+    textAlign: "left",
+    marginBottom: scale(10),
+  },
+  body: {
+    color: MUTED,
+    fontSize: scale(14.5),
+    lineHeight: scale(22),
+    fontFamily: brand.medium,
+    textAlign: "left",
+    maxWidth: scale(300),
   },
 
   skipRow: {
@@ -1186,53 +1603,32 @@ const st = StyleSheet.create({
     paddingHorizontal: scale(14),
     paddingVertical: scale(7),
     borderRadius: 99,
-    backgroundColor: "rgba(255,255,255,0.2)",
+    backgroundColor: "#FFFFFF",
     borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.35)",
+    borderColor: LINE,
   },
   skipText: {
-    color: "#FFFFFF",
+    color: MUTED,
     fontSize: scale(12.5),
-    fontFamily: fonts.bold,
+    fontFamily: brand.bold,
     marginRight: scale(2),
   },
 
-  dotsOverlay: {
-    position: "absolute",
-    left: 0,
-    right: 0,
-    alignItems: "center",
-  },
+  dotsWrap: { paddingBottom: scale(14), paddingLeft: scale(2) },
   dotsRow: { flexDirection: "row", alignItems: "center", gap: scale(6) },
   dot: { height: scale(6), borderRadius: 99 },
 
   bottom: { paddingHorizontal: scale(24), paddingTop: scale(10) },
   actionsRow: { flexDirection: "row", alignItems: "center", gap: scale(12) },
-  backButton: {
-    width: scale(54),
-    height: scale(54),
-    borderRadius: 99,
-    alignItems: "center",
-    justifyContent: "center",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.5)",
-    backgroundColor: "rgba(255,255,255,0.16)",
-  },
   primaryButton: {
     width: "100%",
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
     borderRadius: 99,
-    backgroundColor: "#FFFFFF",
-    paddingVertical: scale(17),
+    backgroundColor: BUTTON,
+    paddingVertical: scale(18),
     paddingHorizontal: scale(24),
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 6 },
-    shadowOpacity: 0.22,
-    shadowRadius: 12,
-    elevation: 6,
   },
-  primaryText: { color: ACCENT_DARK, fontSize: scale(15), fontFamily: fonts.extrabold },
-  primaryIcon: { marginLeft: scale(6) },
+  primaryText: { color: "#FFFFFF", fontSize: scale(16), fontFamily: brand.extrabold },
 });

@@ -1,29 +1,21 @@
 ﻿import React, { useRef, useState } from 'react';
-import {
-  Image,
-  KeyboardAvoidingView,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  TextInput,
-  TouchableOpacity,
-  View,
-} from 'react-native';
-import { AppText as Text } from '../../components/app-text';
-import { LinearGradient } from 'expo-linear-gradient';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
-import { fonts } from '../../theme';
+import { Pressable, StyleSheet, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import Animated, { FadeInRight } from 'react-native-reanimated';
+import { useRouter } from 'expo-router';
+import { AppText as Text } from '../../components/app-text';
+import {
+  AuthInput,
+  AuthShell,
+  Banner,
+  OtpInput,
+  PrimaryButton,
+  TileMeter,
+  palette,
+} from '../../components/auth-ui';
+import { brand } from '../../components/brand-fonts';
 import { apiFetch } from '../../lib/api';
 import { describeApiFailure } from '../../lib/network';
-
-const ORANGE = '#F97316';
-const ORANGE_DARK = '#EA580C';
-const TEXT_PRIMARY = '#0F172A';
-const TEXT_SECONDARY = '#64748B';
-const BORDER = '#E2E8F0';
-const INPUT_BG = '#FFFFFF';
 
 const NETWORK_FALLBACK = 'Unable to reach the server. Check your connection and try again.';
 
@@ -42,6 +34,7 @@ export default function ForgotPasswordScreen() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
 
   const requestOtp = async () => {
     setError(null);
@@ -159,243 +152,150 @@ export default function ForgotPasswordScreen() {
     }
   };
 
-  const inputProps = (value: string, setter: (v: string) => void) => ({
-    value,
-    onChangeText: setter,
-    style: styles.input,
-    placeholderTextColor: '#94A3B8',
-  });
+  const STEP_ORDER: Step[] = ['email', 'otp', 'reset', 'done'];
+  const stepIndex = STEP_ORDER.indexOf(step);
+  const subtitle =
+    step === 'email'
+      ? "We'll email you a 6-digit verification code."
+      : step === 'otp'
+        ? `Enter the code sent to ${email}.`
+        : step === 'reset'
+          ? 'Choose a new password for your account.'
+          : 'All set.';
+
+  const visibilityToggle = (
+    <Pressable
+      onPress={() => setShowPassword((value) => !value)}
+      hitSlop={10}
+      accessibilityRole="button"
+      accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
+    >
+      <Ionicons name={showPassword ? 'eye-outline' : 'eye-off-outline'} size={20} color={palette.faint} />
+    </Pressable>
+  );
 
   return (
-    <View style={styles.container}>
-      <LinearGradient colors={['#FFFFFF', '#F8FAFC', '#F1F5F9']} style={StyleSheet.absoluteFill} />
+    <AuthShell
+      logoSize="md"
+      title="Forgot password?"
+      subtitle={subtitle}
+      onBack={() => router.back()}
+      backLabel="Back to sign in"
+    >
+      <TileMeter
+        total={STEP_ORDER.length}
+        filled={stepIndex + 1}
+        height={4}
+        style={styles.stepMeter}
+        accessibilityLabel={`Step ${stepIndex + 1} of ${STEP_ORDER.length}`}
+      />
 
-      <SafeAreaView style={styles.safeArea}>
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.flex}>
-          <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
-            <TouchableOpacity style={styles.backRow} onPress={() => router.back()} hitSlop={8}>
-              <Ionicons name="arrow-back" size={18} color={TEXT_SECONDARY} />
-              <Text style={styles.backText}>Back to sign in</Text>
-            </TouchableOpacity>
+      {info && step !== 'done' ? <Banner kind="info">{info}</Banner> : null}
+      {error ? <Banner kind="error">{error}</Banner> : null}
 
-            <View style={styles.brandWrap}>
-              <Image source={require('../../../assets/images/LOGO3.png')} style={styles.logo} resizeMode="contain" />
-              <View style={styles.iconBadge}>
-                <Ionicons name="key-outline" size={26} color={ORANGE} />
-              </View>
-              <Text style={styles.title}>Forgot password</Text>
-              <Text style={styles.subtitle}>
-                {step === 'email' && "We'll email you a 6-digit verification code."}
-                {step === 'otp' && `Enter the code sent to ${email}.`}
-                {step === 'reset' && 'Choose a new password for your account.'}
-                {step === 'done' && 'All set.'}
-              </Text>
-            </View>
+      {step === 'email' && (
+        <Animated.View key="email" entering={FadeInRight.duration(320)}>
+          <AuthInput
+            label="Email"
+            icon="mail-outline"
+            placeholder="you@example.com"
+            value={email}
+            onChangeText={setEmail}
+            autoCapitalize="none"
+            keyboardType="email-address"
+            autoComplete="email"
+          />
+          <PrimaryButton
+            label="Send verification code"
+            icon="paper-plane-outline"
+            onPress={requestOtp}
+            loading={busy}
+            style={styles.action}
+          />
+        </Animated.View>
+      )}
 
-            {info ? (
-              <View style={styles.infoBox}>
-                <Text style={styles.infoText}>{info}</Text>
-              </View>
-            ) : null}
-            {error ? (
-              <View style={styles.errorBox}>
-                <Text style={styles.errorText}>{error}</Text>
-              </View>
-            ) : null}
+      {step === 'otp' && (
+        <Animated.View key="otp" entering={FadeInRight.duration(320)}>
+          <Text style={styles.otpLabel}>6-digit code · expires in 5 minutes</Text>
+          <OtpInput
+            digits={otpDigits}
+            onChangeDigit={setOtpDigit}
+            onKeyPress={handleOtpKeyPress}
+            inputRefs={otpInputs}
+            editable={!busy}
+            autoFocus
+          />
+          <Pressable onPress={clearOtp} disabled={busy} hitSlop={8} style={styles.otpClearRow} accessibilityRole="button">
+            <Text style={styles.linkText}>Clear code</Text>
+          </Pressable>
+          <PrimaryButton
+            label="Verify code"
+            icon="shield-checkmark-outline"
+            onPress={verifyOtp}
+            loading={busy}
+            style={styles.action}
+          />
+          <Pressable onPress={requestOtp} disabled={busy} hitSlop={8} style={styles.resendRow} accessibilityRole="button">
+            <Text style={styles.linkText}>Resend code</Text>
+          </Pressable>
+        </Animated.View>
+      )}
 
-            {step === 'email' && (
-              <View>
-                <Text style={styles.label}>Email</Text>
-                <View style={styles.inputBox}>
-                  <Ionicons name="mail-outline" size={18} color="#94A3B8" style={styles.inputIcon} />
-                  <TextInput
-                    {...inputProps(email, setEmail)}
-                    placeholder="you@example.com"
-                    autoCapitalize="none"
-                    keyboardType="email-address"
-                    autoComplete="email"
-                  />
-                </View>
-                <TouchableOpacity style={styles.primaryButton} onPress={requestOtp} disabled={busy}>
-                  <View style={styles.primaryButtonInner}>
-                    {busy ? (
-                      <Text style={styles.primaryButtonText}>Sending...</Text>
-                    ) : (
-                      <>
-                        <Ionicons name="paper-plane-outline" size={16} color="#FFFFFF" style={{ marginRight: 8 }} />
-                        <Text style={styles.primaryButtonText}>Send verification code</Text>
-                      </>
-                    )}
-                  </View>
-                </TouchableOpacity>
-              </View>
-            )}
+      {step === 'reset' && (
+        <Animated.View key="reset" entering={FadeInRight.duration(320)}>
+          <AuthInput
+            label="New password"
+            icon="lock-closed-outline"
+            placeholder="At least 8 characters"
+            value={password}
+            onChangeText={setPassword}
+            secureTextEntry={!showPassword}
+            autoCapitalize="none"
+            right={visibilityToggle}
+          />
+          <AuthInput
+            label="Confirm new password"
+            icon="lock-closed-outline"
+            placeholder="Repeat new password"
+            value={confirm}
+            onChangeText={setConfirm}
+            secureTextEntry={!showPassword}
+            autoCapitalize="none"
+            hasError={confirm.length > 0 && confirm !== password}
+          />
+          <PrimaryButton
+            label="Update password"
+            icon="checkmark"
+            onPress={resetPassword}
+            loading={busy}
+            style={styles.action}
+          />
+        </Animated.View>
+      )}
 
-            {step === 'otp' && (
-              <View>
-                <Text style={styles.label}>6-digit code (expires in 5 minutes)</Text>
-                <View style={styles.otpRow}>
-                  {otpDigits.map((digit, index) => (
-                    <TextInput
-                      key={index}
-                      ref={(el) => {
-                        otpInputs.current[index] = el;
-                      }}
-                      value={digit}
-                      onChangeText={(text) => setOtpDigit(index, text)}
-                      onKeyPress={({ nativeEvent }) => handleOtpKeyPress(index, nativeEvent.key)}
-                      keyboardType="number-pad"
-                      textContentType="oneTimeCode"
-                      autoComplete="sms-otp"
-                      maxLength={6}
-                      selectTextOnFocus
-                      autoFocus={index === 0}
-                      placeholder="0"
-                      placeholderTextColor="#CBD5E1"
-                      style={[styles.otpBox, digit ? styles.otpBoxFilled : null]}
-                      textAlign="center"
-                    />
-                  ))}
-                </View>
-                <TouchableOpacity onPress={clearOtp} disabled={busy} style={styles.otpClearRow}>
-                  <Text style={styles.secondaryText}>Clear code</Text>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.primaryButton} onPress={verifyOtp} disabled={busy}>
-                  <View style={styles.primaryButtonInner}>
-                    <Text style={styles.primaryButtonText}>{busy ? 'Verifying...' : 'Verify code'}</Text>
-                  </View>
-                </TouchableOpacity>
-                <TouchableOpacity style={styles.secondaryButton} onPress={requestOtp} disabled={busy}>
-                  <Text style={styles.secondaryText}>Resend code</Text>
-                </TouchableOpacity>
-              </View>
-            )}
-
-            {step === 'reset' && (
-              <View>
-                <Text style={styles.label}>New password</Text>
-                <View style={styles.inputBox}>
-                  <Ionicons name="lock-closed-outline" size={18} color="#94A3B8" style={styles.inputIcon} />
-                  <TextInput {...inputProps(password, setPassword)} placeholder="At least 8 characters" secureTextEntry />
-                </View>
-                <Text style={styles.label}>Confirm new password</Text>
-                <View style={styles.inputBox}>
-                  <Ionicons name="lock-closed-outline" size={18} color="#94A3B8" style={styles.inputIcon} />
-                  <TextInput {...inputProps(confirm, setConfirm)} placeholder="Repeat new password" secureTextEntry />
-                </View>
-                <TouchableOpacity style={styles.primaryButton} onPress={resetPassword} disabled={busy}>
-                  <View style={styles.primaryButtonInner}>
-                    <Text style={styles.primaryButtonText}>{busy ? 'Updating...' : 'Update password'}</Text>
-                  </View>
-                </TouchableOpacity>
-              </View>
-            )}
-
-            {step === 'done' && (
-              <View>
-                <View style={styles.infoBox}>
-                  <Text style={styles.infoText}>Your password has been changed successfully.</Text>
-                </View>
-                <TouchableOpacity style={styles.primaryButton} onPress={() => router.replace('/')}>
-                  <View style={styles.primaryButtonInner}>
-                    <Text style={styles.primaryButtonText}>Sign in now</Text>
-                  </View>
-                </TouchableOpacity>
-              </View>
-            )}
-          </ScrollView>
-        </KeyboardAvoidingView>
-      </SafeAreaView>
-    </View>
+      {step === 'done' && (
+        <Animated.View key="done" entering={FadeInRight.duration(320)}>
+          <Banner kind="success">Your password has been changed successfully.</Banner>
+          <PrimaryButton label="Sign in now" onPress={() => router.replace('/')} style={styles.action} />
+        </Animated.View>
+      )}
+    </AuthShell>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#FFFFFF' },
-  safeArea: { flex: 1 },
-  flex: { flex: 1 },
-  scroll: { flexGrow: 1, justifyContent: 'center', paddingHorizontal: 26, paddingTop: 18, paddingBottom: 40 },
-  backRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 16 },
-  backText: { color: TEXT_SECONDARY, fontSize: 13, fontWeight: '600', fontFamily: fonts.semibold, marginLeft: 6 },
-  brandWrap: { alignItems: 'center', marginBottom: 22 },
-  logo: { width: 140, height: 140, marginBottom: 2 },
-  iconBadge: {
-    width: 54,
-    height: 54,
-    borderRadius: 18,
-    backgroundColor: '#FFF7ED',
-    borderWidth: 1,
-    borderColor: '#FFEDD5',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginTop: 8,
-    marginBottom: 12,
+  stepMeter: { marginBottom: 26 },
+  action: { marginTop: 10 },
+  otpLabel: {
+    color: palette.muted,
+    fontSize: 11,
+    fontFamily: brand.semibold,
+    marginBottom: 14,
+    textTransform: 'uppercase',
+    letterSpacing: 1.4,
   },
-  title: { fontSize: 26, fontWeight: '800', fontFamily: fonts.extrabold, color: TEXT_PRIMARY, letterSpacing: -0.6, marginBottom: 6, textAlign: 'center' },
-  subtitle: { fontSize: 14, color: TEXT_SECONDARY, marginBottom: 6, lineHeight: 20, textAlign: 'center' },
-  infoBox: {
-    backgroundColor: '#FEF3C7',
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#FDE68A',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    marginBottom: 18,
-  },
-  infoText: { color: '#92400E', fontSize: 13, fontWeight: '600', fontFamily: fonts.semibold, lineHeight: 18 },
-  errorBox: {
-    backgroundColor: '#FEE2E2',
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: '#FCA5A5',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    marginBottom: 18,
-  },
-  errorText: { color: '#991B1B', fontSize: 13, fontWeight: '600', fontFamily: fonts.semibold, lineHeight: 18 },
-  label: { color: '#334155', fontSize: 12, fontWeight: '600', fontFamily: fonts.semibold, marginBottom: 6 },
-  inputBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: INPUT_BG,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: BORDER,
-    paddingHorizontal: 14,
-    paddingVertical: 14,
-    marginBottom: 16,
-    shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.02, shadowRadius: 3, elevation: 1,
-  },
-  inputIcon: { marginRight: 10 },
-  input: { flex: 1, fontSize: 15, color: TEXT_PRIMARY, paddingVertical: 2 },
-  otpRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 8, marginBottom: 6 },
-  otpBox: {
-    flex: 1,
-    height: 56,
-    backgroundColor: '#F8FAFC',
-    borderRadius: 10,
-    borderWidth: 1,
-    borderColor: BORDER,
-    fontSize: 22,
-    fontWeight: '800',
-    fontFamily: fonts.extrabold,
-    color: TEXT_PRIMARY,
-    textAlign: 'center',
-    paddingVertical: 0,
-    shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.02, shadowRadius: 3, elevation: 1,
-  },
-  otpBoxFilled: { borderColor: ORANGE, backgroundColor: '#FFF7ED' },
-  otpClearRow: { alignItems: 'flex-end', paddingVertical: 6, marginBottom: 10 },
-  primaryButton: { 
-    borderRadius: 9, 
-    overflow: 'hidden', 
-    backgroundColor: ORANGE, 
-    marginTop: 8, 
-    marginBottom: 12,
-    shadowColor: ORANGE, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.2, shadowRadius: 8, elevation: 4 
-  },
-  primaryButtonInner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 15 },
-  primaryButtonText: { color: '#FFFFFF', fontSize: 14, fontWeight: '800', fontFamily: fonts.extrabold },
-  secondaryButton: { alignItems: 'center', paddingVertical: 12 },
-  secondaryText: { color: ORANGE_DARK, fontSize: 13, fontWeight: '700', fontFamily: fonts.bold },
+  otpClearRow: { alignSelf: 'flex-end', paddingVertical: 10 },
+  resendRow: { alignSelf: 'center', paddingVertical: 16 },
+  linkText: { color: palette.orangeDeep, fontSize: 13, fontFamily: brand.bold },
 });
