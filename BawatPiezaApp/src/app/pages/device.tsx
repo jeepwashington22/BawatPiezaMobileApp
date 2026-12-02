@@ -439,8 +439,21 @@ export default function DeviceScreen() {
     );
   };
 
-  const performUnlink = async () => {
-    if (!requireOnlineHub("disconnect")) return;
+  const confirmForceDisconnect = () => {
+    showModal(
+      canUnlink ? "Force Disconnect Hub" : "Force Disconnect Shared Device",
+      canUnlink
+        ? "This removes the hub pairing and shared access from your account without waiting for the hub to come online. The hub will not receive a reset command."
+        : "This removes your shared access only. The owner remains paired, and the hub does not need to be online.",
+      "warning",
+      true,
+      () => performUnlink(true),
+      "Force disconnect",
+    );
+  };
+
+  const performUnlink = async (forceOffline = false) => {
+    if (!forceOffline && !requireOnlineHub("disconnect")) return;
     setUnlinking(true);
     unlinkInProgressRef.current = true;
     accessRefreshIdRef.current += 1;
@@ -605,7 +618,7 @@ export default function DeviceScreen() {
       accessRefreshIdRef.current += 1;
 
       // Reset ESP32 hardware back into AP Provisioning mode via MQTT
-      if (targetHubId && canUnlink) {
+      if (targetHubId && canUnlink && !forceOffline) {
         const client = new Paho.Client(
           "broker.hivemq.com",
           8884,
@@ -833,6 +846,44 @@ export default function DeviceScreen() {
                 {canUnlink
                   ? "Cuts the hub from your account and resets it."
                   : "Removes your shared access only."}
+              </Text>
+            </View>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Force disconnect device without it being online"
+            disabled={restarting || unlinking}
+            onPress={confirmForceDisconnect}
+            style={({ pressed }) => [
+              styles.controlRow,
+              {
+                borderColor: "rgba(239, 68, 68, 0.35)",
+                backgroundColor: "rgba(239, 68, 68, 0.06)",
+              },
+              (restarting || unlinking) && styles.controlDisabled,
+              pressed && { opacity: 0.8 },
+            ]}
+          >
+            <View
+              style={[
+                styles.controlIcon,
+                { backgroundColor: "rgba(239, 68, 68, 0.12)" },
+              ]}
+            >
+              {unlinking ? (
+                <ActivityIndicator size="small" color={BAD} />
+              ) : (
+                <Ionicons name="unlink-outline" size={18} color={BAD} />
+              )}
+            </View>
+            <View style={styles.text}>
+              <Text style={[styles.controlTitle, { color: BAD }]}>
+                Force disconnect
+              </Text>
+              <Text style={styles.sub}>
+                Remove this device from the app after a physical reset, even
+                while the hub is offline.
               </Text>
             </View>
           </Pressable>

@@ -91,7 +91,6 @@ export default function DeviceSetupScreen() {
   const [saving, setSaving] = useState(false);
   const [setupComplete, setSetupComplete] = useState(false);
   const [activeHubId, setActiveHubId] = useState<string>("");
-  const [showAllocationInfo, setShowAllocationInfo] = useState(false);
   const [navigationError, setNavigationError] = useState("");
   const [navigatingAfterSetup, setNavigatingAfterSetup] = useState(false);
 
@@ -108,7 +107,10 @@ export default function DeviceSetupScreen() {
       if (destination === "heatmap") {
         router.back();
       } else if (destination === "allocation") {
-        router.replace("/pages/system-allocation?autoMeasure=true");
+        router.replace({
+          pathname: "/pages/power-management",
+          params: { tab: "allocation", allocationIntro: "true" },
+        });
       } else {
         router.replace("/home");
       }
@@ -766,11 +768,7 @@ export default function DeviceSetupScreen() {
         transparent
         animationType="fade"
         onRequestClose={() => {
-          if (showAllocationInfo) {
-            setShowAllocationInfo(false);
-          } else {
-            void continueAfterSetup(returnTo === "heatmap" ? "heatmap" : "dashboard");
-          }
+          void continueAfterSetup(returnTo === "heatmap" ? "heatmap" : "dashboard");
         }}
       >
         <View style={styles.successOverlay}>
@@ -781,62 +779,24 @@ export default function DeviceSetupScreen() {
             ]}
           >
             <Ionicons
-              name={showAllocationInfo ? "flash-outline" : "checkmark-circle"}
+              name="checkmark-circle"
               size={scale(46)}
-              color={showAllocationInfo ? "#F97316" : "#16A34A"}
+              color="#16A34A"
               style={styles.successIcon}
             />
             <Text style={[styles.successTitle, { color: c.text }]}>
-              {showAllocationInfo ? "What is System Allocation?" : "Setup Complete"}
+              Setup Complete
             </Text>
             <Text style={[styles.successCopy, { color: c.muted }]}>
-              {showAllocationInfo
-                ? "System Allocation uses each room's measured power, priority, schedule, and available battery capacity to estimate how long rooms can run. It creates a runtime plan and can switch room relays at their scheduled times. This is optional; you can still monitor the hub and switch Grid or Battery from the dashboard."
-                : returnTo === "heatmap"
-                  ? "Your F1 hub and hardware configuration are saved. Return to Heatmap when you are ready."
-                  : "Your F1 hub pairing and room configuration are saved. Choose whether to set up a room runtime plan or go straight to the dashboard."}
+              {returnTo === "heatmap"
+                ? "Your F1 hub and hardware configuration are saved. Return to Heatmap when you are ready."
+                : "Your F1 hub pairing and room configuration are saved. Choose whether to set up an allocation or go straight to the dashboard. Allocation setup lets you choose System Allocation or Schedule Allocation."}
             </Text>
             {navigationError ? (
               <Text style={styles.navigationError}>{navigationError}</Text>
             ) : null}
             <View style={styles.successActions}>
-              {showAllocationInfo ? (
-                <>
-                  <Pressable
-                    onPress={() => void continueAfterSetup("allocation")}
-                    disabled={navigatingAfterSetup}
-                    style={[
-                      styles.successPrimaryButton,
-                      navigatingAfterSetup && { opacity: 0.65 },
-                    ]}
-                    accessibilityRole="button"
-                    accessibilityLabel="Continue to System Allocation setup"
-                  >
-                    {navigatingAfterSetup ? (
-                      <ActivityIndicator color="#FFFFFF" />
-                    ) : (
-                      <Ionicons name="arrow-forward" size={scale(16)} color="#FFFFFF" />
-                    )}
-                    <Text style={styles.successPrimaryText}>
-                      Continue to System Allocation
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    onPress={() => setShowAllocationInfo(false)}
-                    disabled={navigatingAfterSetup}
-                    style={[
-                      styles.successSecondaryButton,
-                      { borderColor: c.line },
-                    ]}
-                    accessibilityRole="button"
-                    accessibilityLabel="Back to setup choices"
-                  >
-                    <Text style={[styles.successSecondaryText, { color: c.text }]}>
-                      Back
-                    </Text>
-                  </Pressable>
-                </>
-              ) : returnTo === "heatmap" ? (
+              {returnTo === "heatmap" ? (
                 <Pressable
                   onPress={() => void continueAfterSetup("heatmap")}
                   disabled={navigatingAfterSetup}
@@ -857,18 +817,21 @@ export default function DeviceSetupScreen() {
               ) : (
                 <>
                   <Pressable
-                    onPress={() => {
-                      setNavigationError("");
-                      setShowAllocationInfo(true);
-                    }}
-                    style={styles.successPrimaryButton}
+                    onPress={() => void continueAfterSetup("allocation")}
+                    disabled={navigatingAfterSetup}
+                    style={[
+                      styles.successPrimaryButton,
+                      navigatingAfterSetup && { opacity: 0.65 },
+                    ]}
                     accessibilityRole="button"
-                    accessibilityLabel="Learn about System Allocation"
+                    accessibilityLabel="Set up allocation"
                   >
-                    <Ionicons name="flash-outline" size={scale(16)} color="#FFFFFF" />
-                    <Text style={styles.successPrimaryText}>
-                      Set up System Allocation
-                    </Text>
+                    {navigatingAfterSetup ? (
+                      <ActivityIndicator color="#FFFFFF" />
+                    ) : (
+                      <Ionicons name="options-outline" size={scale(16)} color="#FFFFFF" />
+                    )}
+                    <Text style={styles.successPrimaryText}>Set up Allocation</Text>
                   </Pressable>
                   <Pressable
                     onPress={() => void continueAfterSetup("dashboard")}
