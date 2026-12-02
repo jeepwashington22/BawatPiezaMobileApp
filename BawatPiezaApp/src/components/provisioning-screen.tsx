@@ -113,6 +113,7 @@ export function ProvisioningScreen() {
 
   // TOUR GUIDE STATE
   const [tourVisible, setTourVisible] = useState(false);
+  const [wifiConfirmationVisible, setWifiConfirmationVisible] = useState(false);
 
   const [isConnecting, setIsConnecting] = useState(false);
   const [modalConfig, setModalConfig] = useState<{
@@ -232,7 +233,7 @@ export function ProvisioningScreen() {
     }
   };
 
-  const connectToHub = async () => {
+  const connectToHub = () => {
     if (!ssid || !wifiPassword) {
       showModal(
         "Missing Details",
@@ -242,6 +243,11 @@ export function ProvisioningScreen() {
       return;
     }
 
+    setWifiConfirmationVisible(true);
+  };
+
+  const submitWifiCredentials = async () => {
+    setWifiConfirmationVisible(false);
     setIsConnecting(true);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 10000);
@@ -339,7 +345,7 @@ export function ProvisioningScreen() {
       console.error("[provisioning] Connection to hub failed:", error);
       showModal(
         "Connection Failed",
-        "Could not reach the hub. Ensure your phone is connected to the 'BawatPieza-Setup' network. Ignore any 'No Internet' warnings from your phone.",
+        "Could not reach the hub. Your phone may have switched back to its saved Wi-Fi. Reconnect to 'BawatPieza-Setup', choose 'Stay connected' or 'Use without internet' if prompted, then try again.",
         "error",
       );
     }
@@ -600,8 +606,8 @@ export function ProvisioningScreen() {
                   color={c.accent}
                 />
                 <Text style={[styles.disclaimerText, { color: c.muted }]}>
-                  It is completely normal for your phone to display a "No
-                  Internet Connection" warning during this step.
+                  Stay connected to BawatPieza-Setup when your phone warns that
+                  this network has no internet.
                 </Text>
               </View>
 
@@ -794,7 +800,7 @@ export function ProvisioningScreen() {
             </View>
             <Text style={[styles.modalMessage, { color: c.muted }]}>
               Welcome! To view your dashboard, you need to pair your first hub.
-              Join the hub's Wi-Fi network, then enter your home network details
+              Join the hub&apos;s Wi-Fi network, then enter your home network details
               below.
             </Text>
             <Pressable
@@ -807,6 +813,87 @@ export function ProvisioningScreen() {
             >
               <Text style={[styles.modalButtonText, { color: "#FFFFFF" }]}>
                 Got it
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={wifiConfirmationVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setWifiConfirmationVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, { backgroundColor: c.surface }]}>
+            <View style={styles.modalHeader}>
+              <View
+                style={[
+                  styles.modalIconBox,
+                  { backgroundColor: "rgba(234, 179, 8, 0.15)" },
+                ]}
+              >
+                <Ionicons name="wifi" size={26} color="#EAB308" />
+              </View>
+              <Text style={[styles.modalTitle, { color: c.text }]}>
+                Check Hub Wi-Fi
+              </Text>
+            </View>
+            <Text style={[styles.modalMessage, { color: c.muted }]}>
+              Before continuing, make sure your phone is connected to
+              BawatPieza-Setup. If Android warns that it has no internet, choose
+              Stay connected or Use without internet. If your phone switched
+              back to saved Wi-Fi, reconnect to BawatPieza-Setup first.
+            </Text>
+            <Pressable
+              style={({ pressed }) => [
+                styles.outlineButton,
+                {
+                  borderColor: c.line,
+                  backgroundColor: c.bg,
+                  marginTop: 0,
+                  marginBottom: 12,
+                  width: "100%",
+                },
+                pressed && styles.pressed,
+              ]}
+              onPress={openWifiSettings}
+              accessibilityRole="button"
+              accessibilityLabel="Open Wi-Fi settings to connect to the hub"
+            >
+              <Ionicons name="settings" size={fs(14)} color={c.text} />
+              <Text
+                style={{
+                  color: c.text,
+                  fontFamily: fonts.bold,
+                  fontSize: fs(11),
+                }}
+              >
+                Open Wi-Fi Settings
+              </Text>
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [
+                styles.modalButton,
+                { backgroundColor: c.accent },
+                pressed && { opacity: 0.8 },
+              ]}
+              onPress={() => void submitWifiCredentials()}
+              accessibilityRole="button"
+              accessibilityLabel="Confirm connected to hub Wi-Fi and continue"
+            >
+              <Text style={[styles.modalButtonText, { color: c.onAccent }]}>
+                I&apos;m Connected, Continue
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => setWifiConfirmationVisible(false)}
+              accessibilityRole="button"
+              style={{ marginTop: 12, padding: 6 }}
+            >
+              <Text style={{ color: c.muted, fontFamily: fonts.bold }}>
+                Cancel
               </Text>
             </Pressable>
           </View>

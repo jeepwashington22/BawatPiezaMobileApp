@@ -38,6 +38,7 @@ import {
   systemAllocationRequiresNewPlan,
 } from "../../lib/system-allocation-status";
 import {
+  getAdvancedWeeklySchedule,
   getSystemAllocationAccess,
   isAllocationSummary,
   requestSystemAllocationAccess,
@@ -76,9 +77,9 @@ class PowerModeRequiredError extends Error {}
 
 const DEFAULT_HIGH_WEIGHT_PERCENT = 70;
 const DEFAULT_INVERTER_EFFICIENCY = 1;
+export const SAFE_BATTERY_RESERVE_PERCENT = 20;
 const TELEMETRY_TOPIC_PREFIX = "bawatpieza/devices";
 const COMMAND_TOPIC_PREFIX = "bawatpieza/devices";
-
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -265,6 +266,9 @@ export function SystemAllocationScreen({
   const [expandedRoomChannels, setExpandedRoomChannels] = useState<Set<number>>(
     () => new Set(),
   );
+  const [expandedScheduleChannels, setExpandedScheduleChannels] = useState<
+    Set<number>
+  >(() => new Set());
   const [loading, setLoading] = useState(true);
   const [hardwareTestSettings, setHardwareTestSettings] =
     useState<HardwareTestSettings | null>(null);
@@ -282,6 +286,10 @@ export function SystemAllocationScreen({
   const [scanReadings, setScanReadings] = useState<
     { channel: number; roomName: string; watts: number }[]
   >([]);
+  const [autoCalculateAfterMeasurement, setAutoCalculateAfterMeasurement] =
+    useState(false);
+  const autoCalculationStartedRef = useRef(false);
+  const calculatePlanRef = useRef<() => Promise<void>>(async () => {});
   const [startTimeDrafts, setStartTimeDrafts] = useState<
     Record<number, string>
   >({});
@@ -302,7 +310,7 @@ export function SystemAllocationScreen({
   );
   const [powerModeModalVisible, setPowerModeModalVisible] = useState(false);
   const [powerModeModalMessage, setPowerModeModalMessage] = useState("");
-  const [theoreticalEstimateModalVisible, setTheoreticalEstimateModalVisible] =
+  const [batteryReserveModalVisible, setBatteryReserveModalVisible] =
     useState(false);
   const [pastScheduleError, setPastScheduleError] = useState("");
   const [allocationSettingsModalVisible, setAllocationSettingsModalVisible] =
@@ -325,6 +333,9 @@ export function SystemAllocationScreen({
     hardwareTestSettings?.enabled === true
       ? hardwareTestSettings.battery_percentage
       : initialSocPercent;
+  const batteryBelowReserve =
+    allocationSocPercent !== null &&
+    allocationSocPercent <= SAFE_BATTERY_RESERVE_PERCENT;
   const applicationDate = getApplicationDate(hardwareTestSettings, clockNowMs);
   const [highWeightPercent, setHighWeightPercent] = useState(
     String(DEFAULT_HIGH_WEIGHT_PERCENT),
@@ -339,7 +350,6 @@ export function SystemAllocationScreen({
   const telemetryRef = useRef<HubTelemetry[]>([]);
   const telemetrySequenceRef = useRef(0);
   const telemetryWaitersRef = useRef(new Set<() => void>());
-  const calculateImmediateStartAfterEstimateRef = useRef(false);
   const roomsRef = useRef<RoomSchedule[]>([]);
   const measureRoomWattsRef = useRef<(() => Promise<void>) | null>(null);
   const hardwareTestSettingsUpdatedAtRef = useRef("");
@@ -743,6 +753,8 @@ export function SystemAllocationScreen({
     setScanProgress(0);
     setActiveScanRoom("");
     setScanReadings([]);
+    setAutoCalculateAfterMeasurement(false);
+    autoCalculationStartedRef.current = false;
     setSummary(null);
     const measurements = new Map<number, number>();
     let relayCommandStarted = false;
@@ -904,6 +916,7 @@ export function SystemAllocationScreen({
     try {
       setScanModalVisible(true);
       await measureRoomWatts();
+      setAutoCalculateAfterMeasurement(true);
     } catch (measureError) {
       console.error("[system-allocation] Room watt scan failed:", measureError);
       setScanProgress(0);
@@ -1201,10 +1214,8 @@ export function SystemAllocationScreen({
       setStatus("The shared date and time were applied to all rooms.");
     };
 
-  const calculatePlan = async (
-    confirmTheoreticalEstimate = false,
-    startAsSoonAsPossible = false,
-  ) => {
+  const calculatePlan = async (startAsSoonAsPossible = false) => {
+    setAutoCalculateAfterMeasurement(false);
     setError("");
     setStatus("");
     try {
@@ -1223,13 +1234,10 @@ export function SystemAllocationScreen({
       if (!highWeightPercent.trim() || !inverterEfficiency.trim()) {
         throw new Error("Enter both a HIGH priority share and inverter efficiency.");
       }
-      if (allocationSocPercent <= 20 && !confirmTheoreticalEstimate) {
-        calculateImmediateStartAfterEstimateRef.current =
-          startAsSoonAsPossible;
-        setTheoreticalEstimateModalVisible(true);
+      if (allocationSocPercent <= SAFE_BATTERY_RESERVE_PERCENT) {
+        setBatteryReserveModalVisible(true);
         return;
       }
-      calculateImmediateStartAfterEstimateRef.current = false;
       const highWeight = Number(highWeightPercent) / 100;
       const efficiency = Number(inverterEfficiency);
       const adminTestMode = hardwareTestSettings?.enabled === true;
@@ -1427,6 +1435,9 @@ export function SystemAllocationScreen({
       setSavingPlan(false);
     }
   };
+  useEffect(() => {
+    calculatePlanRef.current = () => calculatePlan();
+  });
 
   const panel = {
     backgroundColor: c.surface,
@@ -1458,6 +1469,26 @@ export function SystemAllocationScreen({
   const hasMeasuredRoomWatts =
     rooms.length > 0 &&
     rooms.every((room) => room.watts !== null && room.watts > 0);
+  useEffect(() => {
+    if (
+      !autoCalculateAfterMeasurement ||
+      autoCalculationStartedRef.current ||
+      !hasMeasuredRoomWatts ||
+      measuring ||
+      savingPlan
+    ) {
+      return;
+    }
+    autoCalculationStartedRef.current = true;
+    setAutoCalculateAfterMeasurement(false);
+    setScanModalVisible(false);
+    void calculatePlanRef.current();
+  }, [
+    autoCalculateAfterMeasurement,
+    hasMeasuredRoomWatts,
+    measuring,
+    savingPlan,
+  ]);
   const canStartAllocation = Boolean(
     onStartAllocate || returnToPowerAllocation,
   );
@@ -1601,6 +1632,14 @@ export function SystemAllocationScreen({
     setStartingAllocation(true);
     setError("");
     try {
+      const hubId = hubIdRef.current;
+      if (!hubId) throw new Error("The paired hub could not be found.");
+      const advancedSchedule = await getAdvancedWeeklySchedule(hubId);
+      if (advancedSchedule.enabled || advancedSchedule.stopping) {
+        throw new Error(
+          "Wait for the advanced weekly schedule to stop before starting a one-time allocation.",
+        );
+      }
       const allocationRooms = rooms.map((room) => {
         const timeDraft =
           startTimeDrafts[room.channel] ??
@@ -1767,11 +1806,12 @@ export function SystemAllocationScreen({
           }}
         />
         <Text style={[styles.heading, styles.pageHeading, { color: c.text }]}>
-          Battery Runtime Planner
+          System Allocation
         </Text>
         <Text style={[styles.copy, { color: c.muted }]}>
-          Scan each room&apos;s bulb wattage to generate a battery runtime plan
-          with estimated run times and shutoff times.
+          Measure each room&apos;s bulb wattage while the hub is in Grid or
+          Battery mode. System Allocation uses those measurements for a
+          battery-only runtime plan.
         </Text>
         {requiresNewPlan ? (
           <Text style={[styles.copy, { color: c.orange, fontFamily: fonts.semibold }]}>
@@ -2196,6 +2236,35 @@ export function SystemAllocationScreen({
           </View>
           <Ionicons name="chevron-forward" size={18} color={c.muted} />
         </Pressable>
+        {batteryBelowReserve ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "flex-start",
+              gap: scale(9),
+              padding: scale(12),
+              borderWidth: 1,
+              borderColor: c.danger,
+              borderRadius: scale(12),
+              backgroundColor: c.surface,
+            }}
+            accessibilityRole="alert"
+          >
+            <Ionicons name="battery-dead" size={18} color={c.danger} />
+            <View style={{ flex: 1, gap: scale(3) }}>
+              <Text style={[styles.cardTitle, { color: c.danger }]}>
+                Battery below protected reserve
+              </Text>
+              <Text style={[styles.copy, { color: c.text }]}>
+                {allocationSocPercent === 0
+                  ? "Battery is at 0%. "
+                  : `Battery is at ${allocationSocPercent?.toFixed(1)}%. `}
+                The 20% safe reserve is protected and cannot be allocated.
+                Recharge above 20% to calculate a runtime plan.
+              </Text>
+            </View>
+          </View>
+        ) : null}
 
         {error && !scanModalVisible ? (
           <Text style={[styles.status, { color: c.danger }]}>{error}</Text>
@@ -2275,9 +2344,15 @@ export function SystemAllocationScreen({
             <ActivityIndicator color={c.bg} />
           ) : (
             <View style={styles.actionButtonContent}>
-              <Ionicons name="analytics-outline" size={17} color={c.bg} />
+              <Ionicons
+                name={batteryBelowReserve ? "battery-dead" : "analytics-outline"}
+                size={17}
+                color={c.bg}
+              />
               <Text style={[styles.primaryButtonText, { color: c.bg }]}>
-                Calculate runtime plan
+                {batteryBelowReserve
+                  ? "Battery reserve reached"
+                  : "Calculate runtime plan"}
               </Text>
             </View>
           )}
@@ -2677,89 +2752,76 @@ export function SystemAllocationScreen({
                     </View>
                   ) : null}
 
-                  <View
-                    style={[
-                      styles.scheduleInfoCard,
-                      { backgroundColor: c.surfaceMuted, borderColor: c.line },
-                    ]}
-                  >
-                    <Text style={[styles.cardTitle, { color: c.text }]}>
-                      Battery overview
-                    </Text>
-                    <Text style={[styles.copy, { color: c.muted }]}>
-                      Current charge:{" "}
-                      {summary.battery.initialSocPercent.toFixed(1)}% · Usable
-                      capacity: {summary.battery.usableWh.toFixed(2)} Wh
-                    </Text>
-                    <Text style={[styles.copy, { color: c.muted }]}>
-                      Available now: {summary.battery.availableNowWh.toFixed(2)}{" "}
-                      Wh · Runtime budget:{" "}
-                      {summary.battery.runtimeBudgetWh.toFixed(2)} Wh · Safe
-                      reserve:{" "}
-                      {summary.battery.reservedSafeZoneWh.toFixed(2)} Wh
-                    </Text>
-                    <Text style={[styles.metric, { color: c.text }]}>
-                      Projected charge after schedule:{" "}
-                      {summary.battery.finalProjectedSocPercent.toFixed(1)}%
-                      {summary.battery.isTheoreticalEstimate
-                        ? " (assuming 100% start)"
-                        : ""}
-                    </Text>
-                  </View>
-
                   <Text style={[styles.sectionTitle, { color: c.text }]}>
                     ROOM SCHEDULE
                   </Text>
-                  {summary.rooms.map((room) => (
-                    <View
-                      key={room.channel}
-                      style={[
-                        styles.scheduleRoomCard,
-                        { backgroundColor: c.surfaceMuted, borderColor: c.line },
-                      ]}
-                    >
-                      <View style={styles.scheduleModalHeader}>
-                        <Text style={[styles.cardTitle, { color: c.text }]}>
-                          {room.roomName}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.priorityText,
-                            { color: room.priority === "high" ? c.text : c.muted },
-                          ]}
+                  {summary.rooms.map((room) => {
+                    const expanded = expandedScheduleChannels.has(room.channel);
+                    return (
+                      <View
+                        key={room.channel}
+                        style={[
+                          styles.scheduleRoomCard,
+                          { backgroundColor: c.surfaceMuted, borderColor: c.line },
+                        ]}
+                      >
+                        <Pressable
+                          onPress={() =>
+                            setExpandedScheduleChannels((current) => {
+                              const next = new Set(current);
+                              if (next.has(room.channel)) {
+                                next.delete(room.channel);
+                              } else {
+                                next.add(room.channel);
+                              }
+                              return next;
+                            })
+                          }
+                          style={styles.scheduleModalHeader}
+                          accessibilityRole="button"
+                          accessibilityState={{ expanded }}
+                          accessibilityLabel={`${room.roomName} projected schedule`}
                         >
-                          {room.priority.toUpperCase()} PRIORITY
-                        </Text>
+                          <View style={styles.schedulePreviewText}>
+                            <Text style={[styles.cardTitle, { color: c.text }]}>
+                              {room.roomName}
+                            </Text>
+                            <Text style={[styles.copy, { color: c.muted }]}>
+                              {formatScheduleTime(room.startAt)} ·{" "}
+                              {formatDuration(room.runtimeHours)} runtime
+                            </Text>
+                          </View>
+                          <Text
+                            style={[
+                              styles.priorityText,
+                              { color: room.priority === "high" ? c.text : c.muted },
+                            ]}
+                          >
+                            {room.priority.toUpperCase()}
+                          </Text>
+                          <Ionicons
+                            name={expanded ? "chevron-up" : "chevron-down"}
+                            size={18}
+                            color={c.muted}
+                          />
+                        </Pressable>
+                        {expanded ? (
+                          <View style={{ gap: scale(5), marginTop: scale(8) }}>
+                            <Text style={[styles.copy, { color: c.muted }]}>
+                              {room.watts.toFixed(2)} W bulb ·{" "}
+                              {room.energyWh.toFixed(2)} Wh allocated
+                            </Text>
+                            <Text style={[styles.scheduleTime, { color: c.text }]}>
+                              Turns on: {formatScheduleTime(room.startAt)}
+                            </Text>
+                            <Text style={[styles.scheduleTime, { color: c.text }]}>
+                              Turns off: {formatScheduleTime(room.shutoffAt)}
+                            </Text>
+                          </View>
+                        ) : null}
                       </View>
-                      <Text style={[styles.copy, { color: c.muted }]}>
-                        {room.watts.toFixed(2)} W bulb ·{" "}
-                        {room.energyWh.toFixed(2)} Wh allocated ·{" "}
-                        {formatDuration(room.runtimeHours)} runtime
-                      </Text>
-                      <Text style={[styles.scheduleTime, { color: c.text }]}>
-                        Turns on: {formatScheduleTime(room.startAt)}
-                      </Text>
-                      <Text style={[styles.scheduleTime, { color: c.text }]}>
-                        Turns off: {formatScheduleTime(room.shutoffAt)}
-                      </Text>
-                    </View>
-                  ))}
-
-                  <View
-                    style={[
-                      styles.scheduleInfoCard,
-                      { backgroundColor: c.surfaceMuted, borderColor: c.line },
-                    ]}
-                  >
-                    <Text style={[styles.cardTitle, { color: c.text }]}>
-                      Priority energy budgets
-                    </Text>
-                    <Text style={[styles.copy, { color: c.muted }]}>
-                      HIGH: {summary.budgets.E_high.toFixed(2)} Wh · LOW:{" "}
-                      {summary.budgets.E_low.toFixed(2)} Wh · Total:{" "}
-                      {summary.budgets.totalAllocatedWh.toFixed(2)} Wh
-                    </Text>
-                  </View>
+                    );
+                  })}
 
                   {summary.concurrentPhases ? (
                     <View
@@ -3068,11 +3130,11 @@ export function SystemAllocationScreen({
         </View>
       </Modal>
       <Modal
-        visible={theoreticalEstimateModalVisible}
+        visible={batteryReserveModalVisible}
         transparent
         animationType="fade"
         statusBarTranslucent
-        onRequestClose={() => setTheoreticalEstimateModalVisible(false)}
+        onRequestClose={() => setBatteryReserveModalVisible(false)}
       >
         <View style={styles.modalBackdrop}>
           <View
@@ -3092,26 +3154,21 @@ export function SystemAllocationScreen({
               <Ionicons name="battery-dead" size={34} color={c.orange} />
             </View>
             <Text style={[styles.modalTitle, { color: c.orange }]}>
-              Confirm theoretical estimate
+              Battery reserve reached
             </Text>
             <Text style={[styles.modalBody, { color: c.text }]}>
-              Battery is at {allocationSocPercent?.toFixed(1)}%, at or below the
-              20% safe reserve. Continue to calculate a theoretical runtime
-              using a fully charged battery (100% SOC) and its usable capacity?
+              {allocationSocPercent === 0
+                ? "The battery is at 0%. "
+                : `The battery is at ${allocationSocPercent?.toFixed(1)}%. `}
+              System Allocation cannot calculate or run using the protected
+              20% reserve.
             </Text>
             <Text style={[styles.modalHint, { color: c.muted }]}>
-              This only calculates a simulation; it does not apply a schedule
-              or switch relays. The estimated energy is not available at the
-              current charge. Recharge above 20% before using the plan.
+              Recharge above 20% before calculating a runtime plan. The
+              reserved 20% remains unavailable for room allocation.
             </Text>
             <Pressable
-              onPress={() => {
-                setTheoreticalEstimateModalVisible(false);
-                const startAsSoonAsPossible =
-                  calculateImmediateStartAfterEstimateRef.current;
-                calculateImmediateStartAfterEstimateRef.current = false;
-                void calculatePlan(true, startAsSoonAsPossible);
-              }}
+              onPress={() => setBatteryReserveModalVisible(false)}
               style={[
                 styles.modalPrimaryButton,
                 { backgroundColor: c.text },
@@ -3119,19 +3176,7 @@ export function SystemAllocationScreen({
               accessibilityRole="button"
             >
               <Text style={[styles.modalButtonText, { color: c.bg }]}>
-                Calculate theoretical estimate
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => {
-                calculateImmediateStartAfterEstimateRef.current = false;
-                setTheoreticalEstimateModalVisible(false);
-              }}
-              style={styles.modalSecondaryButton}
-              accessibilityRole="button"
-            >
-              <Text style={[styles.modalSecondaryText, { color: c.text }]}>
-                Cancel
+                Got it
               </Text>
             </Pressable>
           </View>
@@ -3175,7 +3220,7 @@ export function SystemAllocationScreen({
             <Pressable
               onPress={() => {
                 setPastScheduleError("");
-                void calculatePlan(false, true);
+                void calculatePlan(true);
               }}
               style={[
                 styles.modalPrimaryButton,

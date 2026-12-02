@@ -207,12 +207,9 @@ export async function forceStopSystemAllocation(
   onCommandsSent?: () => void,
 ): Promise<void> {
   DeviceEventEmitter.emit(SYSTEM_ALLOCATION_FORCE_STOP_REQUESTED, hubId);
-  await waitForInFlightAllocationCommands();
-  await sendSystemAllocationStopCommands(hubId, channels, onCommandsSent);
-  await markSystemAllocationRequiresNewPlan(hubId);
-  await clearSystemAllocationStatus(hubId);
-  DeviceEventEmitter.emit(SYSTEM_ALLOCATION_FORCE_STOPPED, hubId);
 
+  // Notify immediately (realtime) so the heads-up notification and modal
+  // appear without waiting for the slow relay stop-command sequence.
   void notifySystemAllocationEnded(
     hubId,
     `${Date.now()}-manual-force-stop`,
@@ -220,4 +217,10 @@ export async function forceStopSystemAllocation(
   ).catch((error: unknown) => {
     console.error("[system-allocation] Force-stop notification failed:", error);
   });
+
+  await waitForInFlightAllocationCommands();
+  await sendSystemAllocationStopCommands(hubId, channels, onCommandsSent);
+  await markSystemAllocationRequiresNewPlan(hubId);
+  await clearSystemAllocationStatus(hubId);
+  DeviceEventEmitter.emit(SYSTEM_ALLOCATION_FORCE_STOPPED, hubId);
 }

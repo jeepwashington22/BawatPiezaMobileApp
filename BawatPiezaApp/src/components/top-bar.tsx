@@ -63,8 +63,18 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
       return { icon: 'cloud-done-outline', tone: 'success' };
     case 'power_mode_changed':
       return { icon: 'flash-outline', tone: 'notice' };
+    case 'system_allocation_battery_insufficient':
+      return { icon: 'battery-dead-outline', tone: 'warning' };
+    case 'system_allocation_started':
+      return { icon: 'time-outline', tone: 'notice' };
     case 'system_allocation_ended':
       return { icon: 'checkmark-circle-outline', tone: 'success' };
+    case 'schedule_allocation_started':
+      return { icon: 'play-circle-outline', tone: 'success' };
+    case 'schedule_allocation_ended':
+      return { icon: 'checkmark-circle-outline', tone: 'success' };
+    case 'schedule_allocation_changed':
+      return { icon: 'calendar-outline', tone: 'notice' };
     case 'system_allocation_access_request':
       return { icon: 'people-outline', tone: 'notice' };
     case 'smoke_detected':

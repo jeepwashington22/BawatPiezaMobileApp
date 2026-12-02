@@ -8,6 +8,26 @@ import type {
 
 const ENDPOINT = '/api/v1/system-allocation/calculate';
 const ACCESS_ENDPOINT = '/api/v1/system-allocation';
+const WEEKLY_SCHEDULE_ENDPOINT = `${ACCESS_ENDPOINT}/weekly-schedule`;
+
+export type AdvancedWeeklyRoomSchedule = {
+  channel: number;
+  roomName: string;
+  weekdays: number[];
+  startTime: string;
+  endTime: string;
+};
+
+export type AdvancedWeeklySchedule = {
+  version: 1;
+  enabled: boolean;
+  activeNow: boolean;
+  stopping: boolean;
+  timeZone: string;
+  startDate: string | null;
+  endDate: string | null;
+  rooms: AdvancedWeeklyRoomSchedule[];
+};
 
 export type AllocationAccessStatus =
   | 'not_requested'
@@ -21,6 +41,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isAllocationPriority(value: unknown): value is AllocationPriority {
   return value === 'high' || value === 'low';
+}
+
+function isScheduleDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return false;
+  }
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(year, month - 1, day);
+  return (
+    date.getFullYear() === year &&
+    date.getMonth() === month - 1 &&
+    date.getDate() === day
+  );
 }
 
 export function isAllocationSummary(value: unknown): value is AllocationSummary {
@@ -137,7 +170,7 @@ async function requestAllocationApi(
   }
   const accessToken = data.session?.access_token;
   if (!accessToken) {
-    throw new Error('Sign in before calculating a system allocation.');
+    throw new Error('Sign in before managing system allocation.');
   }
 
   const response = await apiFetch(path, {
@@ -161,6 +194,81 @@ async function requestAllocationApi(
     throw new Error('The system allocation service returned an invalid response.');
   }
   return responseBody;
+}
+
+function isAdvancedWeeklySchedule(value: unknown): value is AdvancedWeeklySchedule {
+  if (
+    !isRecord(value) ||
+    value.version !== 1 ||
+    typeof value.enabled !== 'boolean' ||
+    typeof value.activeNow !== 'boolean' ||
+    typeof value.stopping !== 'boolean' ||
+    typeof value.timeZone !== 'string' ||
+    !value.timeZone ||
+    (value.startDate !== null && !isScheduleDate(value.startDate)) ||
+    (value.endDate !== null && !isScheduleDate(value.endDate)) ||
+    ((value.startDate === null) !== (value.endDate === null)) ||
+    (typeof value.startDate === 'string' &&
+      typeof value.endDate === 'string' &&
+      value.startDate > value.endDate) ||
+    !Array.isArray(value.rooms)
+  ) {
+    return false;
+  }
+  const channels = new Set<number>();
+  return value.rooms.every((room) => {
+    if (
+      !isRecord(room) ||
+      typeof room.channel !== 'number' ||
+      !Number.isInteger(room.channel) ||
+      room.channel < 1 ||
+      room.channel > 8 ||
+      typeof room.roomName !== 'string' ||
+      !room.roomName.trim() ||
+      !Array.isArray(room.weekdays) ||
+      !room.weekdays.every(
+        (day) => typeof day === 'number' && Number.isInteger(day) && day >= 1 && day <= 7,
+      ) ||
+      new Set(room.weekdays).size !== room.weekdays.length ||
+      typeof room.startTime !== 'string' ||
+      !/^([01]\d|2[0-3]):([0-5]\d)$/.test(room.startTime) ||
+      typeof room.endTime !== 'string' ||
+      !/^([01]\d|2[0-3]):([0-5]\d)$/.test(room.endTime) ||
+      room.startTime === room.endTime ||
+      channels.has(room.channel)
+    ) {
+      return false;
+    }
+    channels.add(room.channel);
+    return true;
+  });
+}
+
+export async function getAdvancedWeeklySchedule(
+  hubId: string,
+  timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+): Promise<AdvancedWeeklySchedule> {
+  const response = await requestAllocationApi(
+    `${WEEKLY_SCHEDULE_ENDPOINT}?hubId=${encodeURIComponent(hubId)}&timeZone=${encodeURIComponent(timeZone)}`,
+  );
+  if (!isAdvancedWeeklySchedule(response)) {
+    throw new Error('The system allocation service returned an invalid weekly schedule.');
+  }
+  return response;
+}
+
+export async function saveAdvancedWeeklySchedule(
+  hubId: string,
+  schedule: Omit<AdvancedWeeklySchedule, 'version' | 'activeNow' | 'stopping'>,
+): Promise<AdvancedWeeklySchedule> {
+  const response = await requestAllocationApi(WEEKLY_SCHEDULE_ENDPOINT, 'PUT', {
+    hubId,
+    ...schedule,
+  });
+  if (!isAdvancedWeeklySchedule(response)) {
+    throw new Error('The system allocation service did not confirm the weekly schedule.');
+  }
+  return response;
 }
 
 function isAccessStatus(value: unknown): value is AllocationAccessStatus {

@@ -18,14 +18,22 @@ type TelemetryConnection = "connecting" | "live" | "offline";
 
 export function PowerManagementScreen() {
   const { colors: c, mode } = useTheme();
-  const { tab: requestedTab } = useLocalSearchParams<{
+  const {
+    tab: requestedTab,
+    allocationIntro: requestedAllocationIntro,
+  } = useLocalSearchParams<{
     tab?: string | string[];
+    allocationIntro?: string | string[];
   }>();
   const initialTab =
     (Array.isArray(requestedTab) ? requestedTab[0] : requestedTab) ===
     "allocation"
       ? "allocation"
       : "monitor";
+  const showAllocationIntro =
+      (Array.isArray(requestedAllocationIntro)
+        ? requestedAllocationIntro[0]
+        : requestedAllocationIntro) === "true";
   const [tab, setTab] = useState<PowerTab>(initialTab);
   const [allocationTabMounted, setAllocationTabMounted] = useState(
     initialTab === "allocation",
@@ -174,6 +182,7 @@ export function PowerManagementScreen() {
           <Allocation
             c={c}
             mode={mode}
+            showAllocationIntro={showAllocationIntro}
             batteryPct={batteryPct}
             batteryV={batteryV}
             telemetryConnection={telemetryConnection}

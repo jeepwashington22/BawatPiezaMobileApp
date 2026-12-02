@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+  import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, DeviceEventEmitter, Pressable, StyleSheet, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppText as Text } from '../../components/app-text';
@@ -114,8 +114,20 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
       return { icon: 'cloud-done-outline', tone: 'success' };
     case 'power_mode_changed':
       return { icon: 'flash-outline', tone: 'notice' };
+    case 'system_allocation_battery_insufficient':
+      return { icon: 'battery-dead-outline', tone: 'warning' };
+    case 'system_allocation_started':
+      return { icon: 'time-outline', tone: 'notice' };
     case 'system_allocation_ended':
       return { icon: 'checkmark-circle-outline', tone: 'success' };
+    case 'schedule_allocation_started':
+      return { icon: 'play-circle-outline', tone: 'success' };
+    case 'schedule_allocation_ended':
+      return { icon: 'checkmark-circle-outline', tone: 'success' };
+    case 'schedule_allocation_changed':
+      return { icon: 'calendar-outline', tone: 'notice' };
+    case 'schedule_power_unavailable':
+      return { icon: 'battery-dead-outline', tone: 'danger' };
     case 'system_allocation_access_request':
       return { icon: 'people-outline', tone: 'notice' };
     case 'smoke_detected':
