@@ -145,7 +145,7 @@ function skyIcon(sky: SkyKind, isDay: boolean): IoniconName {
   return isDay ? "sunny-outline" : "moon-outline";
 }
 
-function WeatherWidget({
+export function WeatherWidget({
   weather,
   c,
   skyPreview,
@@ -712,7 +712,7 @@ export function DashboardStats({
                     activeTile={activeTile}
                     bulbs={zones.map((zone) => isActive && zone.on)}
                     roomNames={zones.map((zone) => zone.name)}
-                    roomKinds={zones.map((zone) => zone.site?.kind)}
+                    roomSites={zones.map((zone) => zone.site)}
                     powerMode={powerMode}
                     gridVoltage={gridVoltage}
                     gridPower={gridPower}

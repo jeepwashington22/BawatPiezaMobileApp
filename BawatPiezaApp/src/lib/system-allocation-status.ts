@@ -14,6 +14,17 @@ export type SystemAllocationStatus = {
   rooms: SystemAllocationRoomStatus[];
 };
 
+export function isSystemAllocationActive(
+  status: SystemAllocationStatus | null,
+  nowMs = Date.now(),
+): boolean {
+  return (
+    status?.rooms.some(
+      (room) => Date.parse(room.startAt) <= nowMs && Date.parse(room.endAt) > nowMs,
+    ) ?? false
+  );
+}
+
 export const SYSTEM_ALLOCATION_STATUS_CHANGED =
   "bawatpieza:system-allocation-status-changed";
 export const SYSTEM_ALLOCATION_PLAN_CALCULATED =

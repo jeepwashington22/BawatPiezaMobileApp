@@ -2,7 +2,6 @@ import { fonts, useTheme, type ThemeColors } from '../../theme';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   DeviceEventEmitter,
   Modal,
   Pressable,
@@ -16,6 +15,7 @@ import { useRouter } from 'expo-router';
 import { ScreenShell } from '../../components/screen-shell';
 import { TileLoader } from '../../components/tile-loader';
 import { ContentCard } from '../../components/content-card';
+import { useUiAlert } from '../../components/ui-alert';
 import {
   notifyDeviceAccessChanged,
   refreshSharedDeviceAccess,
@@ -61,6 +61,8 @@ type Account = {
   hub_id?: string | null;
   allocation_access_status?: 'pending' | 'approved' | 'rejected' | 'not_requested' | 'not_shared';
   allocation_access_request_id?: string | null;
+  schedule_allocation_access_status?: 'pending' | 'approved' | 'rejected' | 'not_requested' | 'not_shared';
+  schedule_allocation_access_request_id?: string | null;
 };
 
 type Invite = {
@@ -94,6 +96,7 @@ function roleLabel(account: Account): string {
 
 export default function AccountsScreen() {
   const router = useRouter();
+  const showUiAlert = useUiAlert();
   const { colors: c } = useTheme();
   const styles = makeStyles(c);
   const PRUSSIAN = c.accent;
@@ -258,7 +261,7 @@ export default function AccountsScreen() {
   const inviteUser = useCallback(
     async (invitee: Account) => {
       if (!canInvite) {
-        Alert.alert('Device required', 'Only users who own a paired device can invite shared users.');
+        showUiAlert('Device required', 'Only users who own a paired device can invite shared users.');
         return;
       }
       setInvitingId(invitee.id);
@@ -277,44 +280,55 @@ export default function AccountsScreen() {
         );
         await load();
       } catch (e) {
-        Alert.alert('Could not invite', describeApiFailure(e, 'Something went wrong.'));
+        showUiAlert('Could not invite', describeApiFailure(e, 'Something went wrong.'));
       } finally {
         setInvitingId(null);
       }
     },
-    [canInvite, getToken, load],
+    [canInvite, getToken, load, showUiAlert],
   );
 
   const revokeAllocationAccess = useCallback(
-    async (account: Account) => {
+    async (account: Account, allocationType: 'system' | 'schedule') => {
+      const isSystemAccess = allocationType === 'system';
+      const requestId = isSystemAccess
+        ? account.allocation_access_request_id
+        : account.schedule_allocation_access_request_id;
+      const status = isSystemAccess
+        ? account.allocation_access_status
+        : account.schedule_allocation_access_status;
       if (
         !account.hub_id ||
-        !account.allocation_access_request_id ||
-        account.allocation_access_status !== 'approved'
+        !requestId ||
+        status !== 'approved'
       ) {
         return;
       }
-      setRevokingAllocationAccessId(account.id);
+      const actionId = `${account.id}:${allocationType}`;
+      setRevokingAllocationAccessId(actionId);
       try {
         await decideSystemAllocationAccessRequest(
           account.hub_id,
-          account.allocation_access_request_id,
+          requestId,
           'revoke',
+          allocationType,
         );
         setAccounts((current) =>
           current.map((item) =>
             item.id === account.id
-              ? { ...item, allocation_access_status: 'rejected' }
+              ? isSystemAccess
+                ? { ...item, allocation_access_status: 'rejected' }
+                : { ...item, schedule_allocation_access_status: 'rejected' }
               : item,
           ),
         );
         void load(true);
-        Alert.alert(
-          'Allocation access removed',
-          `${displayNameOf(account)} can no longer manage this system's allocation.`,
+        showUiAlert(
+          `${isSystemAccess ? 'System' : 'Schedule'} allocation access removed`,
+          `${displayNameOf(account)} can no longer manage ${isSystemAccess ? 'System Allocation' : 'Schedule Allocation'}.`,
         );
       } catch (revokeError) {
-        Alert.alert(
+        showUiAlert(
           'Could not remove access',
           describeApiFailure(revokeError, 'Please check your connection and try again.'),
         );
@@ -322,25 +336,27 @@ export default function AccountsScreen() {
         setRevokingAllocationAccessId(null);
       }
     },
-    [load],
+    [load, showUiAlert],
   );
 
   const confirmRevokeAllocationAccess = useCallback(
-    (account: Account) => {
-      Alert.alert(
+    (account: Account, allocationType: 'system' | 'schedule') => {
+      const featureName =
+        allocationType === 'system' ? 'System Allocation' : 'Schedule Allocation';
+      showUiAlert(
         'Remove allocation access?',
-        `${displayNameOf(account)} will no longer be able to manage this system's allocation.`,
+        `${displayNameOf(account)} will no longer be able to manage ${featureName}.`,
         [
           { text: 'Cancel', style: 'cancel' },
           {
             text: 'Remove access',
             style: 'destructive',
-            onPress: () => void revokeAllocationAccess(account),
+            onPress: () => void revokeAllocationAccess(account, allocationType),
           },
         ],
       );
     },
-    [revokeAllocationAccess],
+    [revokeAllocationAccess, showUiAlert],
   );
 
   /** Accepts or declines an invite received by this user. */
@@ -508,85 +524,86 @@ export default function AccountsScreen() {
               </Pressable>
             )}
           </View>
-        </View>
-      )}
-      {/* User search is available to everyone; only device owners can invite. */}
-      {!error && query.trim().length > 0 && (
-        <ContentCard
-          eyebrow={canInvite ? "Invite user" : "Search users"}
-          title={
-            invitableLoading
-              ? 'Searching users...'
-              : invitableError
-                ? 'Could not search users'
-              : inviteResults.length > 0
-                ? canInvite
-                  ? `${inviteResults.length} user${inviteResults.length === 1 ? '' : 's'} found — tap Invite`
-                  : `${inviteResults.length} matching user${inviteResults.length === 1 ? '' : 's'} found`
-                : `No user matches "${query.trim()}"`
-          }
-        >
-          {!canInvite && (
-            <View style={styles.inlineStateWrap}>
-              <Text style={[styles.inlineStateText, { color: MUTED }]}>
-                You can search users here. Only users with a paired device can send invites.
-              </Text>
-            </View>
-          )}
-          {invitableLoading ? (
-            <View style={styles.inlineStateWrap}>
-              <ActivityIndicator size="small" color={PRUSSIAN} />
-              <Text style={[styles.inlineStateText, { color: MUTED }]}>Searching users...</Text>
-            </View>
-          ) : invitableError ? (
-            <View style={styles.inlineStateWrap}>
-              <Text style={[styles.inlineStateText, { color: MUTED }]}>{invitableError}</Text>
-            </View>
-          ) : inviteResults.length === 0 ? (
-            <View style={styles.inlineStateWrap}>
-              <Text style={[styles.inlineStateText, { color: MUTED }]}>
-                Try part of a name or the exact email they used to sign up.
-              </Text>
-            </View>
-          ) : (
-            inviteResults.map((u, i) => {
-              const displayName = displayNameOf(u);
-              const busy = invitingId === u.id;
-              return (
-                <View
-                  key={u.id}
-                  style={[styles.row, i === inviteResults.length - 1 ? styles.rowLast : null]}
-                >
-                  <View style={styles.avatar}>
-                    <Text style={styles.avatarText}>{displayName.charAt(0).toUpperCase()}</Text>
-                  </View>
-                  <View style={styles.rowText}>
-                    <Text style={styles.rowName}>{displayName}</Text>
-                    {u.email ? <Text style={styles.rowSub}>{u.email}</Text> : null}
-                  </View>
-                  {canInvite && (
-                    <Pressable
-                      disabled={invitingId !== null}
-                      onPress={() => inviteUser(u)}
-                      style={({ pressed }) => [
-                        styles.actionBtn,
-                        { backgroundColor: PRUSSIAN },
-                        pressed && { opacity: 0.7 },
-                      ]}
-                      accessibilityLabel={`Invite ${u.email ?? displayName}`}
-                    >
-                      {busy ? (
-                        <ActivityIndicator size="small" color={WHITE} />
-                      ) : (
-                        <Text style={styles.actionBtnText}>Invite</Text>
-                      )}
-                    </Pressable>
-                  )}
+          {/* Suggestions overlap the list instead of pushing it down. */}
+          {!error && query.trim().length > 0 && (
+            <ContentCard
+              style={styles.searchResultsDropdown}
+              eyebrow={canInvite ? "Invite user" : "Search users"}
+              title={
+                invitableLoading
+                  ? 'Searching users...'
+                  : invitableError
+                    ? 'Could not search users'
+                    : inviteResults.length > 0
+                      ? canInvite
+                        ? `${inviteResults.length} user${inviteResults.length === 1 ? '' : 's'} found — tap Invite`
+                        : `${inviteResults.length} matching user${inviteResults.length === 1 ? '' : 's'} found`
+                      : `No user matches "${query.trim()}"`
+              }
+            >
+              {!canInvite && (
+                <View style={styles.inlineStateWrap}>
+                  <Text style={[styles.inlineStateText, { color: MUTED }]}>
+                    You can search users here. Only users with a paired device can send invites.
+                  </Text>
                 </View>
-              );
-            })
+              )}
+              {invitableLoading ? (
+                <View style={styles.inlineStateWrap}>
+                  <ActivityIndicator size="small" color={PRUSSIAN} />
+                  <Text style={[styles.inlineStateText, { color: MUTED }]}>Searching users...</Text>
+                </View>
+              ) : invitableError ? (
+                <View style={styles.inlineStateWrap}>
+                  <Text style={[styles.inlineStateText, { color: MUTED }]}>{invitableError}</Text>
+                </View>
+              ) : inviteResults.length === 0 ? (
+                <View style={styles.inlineStateWrap}>
+                  <Text style={[styles.inlineStateText, { color: MUTED }]}>
+                    Try part of a name or the exact email they used to sign up.
+                  </Text>
+                </View>
+              ) : (
+                inviteResults.map((u, i) => {
+                  const displayName = displayNameOf(u);
+                  const busy = invitingId === u.id;
+                  return (
+                    <View
+                      key={u.id}
+                      style={[styles.row, i === inviteResults.length - 1 ? styles.rowLast : null]}
+                    >
+                      <View style={styles.avatar}>
+                        <Text style={styles.avatarText}>{displayName.charAt(0).toUpperCase()}</Text>
+                      </View>
+                      <View style={styles.rowText}>
+                        <Text style={styles.rowName}>{displayName}</Text>
+                        {u.email ? <Text style={styles.rowSub}>{u.email}</Text> : null}
+                      </View>
+                      {canInvite && (
+                        <Pressable
+                          disabled={invitingId !== null}
+                          onPress={() => inviteUser(u)}
+                          style={({ pressed }) => [
+                            styles.actionBtn,
+                            { backgroundColor: PRUSSIAN },
+                            pressed && { opacity: 0.7 },
+                          ]}
+                          accessibilityLabel={`Invite ${u.email ?? displayName}`}
+                        >
+                          {busy ? (
+                            <ActivityIndicator size="small" color={WHITE} />
+                          ) : (
+                            <Text style={styles.actionBtnText}>Invite</Text>
+                          )}
+                        </Pressable>
+                      )}
+                    </View>
+                  );
+                })
+              )}
+            </ContentCard>
           )}
-        </ContentCard>
+        </View>
       )}
 
       {/* Pending invited users: everyone this user invited who has not
@@ -709,18 +726,23 @@ export default function AccountsScreen() {
           {visibleAccounts.map((a, i) => {
             const displayName = displayNameOf(a);
             const owner = isDeviceOwner(a);
-            const allocationAccessLabel =
-              a.allocation_access_status === 'approved'
-                ? 'Granted'
-                : a.allocation_access_status === 'pending'
-                  ? 'Pending'
-                  : a.allocation_access_status === 'rejected'
-                    ? 'Not granted'
-                    : a.allocation_access_status === 'not_requested'
-                      ? 'Not requested'
-                      : a.allocation_access_status === 'not_shared'
-                        ? 'No device access'
-                        : 'Unavailable';
+            const accessRows = [
+              {
+                type: 'system' as const,
+                label: 'System allocation',
+                status: a.allocation_access_status,
+                requestId: a.allocation_access_request_id,
+              },
+              {
+                type: 'schedule' as const,
+                label: 'Schedule allocation',
+                status: a.schedule_allocation_access_status,
+                requestId: a.schedule_allocation_access_request_id,
+              },
+            ];
+            const grantedAllocationCount = accessRows.filter(
+              (access) => access.status === 'approved',
+            ).length;
             return (
               <View
                 key={a.id ?? i}
@@ -741,49 +763,80 @@ export default function AccountsScreen() {
                         })}`
                       : 'Accepted shared user'}
                   </Text>
-                  {canInvite ||
-                  (a.allocation_access_status !== undefined &&
-                    a.allocation_access_status !== 'not_shared') ? (
-                    <View style={styles.allocationAccessRow}>
-                      <Text style={styles.allocationAccessLabel}>System allocation</Text>
-                      <View
-                        style={[
-                          styles.allocationAccessChip,
-                          a.allocation_access_status === 'approved' && styles.allocationAccessGranted,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.allocationAccessChipText,
-                            a.allocation_access_status === 'approved' && styles.allocationAccessGrantedText,
-                          ]}
-                        >
-                          {allocationAccessLabel}
-                        </Text>
-                      </View>
-                      {a.allocation_access_status === 'approved' &&
-                      a.allocation_access_request_id &&
-                      a.hub_id ? (
-                        <Pressable
-                          disabled={revokingAllocationAccessId !== null}
-                          onPress={() => confirmRevokeAllocationAccess(a)}
-                          style={({ pressed }) => [
-                            styles.removeAllocationAccessButton,
-                            pressed && { opacity: 0.7 },
-                            revokingAllocationAccessId !== null && { opacity: 0.6 },
-                          ]}
-                          accessibilityRole="button"
-                          accessibilityLabel={`Remove system allocation access for ${displayName}`}
-                        >
-                          {revokingAllocationAccessId === a.id ? (
-                            <ActivityIndicator size="small" color={c.danger} />
-                          ) : (
-                            <Text style={styles.removeAllocationAccessText}>Remove</Text>
-                          )}
-                        </Pressable>
-                      ) : null}
+                  {grantedAllocationCount > 0 && (
+                    <View style={styles.allocationAccessSummary}>
+                      <Ionicons name="checkmark-circle" size={13} color={c.ok} />
+                      <Text style={styles.allocationAccessSummaryText}>
+                        {grantedAllocationCount} of 2 allocation permissions granted
+                      </Text>
                     </View>
-                  ) : null}
+                  )}
+                  {accessRows
+                    .filter(
+                      (access) =>
+                        canInvite ||
+                        (access.status !== undefined && access.status !== 'not_shared'),
+                    )
+                    .map((access) => {
+                      const accessLabel =
+                        access.status === 'approved'
+                          ? 'Granted'
+                          : access.status === 'pending'
+                            ? 'Pending'
+                            : access.status === 'rejected'
+                              ? 'Not granted'
+                              : access.status === 'not_requested'
+                                ? 'Not requested'
+                                : access.status === 'not_shared'
+                                  ? 'No device access'
+                                  : 'Unavailable';
+                      const actionId = `${a.id}:${access.type}`;
+                      return (
+                        <View key={access.type} style={styles.allocationAccessRow}>
+                          <Text style={styles.allocationAccessLabel}>{access.label}</Text>
+                          <View
+                            style={[
+                              styles.allocationAccessChip,
+                              access.status === 'approved' &&
+                                styles.allocationAccessGranted,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.allocationAccessChipText,
+                                access.status === 'approved' &&
+                                  styles.allocationAccessGrantedText,
+                              ]}
+                            >
+                              {accessLabel}
+                            </Text>
+                          </View>
+                          {access.status === 'approved' &&
+                          access.requestId &&
+                          a.hub_id ? (
+                            <Pressable
+                              disabled={revokingAllocationAccessId !== null}
+                              onPress={() =>
+                                confirmRevokeAllocationAccess(a, access.type)
+                              }
+                              style={({ pressed }) => [
+                                styles.removeAllocationAccessButton,
+                                pressed && { opacity: 0.7 },
+                                revokingAllocationAccessId !== null && { opacity: 0.6 },
+                              ]}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Remove ${access.label.toLowerCase()} access for ${displayName}`}
+                            >
+                              {revokingAllocationAccessId === actionId ? (
+                                <ActivityIndicator size="small" color={c.danger} />
+                              ) : (
+                                <Text style={styles.removeAllocationAccessText}>Remove</Text>
+                              )}
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      );
+                    })}
                 </View>
                 <View style={[styles.sharedChip, owner && styles.ownerChip]}>
                   <View style={[styles.sharedDot, owner && styles.ownerDot]} />
@@ -899,7 +952,15 @@ const makeStyles = (c: ThemeColors) => {
     minHeight: 44,
   },
   // Wrapper lets the email suggestion popup overlay content below the input.
-  searchWrap: { position: 'relative', zIndex: 10, marginBottom: 12 },
+  searchWrap: { position: 'relative', zIndex: 20, elevation: 20, marginBottom: 12 },
+  searchResultsDropdown: {
+    position: 'absolute',
+    top: 50,
+    left: 0,
+    right: 0,
+    zIndex: 21,
+    elevation: 21,
+  },
   searchInput: {
     flex: 1,
     color: c.text,
@@ -978,6 +1039,17 @@ const makeStyles = (c: ThemeColors) => {
     alignSelf: 'stretch',
     gap: 6,
     marginTop: 5,
+  },
+  allocationAccessSummary: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 5,
+  },
+  allocationAccessSummaryText: {
+    color: c.ok,
+    fontSize: 10,
+    fontFamily: fonts.bold,
   },
   allocationAccessLabel: { color: MUTED, fontSize: 10, fontFamily: fonts.semibold, textAlign: 'left' },
   allocationAccessChip: {

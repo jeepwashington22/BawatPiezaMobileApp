@@ -23,7 +23,11 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import Paho from "paho-mqtt";
 import "text-encoding";
 import { supabase } from "../../lib/supabase";
-import { installedTileCountKey } from "../../lib/device-setup";
+import {
+  DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
+  loadConfiguredDashboardZones,
+  loadInstalledDashboardTileCount,
+} from "../../components/home-dashboard/dashboard-scene-config";
 import { DashboardStats } from "../../components/home-dashboard/stats-and-battery";
 import {
   DashboardActions,
@@ -31,13 +35,6 @@ import {
 } from "../../components/home-dashboard/dashboard-actions";
 import { st } from "../../components/home-dashboard/home-styles";
 import { useDeviceConnection } from "../../components/device-status-banner";
-import { ZONES_STORAGE_KEY } from "../../components/zone-management-screen";
-import {
-  SITE_SPECS_STORAGE_KEY,
-  siteKey,
-  type RoomKind,
-  type SiteSpec,
-} from "../../components/home-dashboard/room-kind";
 import { scale } from "../../components/glass-ui";
 import { updateSmokeAlarm } from "../../lib/push-notifications";
 import { apiFetch } from "../../lib/api";
@@ -291,6 +288,7 @@ export default function HomeScreen() {
 
   const mqttClientRef = useRef<Paho.Client | null>(null);
   const lastToggleAtRef = useRef<Record<number, number>>({});
+  const configuredZonesLoadIdRef = useRef(0);
   const refreshSystemAllocationStatus = useCallback(async () => {
     try {
       const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
@@ -456,93 +454,10 @@ export default function HomeScreen() {
   }, [hardwareTestSettings?.enabled]);
 
   const loadConfiguredZones = useCallback(async () => {
+    const requestId = ++configuredZonesLoadIdRef.current;
     try {
-      const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
-      if (!hubId) {
-        setZones([]);
-        return;
-      }
-
-      let fetchedZones: DashboardZone[] = [];
-      let savedSiteSpecs: Record<string, SiteSpec> = {};
-      try {
-        const rawSiteSpecs = await AsyncStorage.getItem(
-          SITE_SPECS_STORAGE_KEY,
-        );
-        if (rawSiteSpecs) {
-          savedSiteSpecs = JSON.parse(rawSiteSpecs) as Record<
-            string,
-            SiteSpec
-          >;
-        }
-      } catch (error) {
-        console.warn("[dashboard] Could not load saved place types", error);
-      }
-
-      const { data, error } = await supabase
-        .from("device_setups")
-        .select("setup_payload")
-        .eq("hub_id", hubId)
-        .maybeSingle();
-
-      if (!error && data?.setup_payload?.channels) {
-        const payloadChannels = data.setup_payload.channels as {
-          channel: number;
-          rooms?: {
-            name?: string;
-            bulbs?: number;
-            place_type?: RoomKind | "auto";
-            site?: SiteSpec;
-          }[];
-        }[];
-
-        fetchedZones = payloadChannels.map((ch) => {
-          const room = ch.rooms?.[0];
-          const roomName = room?.name || `Room Channel ${ch.channel}`;
-          const bulbs = room?.bulbs || 1;
-          const site =
-            room?.site || room?.place_type
-              ? {
-                  ...room?.site,
-                  kind: room?.place_type ?? room?.site?.kind,
-                }
-              : savedSiteSpecs[siteKey(roomName)];
-          return {
-            id: `ch-${ch.channel}`,
-            name: roomName,
-            source: "Battery",
-            detail: `Relay CH${ch.channel} · ${bulbs} bulb${bulbs > 1 ? "s" : ""}`,
-            on: false,
-            channel: ch.channel,
-            site,
-          };
-        });
-      }
-
-      if (fetchedZones.length === 0) {
-        const localZonesStr = await AsyncStorage.getItem(ZONES_STORAGE_KEY);
-        if (localZonesStr) {
-          const parsed = JSON.parse(localZonesStr) as {
-            id?: string;
-            name?: string;
-            channel?: number;
-            installedBulbs?: number;
-            site?: SiteSpec;
-          }[];
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            fetchedZones = parsed.map((z, idx) => ({
-              id: z.id || `ch-${z.channel || idx + 1}`,
-              name: z.name || `Room ${idx + 1}`,
-              source: "Battery",
-              detail: `Relay CH${z.channel || idx + 1} · ${z.installedBulbs || 1} bulb${(z.installedBulbs || 1) > 1 ? "s" : ""}`,
-              on: false,
-              channel: z.channel || idx + 1,
-              site: z.site ?? savedSiteSpecs[siteKey(z.name)],
-            }));
-          }
-        }
-      }
-
+      const fetchedZones = await loadConfiguredDashboardZones();
+      if (requestId !== configuredZonesLoadIdRef.current) return;
       setZones((prev) => {
         if (prev.length === 0) return fetchedZones;
         return fetchedZones.map((fz) => {
@@ -556,6 +471,14 @@ export default function HomeScreen() {
       console.error("[dashboard] failed to load configured rooms", err);
     }
   }, []);
+
+  useEffect(() => {
+    const subscription = DeviceEventEmitter.addListener(
+      DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
+      () => void loadConfiguredZones(),
+    );
+    return () => subscription.remove();
+  }, [loadConfiguredZones]);
 
   const loadGenerationSummary = useCallback(async () => {
     const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
@@ -926,17 +849,26 @@ export default function HomeScreen() {
   }, [connectMQTT, loadConfiguredZones, loadGenerationSummary]);
 
   useEffect(() => {
+    if (hasDevice !== true) return;
+
     let activeClient: Paho.Client | null = null;
+    let disposed = false;
     connectMQTT().then((client) => {
-      if (client) activeClient = client;
+      if (!client) return;
+      if (disposed) {
+        if (client.isConnected()) client.disconnect();
+        return;
+      }
+      activeClient = client;
     });
 
     return () => {
+      disposed = true;
       if (activeClient && activeClient.isConnected()) {
         activeClient.disconnect();
       }
     };
-  }, [connectMQTT]);
+  }, [connectMQTT, hasDevice]);
 
   useEffect(() => {
     Animated.parallel([
@@ -1042,44 +974,9 @@ export default function HomeScreen() {
     const loadInstalledTileCount = async () => {
       try {
         const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
-        if (!hubId) {
-          if (!cancelled) setInstalledTileCount(0);
-          return;
-        }
-
-        try {
-          const { data, error } = await supabase
-            .from("device_setups")
-            .select("installed_tile_count")
-            .eq("hub_id", hubId)
-            .maybeSingle();
-          if (error) throw error;
-          if (
-            typeof data?.installed_tile_count === "number" &&
-            Number.isSafeInteger(data.installed_tile_count) &&
-            data.installed_tile_count >= 1
-          ) {
-            if (!cancelled) {
-              setInstalledTileCount(data.installed_tile_count);
-            }
-            return;
-          }
-        } catch (error) {
-          console.error(
-            "[dashboard] failed to load installed tile setup",
-            error,
-          );
-        }
-
-        const localCount = Number(
-          await AsyncStorage.getItem(installedTileCountKey(hubId)),
-        );
+        const tileCount = await loadInstalledDashboardTileCount(hubId);
         if (!cancelled) {
-          setInstalledTileCount(
-            Number.isSafeInteger(localCount) && localCount >= 1
-              ? localCount
-              : 0,
-          );
+          setInstalledTileCount(tileCount);
         }
       } catch (error) {
         console.error("[dashboard] failed to read installed tile count", error);

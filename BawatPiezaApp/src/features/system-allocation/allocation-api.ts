@@ -9,6 +9,7 @@ import type {
 const ENDPOINT = '/api/v1/system-allocation/calculate';
 const ACCESS_ENDPOINT = '/api/v1/system-allocation';
 const WEEKLY_SCHEDULE_ENDPOINT = `${ACCESS_ENDPOINT}/weekly-schedule`;
+const WEEKLY_SCHEDULE_STATUS_ENDPOINT = `${WEEKLY_SCHEDULE_ENDPOINT}/status`;
 
 export type AdvancedWeeklyRoomSchedule = {
   channel: number;
@@ -29,11 +30,18 @@ export type AdvancedWeeklySchedule = {
   rooms: AdvancedWeeklyRoomSchedule[];
 };
 
+export type AdvancedWeeklyScheduleStatus = Pick<
+  AdvancedWeeklySchedule,
+  'enabled' | 'activeNow' | 'stopping'
+>;
+
 export type AllocationAccessStatus =
   | 'not_requested'
   | 'pending'
   | 'approved'
   | 'rejected';
+
+export type AllocationType = 'system' | 'schedule';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -163,6 +171,7 @@ async function requestAllocationApi(
   path: string,
   method = 'GET',
   body?: unknown,
+  cacheTtlMs?: number,
 ): Promise<Record<string, unknown>> {
   const { data, error } = await supabase.auth.getSession();
   if (error) {
@@ -180,6 +189,7 @@ async function requestAllocationApi(
       'Content-Type': 'application/json',
       Accept: 'application/json',
     },
+    ...(cacheTtlMs !== undefined ? { cacheTtlMs } : {}),
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   const responseBody: unknown = await response.json().catch(() => null);
@@ -257,6 +267,26 @@ export async function getAdvancedWeeklySchedule(
   return response;
 }
 
+export async function getAdvancedWeeklyScheduleStatus(
+  hubId: string,
+): Promise<AdvancedWeeklyScheduleStatus> {
+  const response = await requestAllocationApi(
+    `${WEEKLY_SCHEDULE_STATUS_ENDPOINT}?hubId=${encodeURIComponent(hubId)}`,
+  );
+  if (
+    typeof response.enabled !== 'boolean' ||
+    typeof response.activeNow !== 'boolean' ||
+    typeof response.stopping !== 'boolean'
+  ) {
+    throw new Error('The system allocation service returned an invalid weekly schedule status.');
+  }
+  return {
+    enabled: response.enabled,
+    activeNow: response.activeNow,
+    stopping: response.stopping,
+  };
+}
+
 export async function saveAdvancedWeeklySchedule(
   hubId: string,
   schedule: Omit<AdvancedWeeklySchedule, 'version' | 'activeNow' | 'stopping'>,
@@ -282,9 +312,13 @@ function isAccessStatus(value: unknown): value is AllocationAccessStatus {
 
 export async function getSystemAllocationAccess(
   hubId: string,
+  allocationType: AllocationType = 'system',
 ): Promise<{ isOwner: boolean; status: AllocationAccessStatus }> {
   const response = await requestAllocationApi(
-    `${ACCESS_ENDPOINT}/access?hubId=${encodeURIComponent(hubId)}`,
+    `${ACCESS_ENDPOINT}/access?hubId=${encodeURIComponent(hubId)}&allocationType=${allocationType}`,
+    'GET',
+    undefined,
+    0,
   );
   if (
     typeof response.isOwner !== 'boolean' ||
@@ -297,11 +331,12 @@ export async function getSystemAllocationAccess(
 
 export async function requestSystemAllocationAccess(
   hubId: string,
+  allocationType: AllocationType = 'system',
 ): Promise<AllocationAccessStatus> {
   const response = await requestAllocationApi(
     `${ACCESS_ENDPOINT}/access-request`,
     'POST',
-    { hubId },
+    { hubId, allocationType },
   );
   if (!isAccessStatus(response.status)) {
     throw new Error('The system allocation service returned an invalid request status.');
@@ -313,11 +348,12 @@ export async function decideSystemAllocationAccessRequest(
   hubId: string,
   requestId: string,
   decision: 'approve' | 'reject' | 'revoke',
+  allocationType: AllocationType = 'system',
 ): Promise<void> {
   const response = await requestAllocationApi(
     `${ACCESS_ENDPOINT}/access-requests/${encodeURIComponent(requestId)}/decision`,
     'POST',
-    { hubId, decision },
+    { hubId, allocationType, decision },
   );
   if (response.decision !== decision) {
     throw new Error('The system allocation service did not confirm the decision.');

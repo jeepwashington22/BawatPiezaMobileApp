@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Dimensions,
   Modal,
   Pressable,
   TextInput,
@@ -22,8 +23,11 @@ import { loadSystemAllocationStatus } from "../../lib/system-allocation-status";
 import { supabase } from "../../lib/supabase";
 import { fonts, useTheme } from "../../theme";
 import {
+  getSystemAllocationAccess,
   getAdvancedWeeklySchedule,
+  requestSystemAllocationAccess,
   saveAdvancedWeeklySchedule,
+  type AllocationAccessStatus,
   type AdvancedWeeklyRoomSchedule,
 } from "./allocation-api";
 
@@ -154,6 +158,11 @@ export function AdvancedWeeklyScheduleScreen({
   const [infoExpanded, setInfoExpanded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
+  const [accessOwner, setAccessOwner] = useState(false);
+  const [accessStatus, setAccessStatus] =
+    useState<AllocationAccessStatus | null>(null);
+  const [accessError, setAccessError] = useState("");
+  const [requestingAccess, setRequestingAccess] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [status, setStatus] = useState("");
@@ -173,9 +182,20 @@ export function AdvancedWeeklyScheduleScreen({
       setLoaded(false);
       setError("");
       setStatus("");
+      setAccessError("");
+      setAccessStatus(null);
+      setAccessOwner(false);
+      let accessResolved = false;
       try {
         const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
         if (!hubId) throw new Error("No paired hub was found on this device.");
+        const access = await getSystemAllocationAccess(hubId, "schedule");
+        if (cancelled) return;
+        accessResolved = true;
+        setAccessOwner(access.isOwner);
+        setAccessStatus(access.status);
+        if (!access.isOwner && access.status !== "approved") return;
+
         const [savedSchedule, setupResponse] = await Promise.all([
           getAdvancedWeeklySchedule(hubId),
           supabase
@@ -249,11 +269,12 @@ export function AdvancedWeeklyScheduleScreen({
         setLoaded(true);
       } catch (loadError) {
         if (!cancelled) {
-          setError(
+          const message =
             loadError instanceof Error
               ? loadError.message
-              : "Could not load the advanced weekly schedule.",
-          );
+              : "Could not load the advanced weekly schedule.";
+          if (accessResolved) setError(message);
+          else setAccessError(message);
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -264,6 +285,87 @@ export function AdvancedWeeklyScheduleScreen({
       cancelled = true;
     };
   }, [reloadKey]);
+
+  const requestAllocationAccess = async () => {
+    setRequestingAccess(true);
+    setAccessError("");
+    try {
+      const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+      if (!hubId) throw new Error("No paired hub was found on this device.");
+      const nextStatus = await requestSystemAllocationAccess(hubId, "schedule");
+      setAccessStatus(nextStatus);
+      if (nextStatus === "approved") setReloadKey((current) => current + 1);
+    } catch (requestError) {
+      setAccessError(
+        requestError instanceof Error
+          ? requestError.message
+          : "Could not request allocation access.",
+      );
+    } finally {
+      setRequestingAccess(false);
+    }
+  };
+
+  const checkAllocationAccess = async () => {
+    setRequestingAccess(true);
+    setAccessError("");
+    try {
+      const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+      if (!hubId) throw new Error("No paired hub was found on this device.");
+      const access = await getSystemAllocationAccess(hubId, "schedule");
+      setAccessOwner(access.isOwner);
+      setAccessStatus(access.status);
+      if (access.isOwner || access.status === "approved") {
+        setReloadKey((current) => current + 1);
+      }
+    } catch (checkError) {
+      setAccessError(
+        checkError instanceof Error
+          ? checkError.message
+          : "Could not check allocation access.",
+      );
+    } finally {
+      setRequestingAccess(false);
+    }
+  };
+
+  useEffect(() => {
+    if (accessOwner || accessStatus !== "pending") return;
+    let cancelled = false;
+    let checking = false;
+    const refreshAccess = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+        if (!hubId) throw new Error("No paired hub was found on this device.");
+        const access = await getSystemAllocationAccess(hubId, "schedule");
+        if (cancelled) return;
+        setAccessError("");
+        setAccessOwner(access.isOwner);
+        setAccessStatus(access.status);
+        if (access.isOwner || access.status === "approved") {
+          setReloadKey((current) => current + 1);
+        }
+      } catch (refreshError) {
+        if (!cancelled) {
+          const message =
+            refreshError instanceof Error
+              ? refreshError.message
+              : "Could not refresh allocation access.";
+          setAccessError(`Could not refresh approval status: ${message}`);
+          console.warn("[weekly-schedule] Access approval refresh failed:", refreshError);
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    const interval = setInterval(() => void refreshAccess(), 5_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [accessOwner, accessStatus]);
 
   useEffect(() => {
     if (!stopping) return;
@@ -543,6 +645,168 @@ export function AdvancedWeeklyScheduleScreen({
       ),
   );
   const todayDateKey = formatDateKey(new Date());
+
+  if (
+    !loading &&
+    !accessOwner &&
+    accessStatus !== "approved"
+  ) {
+    const checkingAccess = accessStatus === null;
+    const accessMessage = checkingAccess
+      ? "Allocation access could not be verified. Check your connection and try again."
+      : accessStatus === "pending"
+        ? "Your request is waiting for the device owner to approve it. This page will open automatically when approved."
+        : accessStatus === "rejected"
+          ? "Your previous request was declined. You can request access again."
+          : "Request permission from the device owner to manage Schedule Allocation.";
+    return (
+      <View
+        style={{
+          minHeight: Math.max(
+            scale(420),
+            Dimensions.get("window").height - scale(250),
+          ),
+          justifyContent: "center",
+          gap: scale(14),
+        }}
+      >
+        <Pressable
+          onPress={onBack}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            alignSelf: "flex-start",
+            gap: scale(6),
+            paddingVertical: scale(6),
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Back to allocation options"
+        >
+          <Ionicons name="chevron-back" size={scale(19)} color={c.accent} />
+          <Text style={{ color: c.accent, fontFamily: fonts.semibold }}>
+            Allocation options
+          </Text>
+        </Pressable>
+        <View
+          style={{
+            alignItems: "center",
+            gap: scale(10),
+            padding: scale(18),
+            borderWidth: 1,
+            borderColor: c.line,
+            borderRadius: scale(16),
+            backgroundColor: c.surface,
+            width: "100%",
+          }}
+        >
+          <Ionicons
+            name={checkingAccess ? "time-outline" : "lock-closed-outline"}
+            size={scale(28)}
+            color={c.orange}
+          />
+          <Text
+            style={{
+              color: c.text,
+              fontSize: scale(16),
+              fontFamily: fonts.bold,
+              textAlign: "center",
+            }}
+          >
+            {checkingAccess
+              ? "Checking allocation access..."
+              : "Owner approval required"}
+          </Text>
+          <Text
+            style={{
+              color: c.muted,
+              fontSize: scale(12),
+              lineHeight: scale(18),
+              textAlign: "center",
+            }}
+          >
+            {accessMessage}
+          </Text>
+          {accessStatus === "pending" ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: scale(8),
+                paddingTop: scale(4),
+              }}
+            >
+              <ActivityIndicator size="small" color={c.accent} />
+              <Text style={{ color: c.muted, fontSize: scale(11) }}>
+                Checking approval automatically
+              </Text>
+            </View>
+          ) : accessStatus !== null ? (
+            <Pressable
+              disabled={requestingAccess}
+              onPress={() => void requestAllocationAccess()}
+              style={{
+                width: "100%",
+                minHeight: scale(46),
+                alignItems: "center",
+                justifyContent: "center",
+                borderRadius: scale(12),
+                backgroundColor: c.accent,
+                opacity: requestingAccess ? 0.6 : 1,
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ busy: requestingAccess, disabled: requestingAccess }}
+            >
+              {requestingAccess ? (
+                <ActivityIndicator color={c.bg} />
+              ) : (
+                <Text style={{ color: c.bg, fontFamily: fonts.bold }}>
+                  {accessStatus === "rejected"
+                    ? "Request access again"
+                    : "Request Schedule Allocation access"}
+                </Text>
+              )}
+            </Pressable>
+          ) : (
+            <Pressable
+              disabled={requestingAccess}
+              onPress={() => void checkAllocationAccess()}
+              style={{
+                width: "100%",
+                minHeight: scale(46),
+                alignItems: "center",
+                justifyContent: "center",
+                borderRadius: scale(12),
+                backgroundColor: c.accent,
+                opacity: requestingAccess ? 0.6 : 1,
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ busy: requestingAccess, disabled: requestingAccess }}
+            >
+              {requestingAccess ? (
+                <ActivityIndicator color={c.bg} />
+              ) : (
+                <Text style={{ color: c.bg, fontFamily: fonts.bold }}>
+                  Retry access check
+                </Text>
+              )}
+            </Pressable>
+          )}
+          {accessError ? (
+            <Text
+              style={{
+                color: c.danger,
+                fontSize: scale(11),
+                textAlign: "center",
+              }}
+            >
+              {accessError}
+            </Text>
+          ) : null}
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View style={{ gap: scale(14) }}>

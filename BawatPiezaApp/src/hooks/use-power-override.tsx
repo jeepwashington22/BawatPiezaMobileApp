@@ -21,7 +21,7 @@ import {
   forceStopSystemAllocation,
 } from "../lib/system-allocation-runtime";
 import { loadSystemAllocationStatus } from "../lib/system-allocation-status";
-import { getAdvancedWeeklySchedule } from "../features/system-allocation/allocation-api";
+import { getAdvancedWeeklyScheduleStatus } from "../features/system-allocation/allocation-api";
 
 /** Power source override chosen from Quick Overrides. `null` = Auto (no override). */
 export type PowerOverride = "grid" | "battery" | "shutdown" | null;
@@ -779,7 +779,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
 
         const hubId = hubIdRef.current;
         if (!hubId) return;
-        const schedule = await getAdvancedWeeklySchedule(hubId);
+        const schedule = await getAdvancedWeeklyScheduleStatus(hubId);
         schedulePowerAlertCheckFailureLoggedRef.current = false;
         if (!schedule.enabled || !schedule.activeNow) {
           schedulePowerAlertActiveRef.current = null;
@@ -904,7 +904,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
         try {
           const hubId = await AsyncStorage.getItem(HUB_STORAGE_KEY);
           if (!hubId) throw new Error("Paired hub is unavailable.");
-          const schedule = await getAdvancedWeeklySchedule(hubId);
+          const schedule = await getAdvancedWeeklyScheduleStatus(hubId);
           setShutdownScheduleEnabled(schedule.enabled);
           setShutdownScheduleActive(schedule.activeNow);
         } catch (error) {

@@ -1,7 +1,8 @@
 import { fonts, useTheme, type ThemeColors } from '../../../theme';
 import { useEffect, useState } from 'react';
-import { Alert, Image, StyleSheet, TextInput, TouchableOpacity, View } from 'react-native';
+import { Image, StyleSheet, TextInput, TouchableOpacity, View } from 'react-native';
 import { AppText as Text } from '../../../components/app-text';
+import { useUiAlert } from '../../../components/ui-alert';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { ScreenShell } from '../../../components/screen-shell';
@@ -27,6 +28,7 @@ type ProfileRow = {
 
 export default function EditProfileScreen() {
   const { colors: c, fonts: f } = useTheme();
+  const showUiAlert = useUiAlert();
   const styles = makeStyles(c);
   const PRUSSIAN = c.accent;
   const BUTTER = c.butter;
@@ -82,12 +84,12 @@ export default function EditProfileScreen() {
           }
         }
       } catch (e) {
-        Alert.alert('Error', e instanceof Error ? e.message : 'Failed to load profile');
+        showUiAlert('Error', e instanceof Error ? e.message : 'Failed to load profile');
       } finally {
         setLoading(false);
       }
     })();
-  }, []);
+  }, [showUiAlert]);
 
   const displayName =
     [firstName || profile?.firstname, lastName || profile?.lastname].filter(Boolean).join(' ') ||
@@ -178,7 +180,7 @@ export default function EditProfileScreen() {
   const pickAvatar = async () => {
     const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
     if (!perm.granted) {
-      Alert.alert('Permission needed', 'Allow photo library access to set a profile picture.');
+      showUiAlert('Permission needed', 'Allow photo library access to set a profile picture.');
       return;
     }
     const result = await ImagePicker.launchImageLibraryAsync({
@@ -210,9 +212,9 @@ export default function EditProfileScreen() {
       });
       if (metaErr) throw metaErr;
       setAvatarUrl(url);
-      Alert.alert('Done', 'Profile picture updated.');
+      showUiAlert('Done', 'Profile picture updated.');
     } catch (e) {
-      Alert.alert(
+      showUiAlert(
         'Upload failed',
         e instanceof Error
           ? `${e.message} (Make sure a public "avatars" storage bucket exists in Supabase.)`

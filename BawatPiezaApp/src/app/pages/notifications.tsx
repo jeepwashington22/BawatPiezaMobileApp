@@ -1,7 +1,8 @@
   import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Alert, DeviceEventEmitter, Pressable, StyleSheet, View } from 'react-native';
+import { DeviceEventEmitter, Pressable, StyleSheet, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppText as Text } from '../../components/app-text';
+import { useUiAlert } from '../../components/ui-alert';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { ScreenShell } from '../../components/screen-shell';
@@ -25,7 +26,10 @@ import {
   markLocalNotificationsRead,
   mergeLocalNotifications,
 } from '../../lib/local-notifications';
-import { decideSystemAllocationAccessRequest } from '../../features/system-allocation/allocation-api';
+import {
+  decideSystemAllocationAccessRequest,
+  type AllocationType,
+} from '../../features/system-allocation/allocation-api';
 import { fonts, useTheme, type ThemeColors } from '../../theme';
 
 /**
@@ -101,6 +105,7 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
     case 'device_access_changed':
       return { icon: 'link-outline', tone: 'warning' };
     case 'system_allocation_access_revoked':
+    case 'schedule_allocation_access_revoked':
       return { icon: 'people-outline', tone: 'warning' };
     case 'battery_full':
       return { icon: 'battery-full-outline', tone: 'success' };
@@ -129,6 +134,7 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
     case 'schedule_power_unavailable':
       return { icon: 'battery-dead-outline', tone: 'danger' };
     case 'system_allocation_access_request':
+    case 'schedule_allocation_access_request':
       return { icon: 'people-outline', tone: 'notice' };
     case 'smoke_detected':
       return { icon: 'warning-outline', tone: 'danger' };
@@ -137,6 +143,20 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
     default:
       return { icon: 'notifications-outline', tone: 'notice' };
   }
+}
+
+function isAllocationAccessRequestKind(kind: string): boolean {
+  return (
+    kind === 'system_allocation_access_request' ||
+    kind === 'schedule_allocation_access_request'
+  );
+}
+
+function isScheduleAccessRequest(item: Item): boolean {
+  return (
+    item.kind === 'schedule_allocation_access_request' ||
+    item.payload?.allocationType === 'schedule'
+  );
 }
 
 function timeAgo(iso: string): string {
@@ -164,6 +184,7 @@ export default function NotificationsScreen() {
   const { colors: c } = useTheme();
   const styles = makeStyles(c);
   const router = useRouter();
+  const showUiAlert = useUiAlert();
 
   const { session } = useAuth();
 
@@ -366,18 +387,26 @@ export default function NotificationsScreen() {
     () =>
       items.filter(
         (item) =>
-          item.kind === 'system_allocation_access_request' &&
+          isAllocationAccessRequestKind(item.kind) &&
           item.payload?.status !== 'approved' &&
           item.payload?.status !== 'rejected',
       ),
     [items],
+  );
+  const systemAllocationRequests = useMemo(
+    () => allocationRequests.filter((item) => !isScheduleAccessRequest(item)),
+    [allocationRequests],
+  );
+  const scheduleAllocationRequests = useMemo(
+    () => allocationRequests.filter(isScheduleAccessRequest),
+    [allocationRequests],
   );
   const others = useMemo(
     () =>
       items.filter(
         (item) =>
           item.kind !== 'share_invite' &&
-          (item.kind !== 'system_allocation_access_request' ||
+          (!isAllocationAccessRequestKind(item.kind) ||
             item.payload?.status === 'approved' ||
             item.payload?.status === 'rejected'),
       ),
@@ -457,6 +486,13 @@ export default function NotificationsScreen() {
     decision: 'approve' | 'reject',
   ) {
     const hubId = item.payload?.hubId;
+    const allocationType: AllocationType =
+      item.kind === 'schedule_allocation_access_request' ||
+      item.payload?.allocationType === 'schedule'
+        ? 'schedule'
+        : 'system';
+    const featureName =
+      allocationType === 'system' ? 'System Allocation' : 'Schedule Allocation';
     if (!item.refId || typeof hubId !== 'string') {
       setError('This allocation access request is missing its hub details.');
       return;
@@ -465,16 +501,21 @@ export default function NotificationsScreen() {
     setAllocationRequestActionId(item.refId);
     setError(null);
     try {
-      await decideSystemAllocationAccessRequest(hubId, item.refId, decision);
+      await decideSystemAllocationAccessRequest(
+        hubId,
+        item.refId,
+        decision,
+        allocationType,
+      );
       const requesterName =
         typeof item.payload?.requesterName === 'string'
           ? item.payload.requesterName
           : 'The shared user';
-      Alert.alert(
+      showUiAlert(
         decision === 'approve' ? 'Access approved' : 'Request declined',
         decision === 'approve'
-          ? `${requesterName} can now manage this system's allocation.`
-          : `You declined ${requesterName}'s allocation access request.`,
+          ? `${requesterName} can now manage ${featureName}.`
+          : `You declined ${requesterName}'s ${featureName} access request.`,
       );
       DeviceEventEmitter.emit('bawatpieza:refresh-notifications');
       await load();
@@ -568,12 +609,12 @@ export default function NotificationsScreen() {
                 onDecline={() => confirmResponse(item, 'decline')}
               />
             ))}
-            {allocationRequests.length > 0 && (
+            {systemAllocationRequests.length > 0 && (
               <Text style={[styles.sectionLabel, { color: c.muted }]}>
-                Allocation access requests ({allocationRequests.length})
+                System Allocation access requests ({systemAllocationRequests.length})
               </Text>
             )}
-            {allocationRequests.map((item) => (
+            {systemAllocationRequests.map((item) => (
               <NotifRow
                 key={item.id}
                 item={item}
@@ -584,9 +625,30 @@ export default function NotificationsScreen() {
                 onReject={() => void reviewAllocationAccessRequest(item, 'reject')}
               />
             ))}
-            {others.length > 0 && (invites.length > 0 || allocationRequests.length > 0) && (
-              <Text style={[styles.sectionLabel, { color: c.muted }]}>Other updates</Text>
+            {scheduleAllocationRequests.length > 0 && (
+              <Text style={[styles.sectionLabel, { color: c.muted }]}>
+                Schedule Allocation access requests ({scheduleAllocationRequests.length})
+              </Text>
             )}
+            {scheduleAllocationRequests.map((item) => (
+              <NotifRow
+                key={item.id}
+                item={item}
+                styles={styles}
+                busy={allocationRequestActionId === item.refId}
+                disabled={allocationRequestActionId !== null}
+                onApprove={() => void reviewAllocationAccessRequest(item, 'approve')}
+                onReject={() => void reviewAllocationAccessRequest(item, 'reject')}
+              />
+            ))}
+            {others.length > 0 &&
+              (invites.length > 0 ||
+                systemAllocationRequests.length > 0 ||
+                scheduleAllocationRequests.length > 0) && (
+                <Text style={[styles.sectionLabel, { color: c.muted }]}>
+                  Other updates
+                </Text>
+              )}
             {others.map((item) => (
               <NotifRow key={item.id} item={item} styles={styles} />
             ))}
@@ -677,7 +739,7 @@ function NotifRow({
             </Pressable>
           </View>
         ) : null}
-        {item.kind === 'system_allocation_access_request' && onApprove && onReject ? (
+        {isAllocationAccessRequestKind(item.kind) && onApprove && onReject ? (
           <View style={styles.inviteActions}>
             <Pressable
               disabled={disabled}

@@ -24,6 +24,7 @@ import { ShortCircuitEmergencyModal } from "../components/short-circuit-emergenc
 import { BatteryReserveModal } from "../components/battery-reserve-modal";
 import { AppTourOverlay } from "../components/app-tour-overlay";
 import { AppText as Text } from "../components/app-text";
+import { UiAlertProvider } from "../components/ui-alert";
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { supabase } from "../lib/supabase";
@@ -61,15 +62,17 @@ export default function RootLayout() {
 
   return (
     <ThemeProvider>
-      <AuthProvider>
-        <PowerOverrideProvider>
-          <AppTourProvider>
-            <AuthGate>
-              <AuthedShell fontsLoaded={fontsLoaded} />
-            </AuthGate>
-          </AppTourProvider>
-        </PowerOverrideProvider>
-      </AuthProvider>
+      <UiAlertProvider>
+        <AuthProvider>
+          <PowerOverrideProvider>
+            <AppTourProvider>
+              <AuthGate>
+                <AuthedShell fontsLoaded={fontsLoaded} />
+              </AuthGate>
+            </AppTourProvider>
+          </PowerOverrideProvider>
+        </AuthProvider>
+      </UiAlertProvider>
     </ThemeProvider>
   );
 }

@@ -38,7 +38,7 @@ import {
   systemAllocationRequiresNewPlan,
 } from "../../lib/system-allocation-status";
 import {
-  getAdvancedWeeklySchedule,
+  getAdvancedWeeklyScheduleStatus,
   getSystemAllocationAccess,
   isAllocationSummary,
   requestSystemAllocationAccess,
@@ -53,6 +53,7 @@ import {
 
 type RoomSchedule = Omit<AllocationRoomInput, "watts"> & {
   watts: number | null;
+  endAt: string | null;
 };
 
 type HubTelemetry = {
@@ -67,6 +68,7 @@ type HubTelemetry = {
 type AllocationCalculationContext = {
   adminTestMode: boolean;
   batteryPercentage: number;
+  testSettingsUpdatedAt: string;
   referenceTime: string;
   timeZone: string;
 };
@@ -146,6 +148,18 @@ function readStartDate(value: unknown) {
   const date = new Date(year, month - 1, day);
   if (formatDateKey(date) !== value) {
     throw new Error(`Invalid room start date: ${value}.`);
+  }
+  return value;
+}
+
+function readEndAt(value: unknown) {
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T/.test(value) ||
+    !Number.isFinite(Date.parse(value))
+  ) {
+    throw new Error(`Invalid room schedule end date and time: ${String(value)}.`);
   }
   return value;
 }
@@ -233,12 +247,23 @@ function SystemAllocationShell({
 
 export function SystemAllocationScreen({
   embedded = false,
+  systemAllocationActive,
+  onSystemAllocationStatusChange,
+  onForceStopActiveAllocation,
   onStartAllocate,
   onViewAllocation,
   showRequiresNewPlanModal = !embedded,
   onRequiresNewPlanAcknowledged,
 }: {
   embedded?: boolean;
+  systemAllocationActive?: boolean | null;
+  onSystemAllocationStatusChange?: (
+    active: boolean | null,
+    error?: string,
+  ) => void;
+  onForceStopActiveAllocation?: (
+    rooms: { channel: number; roomName: string }[],
+  ) => Promise<boolean>;
   onStartAllocate?: () => void;
   onViewAllocation?: () => void;
   showRequiresNewPlanModal?: boolean;
@@ -254,6 +279,12 @@ export function SystemAllocationScreen({
   }>();
   const autoMeasureOnOpen = autoMeasure === "true";
   const returnToPowerAllocation = returnTo === "power-allocation";
+  const allocationStatusBlocked =
+    systemAllocationActive === true || systemAllocationActive === null;
+  const allocationStatusBlockMessage =
+    systemAllocationActive === true
+      ? "Force-stop the active System Allocation before calculating or saving a new runtime plan."
+      : "Wait until the active System Allocation status is verified before continuing.";
   const [ownerAccess, setOwnerAccess] = useState<
     "checking" | "owner" | "approved_shared" | "denied"
   >("checking");
@@ -276,6 +307,11 @@ export function SystemAllocationScreen({
     useState(false);
   const [hardwareTestSettingsError, setHardwareTestSettingsError] =
     useState("");
+  const [savedPlanTestSettingsUpdatedAt, setSavedPlanTestSettingsUpdatedAt] =
+    useState<string | null>(null);
+  const [savedPlanAdminTestMode, setSavedPlanAdminTestMode] = useState<
+    boolean | null
+  >(null);
   const [clockNowMs, setClockNowMs] = useState(() => Date.now());
   const [calculationContext, setCalculationContext] =
     useState<AllocationCalculationContext | null>(null);
@@ -319,6 +355,8 @@ export function SystemAllocationScreen({
   const [batteryInfoModalVisible, setBatteryInfoModalVisible] = useState(false);
   const [savingPlan, setSavingPlan] = useState(false);
   const [startingAllocation, setStartingAllocation] = useState(false);
+  const [forceStoppingActiveAllocation, setForceStoppingActiveAllocation] =
+    useState(false);
   const [navigatingToAllocation, setNavigatingToAllocation] = useState(false);
   const [mqttConnected, setMqttConnected] = useState(false);
   const [error, setError] = useState("");
@@ -337,6 +375,14 @@ export function SystemAllocationScreen({
     allocationSocPercent !== null &&
     allocationSocPercent <= SAFE_BATTERY_RESERVE_PERCENT;
   const applicationDate = getApplicationDate(hardwareTestSettings, clockNowMs);
+  const savedPlanContextIsCurrent = Boolean(
+    hardwareTestSettingsLoaded &&
+      hardwareTestSettings &&
+      !hardwareTestSettingsError &&
+      !requiresNewPlan &&
+      savedPlanTestSettingsUpdatedAt === hardwareTestSettings.updated_at &&
+      savedPlanAdminTestMode === hardwareTestSettings.enabled,
+  );
   const [highWeightPercent, setHighWeightPercent] = useState(
     String(DEFAULT_HIGH_WEIGHT_PERCENT),
   );
@@ -405,6 +451,9 @@ export function SystemAllocationScreen({
           setSummary(null);
           setCalculationContext(null);
           setScheduleModalVisible(false);
+          setRooms((current) =>
+            current.map((room) => ({ ...room, endAt: null })),
+          );
         }
         hardwareTestSettingsUpdatedAtRef.current = settings.updated_at;
         setHardwareTestSettings(settings);
@@ -640,6 +689,7 @@ export function SystemAllocationScreen({
         (configuredRoom) => configuredRoom.channel === channelNumber,
       );
       if (!room) return entry;
+      const endAt = savedPlanContextIsCurrent ? room.endAt : null;
       return {
         ...entry,
         watts: room.watts,
@@ -647,6 +697,7 @@ export function SystemAllocationScreen({
         allocation_priority: room.priority,
         start_date: room.startDate,
         start_time: room.startTime,
+        end_at: endAt,
       };
     });
     const updatedPayload: JsonRecord = {
@@ -696,7 +747,9 @@ export function SystemAllocationScreen({
           (entry.allocation_priority ?? entry.priority_status) ===
             room.priority &&
           entry.start_date === room.startDate &&
-          entry.start_time === room.startTime,
+          entry.start_time === room.startTime &&
+          (entry.end_at ?? null) ===
+            (savedPlanContextIsCurrent ? room.endAt : null),
       ),
     );
     if (!savedSettingsMatch) {
@@ -734,9 +787,12 @@ export function SystemAllocationScreen({
       return "Settings were saved to the device setup, but the local dashboard watt cache could not update.";
     }
     return null;
-  }, [ownerAccess]);
+  }, [ownerAccess, savedPlanContextIsCurrent]);
 
   const measureRoomWatts = useCallback(async () => {
+    if (allocationStatusBlocked) {
+      throw new Error(allocationStatusBlockMessage);
+    }
     const client = clientRef.current;
     const hubId = hubIdRef.current;
     const configuredRooms = roomsRef.current;
@@ -850,7 +906,7 @@ export function SystemAllocationScreen({
         if (watts === undefined) {
           throw new Error(`No watt measurement was received for ${room.roomName}.`);
         }
-        return { ...room, watts };
+      return { ...room, watts, endAt: null };
       });
       setStatus("Saving measured wattage...");
       setScanProgress(95);
@@ -893,9 +949,15 @@ export function SystemAllocationScreen({
     sendRelayCommand,
     waitForReadings,
     waitForRelayState,
+    allocationStatusBlocked,
+    allocationStatusBlockMessage,
   ]);
 
   const requestWattScan = useCallback(async () => {
+    if (allocationStatusBlocked) {
+      setError(allocationStatusBlockMessage);
+      return;
+    }
     if (ownerAccess !== "owner" && ownerAccess !== "approved_shared") {
       setError("Allocation access has not been approved by the device owner.");
       return;
@@ -933,7 +995,12 @@ export function SystemAllocationScreen({
         );
       }
     }
-  }, [measureRoomWatts, ownerAccess]);
+  }, [
+    allocationStatusBlocked,
+    allocationStatusBlockMessage,
+    measureRoomWatts,
+    ownerAccess,
+  ]);
 
   const submitAccessRequest = useCallback(async () => {
     const hubId = hubIdRef.current;
@@ -958,11 +1025,6 @@ export function SystemAllocationScreen({
     }
   }, []);
 
-  const checkAccessApproval = () => {
-    setAccessRequestError("");
-    setAccessReloadKey((current) => current + 1);
-  };
-
   useEffect(() => {
     measureRoomWattsRef.current = requestWattScan;
   }, [requestWattScan]);
@@ -975,6 +1037,8 @@ export function SystemAllocationScreen({
       setError("");
       setOwnerAccess("checking");
       setAccessRequestStatus(null);
+      setSavedPlanTestSettingsUpdatedAt(null);
+      setSavedPlanAdminTestMode(null);
       let accessVerified = false;
       try {
         if (!user?.id) {
@@ -1069,6 +1133,7 @@ export function SystemAllocationScreen({
             ),
             startDate: readStartDate(entry.start_date),
             startTime: readStartTime(entry.start_time),
+            endAt: readEndAt(entry.end_at),
           } satisfies RoomSchedule;
         });
         if (configuredRooms.length === 0) {
@@ -1076,6 +1141,25 @@ export function SystemAllocationScreen({
         }
 
         const rawSettings = payload.allocation_settings;
+        const lastCalculation =
+          isRecord(rawSettings) && isRecord(rawSettings.last_calculation)
+            ? rawSettings.last_calculation
+            : null;
+        const savedContext =
+          lastCalculation && isRecord(lastCalculation.context)
+            ? lastCalculation.context
+            : null;
+        const savedTestSettingsUpdatedAt =
+          typeof savedContext?.test_settings_updated_at === "string" &&
+          Number.isFinite(
+            Date.parse(savedContext.test_settings_updated_at),
+          )
+            ? savedContext.test_settings_updated_at
+            : null;
+        const savedAdminTestMode =
+          typeof savedContext?.admin_test_mode === "boolean"
+            ? savedContext.admin_test_mode
+            : null;
         const savedHighWeight = isRecord(rawSettings)
           ? readNumber(rawSettings.high_priority_weight)
           : null;
@@ -1091,6 +1175,8 @@ export function SystemAllocationScreen({
           });
           setupPayloadRef.current = payload;
           roomsRef.current = configuredRooms;
+          setSavedPlanTestSettingsUpdatedAt(savedTestSettingsUpdatedAt);
+          setSavedPlanAdminTestMode(savedAdminTestMode);
           setRooms(configuredRooms);
           setStartTimeDrafts(initialTimeDrafts);
           setAllScheduleDate(configuredRooms[0].startDate);
@@ -1165,6 +1251,45 @@ export function SystemAllocationScreen({
     };
   }, [accessReloadKey, autoMeasureOnOpen, user?.id, waitForReadings]);
 
+  useEffect(() => {
+    if (ownerAccess !== "denied" || accessRequestStatus !== "pending") return;
+    let cancelled = false;
+    let checking = false;
+    const refreshAccess = async () => {
+      if (checking) return;
+      checking = true;
+      try {
+        const hubId = hubIdRef.current;
+        if (!hubId) throw new Error("The paired hub is unavailable.");
+        const access = await getSystemAllocationAccess(hubId);
+        if (cancelled) return;
+        setAccessRequestError("");
+        setAccessRequestStatus(access.status);
+        if (access.isOwner || access.status === "approved") {
+          setOwnerAccess("checking");
+          setLoading(true);
+          setAccessReloadKey((current) => current + 1);
+        }
+      } catch (refreshError) {
+        if (!cancelled) {
+          const message =
+            refreshError instanceof Error
+              ? refreshError.message
+              : "Could not refresh allocation access.";
+          setAccessRequestError(`Could not refresh approval status: ${message}`);
+          console.warn("[system-allocation] Access approval refresh failed:", refreshError);
+        }
+      } finally {
+        checking = false;
+      }
+    };
+    const interval = setInterval(() => void refreshAccess(), 5_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [accessRequestStatus, ownerAccess]);
+
   const updateRoom = (
     channel: number,
     updates: Partial<
@@ -1174,10 +1299,57 @@ export function SystemAllocationScreen({
     setSummary(null);
     setRooms((current) =>
       current.map((room) =>
-        room.channel === channel ? { ...room, ...updates } : room,
+        room.channel === channel
+          ? { ...room, ...updates, endAt: null }
+          : room,
       ),
     );
   };
+
+    const forceStopActiveAllocation = async () => {
+      if (
+        systemAllocationActive !== true ||
+        !onForceStopActiveAllocation ||
+        loading ||
+        rooms.length === 0 ||
+        forceStoppingActiveAllocation
+      ) {
+        return;
+      }
+
+      setForceStoppingActiveAllocation(true);
+      setError("");
+      try {
+        const stopped = await onForceStopActiveAllocation(
+          rooms.map(({ channel, roomName }) => ({ channel, roomName })),
+        );
+        if (!stopped) {
+          throw new Error(
+            "The hub did not confirm the force stop. Runtime calculation remains blocked.",
+          );
+        }
+        onSystemAllocationStatusChange?.(false);
+        setSummary(null);
+        setCalculationContext(null);
+        setScheduleModalVisible(false);
+        setRequiresNewPlan(true);
+        setStatus(
+          "Active allocation stopped. You can now configure and calculate a new runtime plan.",
+        );
+      } catch (stopError) {
+        console.error(
+          "[system-allocation] Could not force-stop the active allocation:",
+          stopError,
+        );
+        setError(
+          stopError instanceof Error
+            ? stopError.message
+            : "Could not force-stop the active allocation.",
+        );
+      } finally {
+        setForceStoppingActiveAllocation(false);
+      }
+    };
 
     const applyScheduleToAllRooms = () => {
       const startTime = parseStartTimeFromInput(allScheduleTimeDraft);
@@ -1200,6 +1372,7 @@ export function SystemAllocationScreen({
           ...room,
           startDate: allScheduleDate,
           startTime,
+          endAt: null,
         })),
       );
       setStartTimeDrafts((current) => ({
@@ -1215,11 +1388,19 @@ export function SystemAllocationScreen({
     };
 
   const calculatePlan = async (startAsSoonAsPossible = false) => {
+    if (allocationStatusBlocked) {
+      setError(allocationStatusBlockMessage);
+      return;
+    }
     setAutoCalculateAfterMeasurement(false);
     setError("");
     setStatus("");
     try {
-      if (!hardwareTestSettingsLoaded || hardwareTestSettingsError) {
+      if (
+        !hardwareTestSettingsLoaded ||
+        hardwareTestSettingsError ||
+        !hardwareTestSettings
+      ) {
         throw new Error(
           hardwareTestSettingsError ||
             "Waiting to verify admin hardware test settings.",
@@ -1240,7 +1421,7 @@ export function SystemAllocationScreen({
       }
       const highWeight = Number(highWeightPercent) / 100;
       const efficiency = Number(inverterEfficiency);
-      const adminTestMode = hardwareTestSettings?.enabled === true;
+      const adminTestMode = hardwareTestSettings.enabled;
       const referenceDate = getApplicationDate(hardwareTestSettings, Date.now());
       const immediateStartDate = startAsSoonAsPossible
         ? new Date(referenceDate.getTime() + 2 * 60 * 1000)
@@ -1276,6 +1457,7 @@ export function SystemAllocationScreen({
             ...room,
             startDate: immediateStartDateKey,
             startTime: immediateStartTime,
+            endAt: null,
           })),
         );
         setStartTimeDrafts((current) => ({
@@ -1295,6 +1477,7 @@ export function SystemAllocationScreen({
             ...room,
             startDate: allScheduleDate,
             startTime: sharedStartTime,
+            endAt: null,
           })),
         );
         setStartTimeDrafts((current) => ({
@@ -1335,6 +1518,7 @@ export function SystemAllocationScreen({
               : readStartDate(room.startDate),
           startTime,
           watts: room.watts,
+          endAt: null,
         };
       });
       setSavingPlan(true);
@@ -1346,7 +1530,7 @@ export function SystemAllocationScreen({
       });
       const calculated = await requestSystemAllocation({
         hubId,
-        rooms: allocationInputs,
+        rooms: allocationInputs.map(({ endAt: _endAt, ...room }) => room),
         initialSocPercent: allocationSocPercent,
         highPriorityWeight: highWeight,
         inverterEfficiency: efficiency,
@@ -1363,12 +1547,37 @@ export function SystemAllocationScreen({
         ? currentPayload.allocation_settings
         : {};
       const calculatedAt = new Date().toISOString();
+      const endAtByChannel = new Map(
+        calculated.rooms.map((room) => [room.channel, room.shutoffAt]),
+      );
+      const channelsWithEndTimes = Array.isArray(currentPayload.channels)
+        ? currentPayload.channels.map((entry) => {
+            if (!isRecord(entry)) return entry;
+            const channel = readNumber(entry.channel);
+            const endAt =
+              channel === null ? undefined : endAtByChannel.get(channel);
+            return endAt === undefined ? entry : { ...entry, end_at: endAt };
+          })
+        : null;
+      if (!channelsWithEndTimes) {
+        throw new Error(
+          "The saved device room configuration has no room channels.",
+        );
+      }
       const payloadWithCalculation: JsonRecord = {
         ...currentPayload,
+        channels: channelsWithEndTimes,
         allocation_settings: {
           ...currentSettings,
           last_calculation: {
             calculated_at: calculatedAt,
+            context: {
+              admin_test_mode: adminTestMode,
+              battery_percentage: allocationSocPercent,
+              test_settings_updated_at: hardwareTestSettings.updated_at,
+              reference_time: referenceDate.toISOString(),
+              time_zone: timeZone,
+            },
             summary: calculated,
           },
         },
@@ -1397,23 +1606,43 @@ export function SystemAllocationScreen({
         isRecord(persistedSettings) && isRecord(persistedSettings.last_calculation)
           ? persistedSettings.last_calculation
           : null;
+      const persistedChannels = savedPlan.setup_payload.channels;
       if (
         !persistedCalculation ||
         persistedCalculation.calculated_at !== calculatedAt ||
-        !isAllocationSummary(persistedCalculation.summary)
+        !isAllocationSummary(persistedCalculation.summary) ||
+        !Array.isArray(persistedChannels) ||
+        calculated.rooms.some(
+          (room) =>
+            !persistedChannels.some(
+              (entry) =>
+                isRecord(entry) &&
+                readNumber(entry.channel) === room.channel &&
+                entry.end_at === room.shutoffAt,
+            ),
+        )
       ) {
         throw new Error(
-          "Runtime plan was calculated but the saved device setup did not return the new plan.",
+          "Runtime plan was calculated but the saved device setup did not return the new plan and room end times.",
         );
       }
       setupPayloadRef.current = savedPlan.setup_payload;
+      setSavedPlanTestSettingsUpdatedAt(hardwareTestSettings.updated_at);
+      setSavedPlanAdminTestMode(adminTestMode);
       await clearSystemAllocationRequiresNewPlan(hubId);
       setRequiresNewPlan(false);
       setRecoveryModalVisible(false);
+      setRooms(
+        allocationInputs.map((room) => ({
+          ...room,
+          endAt: endAtByChannel.get(room.channel) ?? null,
+        })),
+      );
       setSummary(persistedCalculation.summary);
       setCalculationContext({
         adminTestMode,
         batteryPercentage: allocationSocPercent,
+        testSettingsUpdatedAt: hardwareTestSettings.updated_at,
         referenceTime: referenceDate.toISOString(),
         timeZone,
       });
@@ -1529,10 +1758,11 @@ export function SystemAllocationScreen({
   const sharedScheduleNeedsApply = sharedScheduleDraftDirty;
   const navigateToAllocation = async () => {
     if (navigatingToAllocation) return;
+    const canSaveRoomSchedule = !allocationStatusBlocked;
     setNavigatingToAllocation(true);
     setError("");
     try {
-      if (rooms.length > 0 && setupPayloadRef.current) {
+      if (canSaveRoomSchedule && rooms.length > 0 && setupPayloadRef.current) {
         const applySharedSchedule = sharedScheduleDraftDirty;
         const sharedStartTime = applySharedSchedule
           ? parseStartTimeFromInput(allScheduleTimeDraft)
@@ -1561,12 +1791,17 @@ export function SystemAllocationScreen({
               `Enter a valid start time for ${room.roomName}, such as 08:00 PM.`,
             );
           }
+          const startDate = applySharedSchedule
+            ? readStartDate(allScheduleDate)
+            : readStartDate(room.startDate);
           return {
             ...room,
-            startDate: applySharedSchedule
-              ? readStartDate(allScheduleDate)
-              : readStartDate(room.startDate),
+            startDate,
             startTime,
+            endAt:
+              startDate === room.startDate && startTime === room.startTime
+                ? room.endAt
+                : null,
           };
         });
         const cacheWarning = await saveConfiguration(roomsToSave);
@@ -1603,6 +1838,10 @@ export function SystemAllocationScreen({
     }
   };
   const startAllocation = async () => {
+    if (allocationStatusBlocked) {
+      setError(allocationStatusBlockMessage);
+      return;
+    }
     if (ownerAccess !== "owner" && ownerAccess !== "approved_shared") {
       setError("Allocation access has not been approved by the device owner.");
       return;
@@ -1634,7 +1873,7 @@ export function SystemAllocationScreen({
     try {
       const hubId = hubIdRef.current;
       if (!hubId) throw new Error("The paired hub could not be found.");
-      const advancedSchedule = await getAdvancedWeeklySchedule(hubId);
+      const advancedSchedule = await getAdvancedWeeklyScheduleStatus(hubId);
       if (advancedSchedule.enabled || advancedSchedule.stopping) {
         throw new Error(
           "Wait for the advanced weekly schedule to stop before starting a one-time allocation.",
@@ -1650,10 +1889,15 @@ export function SystemAllocationScreen({
             `Enter a valid start time for ${room.roomName}, such as 08:00 PM.`,
           );
         }
+        const startDate = readStartDate(room.startDate);
         return {
           ...room,
-          startDate: readStartDate(room.startDate),
+          startDate,
           startTime,
+          endAt:
+            startDate === room.startDate && startTime === room.startTime
+              ? room.endAt
+              : null,
         };
       });
       const cacheWarning = await saveConfiguration(allocationRooms, {
@@ -1686,11 +1930,11 @@ export function SystemAllocationScreen({
     const checkingOwner = loading || ownerAccess === "checking";
     const accessMessage =
       accessRequestStatus === "pending"
-        ? "Your request is waiting for the device owner to approve it."
+        ? "Your request is waiting for the device owner to approve it. This page will open automatically when approved."
         : accessRequestStatus === "rejected"
           ? "Your previous request was declined. You can request access again."
           : error ||
-            "Request permission from the device owner to manage system allocation.";
+            "Request permission from the device owner to manage System Allocation.";
     return (
       <SystemAllocationShell embedded={embedded}>
         <View
@@ -1729,59 +1973,64 @@ export function SystemAllocationScreen({
           {!checkingOwner &&
           ownerAccess === "denied" &&
           accessRequestStatus !== null ? (
-            <Pressable
-              onPress={
-                accessRequestStatus === "pending"
-                  ? checkAccessApproval
-                  : () => void submitAccessRequest()
-              }
-              disabled={requestingAccess}
-              style={({ pressed }) => [
-                styles.primaryButton,
-                {
-                  alignSelf: "stretch",
-                  backgroundColor: c.accent,
-                  opacity: requestingAccess ? 0.6 : pressed ? 0.82 : 1,
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityState={{
-                busy: requestingAccess || loading,
-                disabled: requestingAccess,
-              }}
-              accessibilityLabel={
-                accessRequestStatus === "pending"
-                  ? "Check allocation access approval"
-                  : accessRequestStatus === "rejected"
-                    ? "Request allocation access again"
-                    : "Request allocation access"
-              }
-            >
-              <View style={styles.actionButtonContent}>
-                {requestingAccess || loading ? (
-                  <ActivityIndicator color={c.bg} />
-                ) : (
-                  <Ionicons
-                    name={
-                      accessRequestStatus === "pending"
-                        ? "refresh-outline"
-                        : "key-outline"
-                    }
-                    size={scale(16)}
-                    color={c.bg}
-                  />
-                )}
-                <Text style={[styles.primaryButtonText, { color: c.bg }]}>
-                  {requestingAccess
-                    ? "Sending request..."
-                    : accessRequestStatus === "pending"
-                      ? "Check approval status"
-                      : accessRequestStatus === "rejected"
-                        ? "Request access again"
-                        : "Request allocation access"}
+            accessRequestStatus === "pending" ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: scale(8),
+                  marginTop: scale(4),
+                }}
+              >
+                <ActivityIndicator size="small" color={c.accent} />
+                <Text style={[styles.copy, { color: c.muted }]}>
+                  Checking approval automatically
                 </Text>
               </View>
-            </Pressable>
+            ) : (
+              <Pressable
+                onPress={() => void submitAccessRequest()}
+                disabled={requestingAccess}
+                style={({ pressed }) => [
+                  styles.primaryButton,
+                  {
+                    alignSelf: "stretch",
+                    backgroundColor: c.accent,
+                    opacity: requestingAccess ? 0.6 : pressed ? 0.82 : 1,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityState={{
+                  busy: requestingAccess || loading,
+                  disabled: requestingAccess,
+                }}
+                accessibilityLabel={
+                  accessRequestStatus === "rejected"
+                    ? "Request allocation management access again"
+                    : "Request allocation management access"
+                }
+              >
+                <View style={styles.actionButtonContent}>
+                  {requestingAccess ? (
+                    <ActivityIndicator color={c.bg} />
+                  ) : (
+                    <Ionicons
+                      name="key-outline"
+                      size={scale(16)}
+                      color={c.bg}
+                    />
+                  )}
+                  <Text style={[styles.primaryButtonText, { color: c.bg }]}>
+                    {requestingAccess
+                      ? "Sending request..."
+                      : accessRequestStatus === "rejected"
+                        ? "Request access again"
+                        : "Request allocation management access"}
+                  </Text>
+                </View>
+              </Pressable>
+            )
           ) : null}
           {accessRequestError ? (
             <Text style={[styles.copy, { color: c.danger, textAlign: "center" }]}>
@@ -1822,19 +2071,32 @@ export function SystemAllocationScreen({
         {canNavigateToAllocation ? (
           <Pressable
             onPress={() => void navigateToAllocation()}
+            disabled={navigatingToAllocation}
             style={({ pressed }) => [
               styles.card,
               panel,
               {
-                backgroundColor: pressed ? c.surfaceMuted : c.surface,
+                backgroundColor:
+                  pressed && !navigatingToAllocation
+                    ? c.surfaceMuted
+                    : c.surface,
                 flexDirection: "row",
                 alignItems: "center",
                 gap: scale(12),
               },
             ]}
             accessibilityRole="button"
-            accessibilityState={{ busy: navigatingToAllocation }}
-            accessibilityLabel="Open the Allocation tab without starting an allocation"
+            accessibilityState={{
+              busy: navigatingToAllocation,
+              disabled: navigatingToAllocation,
+            }}
+            accessibilityLabel={
+              systemAllocationActive === true
+                ? "Open Allocation without changing the active schedule"
+                : systemAllocationActive === null
+                  ? "Open Allocation without changing the saved schedule"
+                  : "Open the Allocation tab without starting an allocation"
+            }
           >
             <View style={[styles.roomIcon, { backgroundColor: c.accentSoft }]}>
               {navigatingToAllocation ? (
@@ -1845,10 +2107,16 @@ export function SystemAllocationScreen({
             </View>
             <View style={styles.roomTitleGroup}>
               <Text style={[styles.cardTitle, { color: c.text }]}>
-                Start Allocation
+                {allocationStatusBlocked
+                  ? "Open Allocation"
+                  : "Start Allocation"}
               </Text>
               <Text style={[styles.copy, { color: c.muted }]}>
-                Save the room schedule and open Allocation without starting
+                {systemAllocationActive === true
+                  ? "Review or stop the active run; its saved schedule will not be changed"
+                  : systemAllocationActive === null
+                    ? "Open Allocation without changing the saved schedule while status is checked"
+                    : "Save the room schedule and open Allocation without starting"}
               </Text>
             </View>
             <Ionicons name="chevron-forward" size={18} color={c.muted} />
@@ -2197,6 +2465,11 @@ export function SystemAllocationScreen({
                     ]}
                     accessibilityLabel={`${room.roomName} schedule start time`}
                   />
+                  <Text style={[styles.copy, { color: c.muted }]}>
+                    {savedPlanContextIsCurrent && room.endAt
+                      ? `Calculated end: ${formatScheduleTime(room.endAt)}`
+                      : "End date and time are calculated from the battery runtime plan."}
+                  </Text>
                 </>
               ) : null}
             </View>
@@ -2233,6 +2506,11 @@ export function SystemAllocationScreen({
                 ? "Battery: waiting for telemetry"
                 : `${hardwareTestSettings?.enabled ? "Simulated" : "Live"} battery: ${allocationSocPercent.toFixed(1)}% · Tap for capacity details`}
             </Text>
+            {hardwareTestSettings?.enabled ? (
+              <Text style={[styles.copy, { color: c.muted }]}>
+                Test clock: {formatScheduleTime(applicationDate.toISOString())}
+              </Text>
+            ) : null}
           </View>
           <Ionicons name="chevron-forward" size={18} color={c.muted} />
         </Pressable>
@@ -2286,13 +2564,20 @@ export function SystemAllocationScreen({
               </View>
             </View>
             <Pressable
-              disabled={measuring || !mqttConnected}
+              disabled={
+                measuring || !mqttConnected || allocationStatusBlocked
+              }
               onPress={() => void requestWattScan()}
               style={({ pressed }) => [
                 styles.primaryButton,
                 {
                   backgroundColor: c.accent,
-                  opacity: measuring || !mqttConnected ? 0.55 : pressed ? 0.88 : 1,
+                  opacity:
+                    measuring || !mqttConnected || allocationStatusBlocked
+                      ? 0.55
+                      : pressed
+                        ? 0.88
+                        : 1,
                 },
               ]}
               accessibilityRole="button"
@@ -2304,7 +2589,13 @@ export function SystemAllocationScreen({
                 <View style={styles.actionButtonContent}>
                   <Ionicons name="bulb-outline" size={17} color={c.bg} />
                   <Text style={[styles.primaryButtonText, { color: c.bg }]}>
-                    {mqttConnected ? "Measure all room bulbs" : "Connecting to hub..."}
+                    {systemAllocationActive === true
+                      ? "Stop active allocation first"
+                      : systemAllocationActive === null
+                        ? "Checking allocation status..."
+                        : mqttConnected
+                          ? "Measure all room bulbs"
+                          : "Connecting to hub..."}
                   </Text>
                 </View>
               )}
@@ -2312,11 +2603,84 @@ export function SystemAllocationScreen({
           </View>
         ) : null}
 
+        {systemAllocationActive === true ? (
+          <View
+            style={[
+              styles.card,
+              panel,
+              { borderColor: c.orange, gap: scale(10) },
+            ]}
+            accessibilityRole="alert"
+          >
+            <Text style={[styles.cardTitle, { color: c.orange }]}>
+              System Allocation is active
+            </Text>
+            <Text style={[styles.copy, { color: c.text }]}>
+              Stop the active allocation before measuring rooms, saving a
+              schedule, or calculating a new runtime plan.
+            </Text>
+            <Pressable
+              disabled={
+                loading ||
+                rooms.length === 0 ||
+                forceStoppingActiveAllocation ||
+                !onForceStopActiveAllocation
+              }
+              onPress={() => void forceStopActiveAllocation()}
+              style={({ pressed }) => [
+                styles.primaryButton,
+                {
+                  backgroundColor: c.danger,
+                  opacity:
+                    loading ||
+                    rooms.length === 0 ||
+                    forceStoppingActiveAllocation ||
+                    !onForceStopActiveAllocation
+                      ? 0.55
+                      : pressed
+                        ? 0.88
+                        : 1,
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Force stop the active System Allocation"
+              accessibilityState={{
+                disabled:
+                  loading ||
+                  rooms.length === 0 ||
+                  forceStoppingActiveAllocation ||
+                  !onForceStopActiveAllocation,
+              }}
+            >
+              {loading ? (
+                <ActivityIndicator color={c.bg} />
+              ) : forceStoppingActiveAllocation ? (
+                <ActivityIndicator color={c.bg} />
+              ) : (
+                <View style={styles.actionButtonContent}>
+                  <Ionicons name="power" size={17} color={c.bg} />
+                  <Text style={[styles.primaryButtonText, { color: c.bg }]}>
+                    {rooms.length === 0
+                      ? "Room setup unavailable"
+                      : "Force Stop Active Allocation"}
+                  </Text>
+                </View>
+              )}
+            </Pressable>
+          </View>
+        ) : systemAllocationActive === null ? (
+          <Text style={[styles.status, { color: c.orange }]}>
+            Verifying active allocation status. Runtime setup stays blocked
+            until the status is confirmed.
+          </Text>
+        ) : null}
+
         <Pressable
           disabled={
             loading ||
             measuring ||
             savingPlan ||
+            allocationStatusBlocked ||
             !hardwareTestSettingsLoaded ||
             Boolean(hardwareTestSettingsError) ||
             allocationSocPercent === null
@@ -2330,6 +2694,7 @@ export function SystemAllocationScreen({
                 loading ||
                 measuring ||
                 savingPlan ||
+                allocationStatusBlocked ||
                 !hardwareTestSettingsLoaded ||
                 Boolean(hardwareTestSettingsError) ||
                 allocationSocPercent === null
@@ -2345,14 +2710,24 @@ export function SystemAllocationScreen({
           ) : (
             <View style={styles.actionButtonContent}>
               <Ionicons
-                name={batteryBelowReserve ? "battery-dead" : "analytics-outline"}
+                name={
+                  allocationStatusBlocked
+                    ? "lock-closed-outline"
+                    : batteryBelowReserve
+                      ? "battery-dead"
+                      : "analytics-outline"
+                }
                 size={17}
                 color={c.bg}
               />
               <Text style={[styles.primaryButtonText, { color: c.bg }]}>
-                {batteryBelowReserve
-                  ? "Battery reserve reached"
-                  : "Calculate runtime plan"}
+                {systemAllocationActive === true
+                  ? "Stop active allocation first"
+                  : systemAllocationActive === null
+                    ? "Checking allocation status..."
+                    : batteryBelowReserve
+                      ? "Battery reserve reached"
+                      : "Calculate runtime plan"}
               </Text>
             </View>
           )}

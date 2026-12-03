@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Image, Pressable, StyleSheet, Switch, View, Modal } from 'react-native';
+import { ActivityIndicator, Image, Pressable, StyleSheet, Switch, View, Modal } from 'react-native';
 import { AppText as Text } from '../../../components/app-text';
+import { useUiAlert } from '../../../components/ui-alert';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { useRouter, usePathname, type Href } from 'expo-router';
@@ -73,6 +74,7 @@ export default function ProfileScreen() {
   const OK = c.ok;
   const BAD = c.danger;
   const router = useRouter();
+  const showUiAlert = useUiAlert();
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [email, setEmail] = useState<string | null>(null);
@@ -187,7 +189,7 @@ export default function ProfileScreen() {
         data: { two_factor_enabled: enabled },
       });
       if (error) throw error;
-      Alert.alert(
+      showUiAlert(
         enabled ? 'Two-factor authentication enabled' : 'Two-factor authentication disabled',
         enabled
           ? `A one-time code will be sent to ${email ?? 'your email'} every time you sign in.`
@@ -195,7 +197,7 @@ export default function ProfileScreen() {
       );
     } catch (error) {
       setTwoFactorEnabled(previous);
-      Alert.alert('Could not update two-factor authentication', error instanceof Error ? error.message : 'Please try again.');
+      showUiAlert('Could not update two-factor authentication', error instanceof Error ? error.message : 'Please try again.');
     } finally {
       setUpdatingTwoFactor(false);
     }
@@ -206,7 +208,7 @@ export default function ProfileScreen() {
     try {
       const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!perm.granted) {
-        Alert.alert('Permission needed', 'Allow photo library access to set a profile picture.');
+        showUiAlert('Permission needed', 'Allow photo library access to set a profile picture.');
         return;
       }
       const result = await ImagePicker.launchImageLibraryAsync({
@@ -219,7 +221,7 @@ export default function ProfileScreen() {
       const asset = result.assets[0];
       setPendingImage({ uri: asset.uri, mimeType: asset.mimeType });
     } catch {
-      Alert.alert('Error', 'Could not open the photo library. Please try again.');
+      showUiAlert('Error', 'Could not open the photo library. Please try again.');
     }
   };
 
@@ -242,9 +244,9 @@ export default function ProfileScreen() {
       if (metaErr) throw metaErr;
       setAvatarUrl(url);
       setPendingImage(null);
-      Alert.alert('Done', 'Profile picture updated.');
+      showUiAlert('Done', 'Profile picture updated.');
     } catch (e) {
-      Alert.alert(
+      showUiAlert(
         'Upload failed',
         e instanceof Error
           ? `${e.message} (Make sure a public "avatars" storage bucket exists in Supabase.)`
@@ -271,7 +273,7 @@ export default function ProfileScreen() {
       // Redirect to login screen
       router.replace('../login');
     } catch (error) {
-      Alert.alert('Error', 'Could not sign out. Please try again.');
+      showUiAlert('Error', 'Could not sign out. Please try again.');
       setShowLogoutModal(false);
     }
   };

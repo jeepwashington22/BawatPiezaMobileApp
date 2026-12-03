@@ -30,6 +30,8 @@ type Props = {
   on?: boolean;
   backgroundColor?: string;
   labelColor?: string;
+  height?: number;
+  compact?: boolean;
   style?: StyleProp<ViewStyle>;
 };
 
@@ -417,6 +419,8 @@ export function RoomPreview({
   on = true,
   backgroundColor,
   labelColor,
+  height = 150,
+  compact = false,
   style,
 }: Props) {
   const site = resolveSite(name, spec);
@@ -438,8 +442,8 @@ export function RoomPreview({
     <View
       style={[
         {
-          borderRadius: scale(12),
-          padding: scale(8),
+          borderRadius: scale(compact ? 8 : 12),
+          padding: scale(compact ? 2 : 8),
           backgroundColor,
           alignItems: "center",
         },
@@ -448,7 +452,7 @@ export function RoomPreview({
     >
       <Svg
         width="100%"
-        height={scale(150)}
+        height={scale(height)}
         viewBox={`0 0 ${VB_W} ${VB_H}`}
         preserveAspectRatio="xMidYMid meet"
       >
@@ -492,7 +496,7 @@ export function RoomPreview({
         {on && <Circle cx={bx} cy={by} r={0.34 * U} fill="#FFC857" opacity={0.3} />}
         <Circle cx={bx} cy={by} r={Math.max(4, 0.13 * U)} fill={on ? "#FFF1B8" : "#A3AABA"} stroke="#8A93A3" strokeWidth={0.8} />
       </Svg>
-      <Text style={{ color: labelColor, fontSize: scale(11), marginTop: scale(4), textAlign: "center" }}>
+      <Text style={{ color: labelColor, fontSize: scale(compact ? 8 : 11), marginTop: scale(compact ? 1 : 4), textAlign: "center" }}>
         {label} · {open ? "Open-air" : "Indoor"}
       </Text>
     </View>

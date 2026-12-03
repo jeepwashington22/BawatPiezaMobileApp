@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, DeviceEventEmitter, Image, Modal, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { DeviceEventEmitter, Image, Modal, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { AppText as Text } from './app-text';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
+import { useUiAlert } from './ui-alert';
 
 import { supabase } from '../lib/supabase';
 import { apiFetch } from '../lib/api';
@@ -16,7 +17,10 @@ import {
   type InviteResponseAction,
   type InviteResponseStage,
 } from './invite-response-modal';
-import { decideSystemAllocationAccessRequest } from '../features/system-allocation/allocation-api';
+import {
+  decideSystemAllocationAccessRequest,
+  type AllocationType,
+} from '../features/system-allocation/allocation-api';
 import { useTheme } from '../theme';
 import { scale } from './glass-ui';
 
@@ -50,6 +54,7 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
     case 'device_access_changed':
       return { icon: 'link-outline', tone: 'warning' };
     case 'system_allocation_access_revoked':
+    case 'schedule_allocation_access_revoked':
       return { icon: 'people-outline', tone: 'warning' };
     case 'battery_full':
       return { icon: 'battery-full-outline', tone: 'success' };
@@ -76,6 +81,7 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
     case 'schedule_allocation_changed':
       return { icon: 'calendar-outline', tone: 'notice' };
     case 'system_allocation_access_request':
+    case 'schedule_allocation_access_request':
       return { icon: 'people-outline', tone: 'notice' };
     case 'smoke_detected':
       return { icon: 'warning-outline', tone: 'danger' };
@@ -84,6 +90,13 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
     default:
       return { icon: 'notifications-outline', tone: 'notice' };
   }
+}
+
+function isAllocationAccessRequestKind(kind: string | undefined): boolean {
+  return (
+    kind === 'system_allocation_access_request' ||
+    kind === 'schedule_allocation_access_request'
+  );
 }
 
 /** "3 min ago" / "Yesterday" style label for a notification timestamp. */
@@ -150,6 +163,7 @@ function greeting(): string {
 
 export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTitleChevron = false, lightContent = false, glass = false }: TopBarProps) {
   const router = useRouter();
+  const showUiAlert = useUiAlert();
   const { colors: c, fonts: f, mode } = useTheme();
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();
 
@@ -230,7 +244,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
       });
     } catch (error) {
       console.error('Could not mark notifications as read when opening the bell.', error);
-      Alert.alert('Could not mark notifications read', 'Please check your connection and try again.');
+      showUiAlert('Could not mark notifications read', 'Please check your connection and try again.');
     }
   }
 
@@ -557,23 +571,35 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
   ): Promise<void> => {
     const requestId = item.refId;
     const hubId = item.payload?.hubId;
+    const allocationType: AllocationType =
+      item.kind === 'schedule_allocation_access_request' ||
+      item.payload?.allocationType === 'schedule'
+        ? 'schedule'
+        : 'system';
+    const featureName =
+      allocationType === 'system' ? 'System Allocation' : 'Schedule Allocation';
     if (!requestId || typeof hubId !== 'string') {
-      Alert.alert('Invalid request', 'This allocation access request is missing its hub details.');
+      showUiAlert('Invalid request', 'This allocation access request is missing its hub details.');
       return;
     }
     if (allocationRequestActionId) return;
     setAllocationRequestActionId(requestId);
     try {
-      await decideSystemAllocationAccessRequest(hubId, requestId, decision);
+      await decideSystemAllocationAccessRequest(
+        hubId,
+        requestId,
+        decision,
+        allocationType,
+      );
       const requesterName =
         typeof item.payload?.requesterName === 'string'
           ? item.payload.requesterName
           : 'The shared user';
-      Alert.alert(
+      showUiAlert(
         decision === 'approve' ? 'Access approved' : 'Request declined',
         decision === 'approve'
-          ? `${requesterName} can now manage this system's allocation.`
-          : `You declined ${requesterName}'s allocation access request.`,
+          ? `${requesterName} can now manage ${featureName}.`
+          : `You declined ${requesterName}'s ${featureName} access request.`,
       );
       const { data: authData } = await supabase.auth.getSession();
       const userId = authData.session?.user?.id;
@@ -584,7 +610,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
       DeviceEventEmitter.emit('bawatpieza:refresh-notifications');
       await loadNotifications();
     } catch (error) {
-      Alert.alert(
+      showUiAlert(
         'Could not update access request',
         error instanceof Error ? error.message : 'Please check your connection and try again.',
       );
@@ -877,7 +903,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
                 const isInvite = notification.kind === 'share_invite' && !!notification.refId;
                 const busy = isInvite && respondingId === notification.refId;
                 const isAllocationRequest =
-                  notification.kind === 'system_allocation_access_request' &&
+                  isAllocationAccessRequestKind(notification.kind) &&
                   !!notification.refId &&
                   notification.payload?.status !== 'approved' &&
                   notification.payload?.status !== 'rejected';

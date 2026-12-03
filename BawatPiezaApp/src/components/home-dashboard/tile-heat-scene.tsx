@@ -5,12 +5,18 @@ import {
   Pressable,
   View,
 } from "react-native";
-import Svg, { Circle, G, Line, Polygon, Text as SvgText } from "react-native-svg";
+import Svg, { Circle, G, Line, Path, Polygon, Text as SvgText, TSpan } from "react-native-svg";
 import { AppText as Text } from "../app-text";
 import { getHeatmapTileColor } from "../heatmap-tile-grid";
 import { scale } from "../glass-ui";
 import type { Mode } from "../../theme";
-import { ROOM_PALETTE, roomKind, type RoomKind } from "./room-kind";
+import {
+  FLOOR_PALETTE,
+  ROOM_PALETTE,
+  resolveSite,
+  siteFloorColor,
+  type SiteSpec,
+} from "./room-kind";
 
 /**
  * UI-only 3D "sandbox" scene (no data / telemetry logic lives here).
@@ -35,6 +41,9 @@ const SHUTDOWN_RED = "#EF4444";
 const IDLE_GREY = "#94A3B8";
 const VB_W = 340;
 const VB_H = 230;
+// extra room (viewBox units) for data callouts, used only when `callouts` is passed
+const CALL_TOP = 36;
+const CALL_BOT = 74;
 const PAD = 8;
 const SLAB_H = 0.2;
 const TILE_H = 0.07;
@@ -424,10 +433,19 @@ function FlowParticle({
 /* component                                                           */
 /* ------------------------------------------------------------------ */
 
+export type SceneCallout = { label: string; value: string; sub?: string; tone?: string };
+export type SceneCallouts = {
+  tiles: SceneCallout;
+  battery: SceneCallout;
+  grid: SceneCallout;
+  home: SceneCallout;
+};
+
 type Props = {
   mode: Mode;
   isActive: boolean;
   deviceStatus: "Connecting..." | "Online" | "Offline";
+  visualizationOnly?: boolean;
   installedTileCount: number;
   footsteps: number;
   batteryPct: number | null;
@@ -435,8 +453,8 @@ type Props = {
   bulbs?: boolean[];
   /** zone names (same order as `bulbs`) - picks the room interior */
   roomNames?: string[];
-  /** selected place types, parallel to `roomNames` */
-  roomKinds?: (RoomKind | "auto" | undefined)[];
+  /** selected place type, floor and indoor/open-air settings, parallel to `roomNames` */
+  roomSites?: (SiteSpec | undefined)[];
   /** which provider is feeding the bulbs right now */
   powerMode?: string | null;
   gridVoltage?: number | null;
@@ -444,24 +462,28 @@ type Props = {
   /** tap on a room's in-scene switch (index matches `bulbs` / `roomNames`) */
   onToggleRoom?: (index: number) => void;
   roomSwitchDisabled?: boolean;
+  /** reference-style data callouts (leader lines + readouts) around the scene */
+  callouts?: SceneCallouts;
 };
 
 export function TileHeatScene({
   mode,
   isActive,
   deviceStatus,
+  visualizationOnly = false,
   installedTileCount,
   footsteps,
   batteryPct,
   activeTile,
   bulbs = [],
   roomNames = [],
-  roomKinds = [],
+  roomSites = [],
   powerMode = null,
   gridVoltage = null,
   gridPower = null,
   onToggleRoom,
   roomSwitchDisabled = false,
+  callouts,
 }: Props) {
   const traffic = useMemo(
     () => buildHeatTraffic(installedTileCount, isActive),
@@ -481,8 +503,8 @@ export function TileHeatScene({
     [cells, n, traffic],
   );
 
-  const isHubOnline = isActive && deviceStatus === "Online";
-  const isHubOffline = isActive && deviceStatus === "Offline";
+  const isHubOnline = visualizationOnly || (isActive && deviceStatus === "Online");
+  const isHubOffline = !visualizationOnly && isActive && deviceStatus === "Offline";
   const roomList = bulbs
     .slice(0, MAX_ROOMS)
     .map((b) => isHubOnline && b && powerMode !== "shutdown");
@@ -996,12 +1018,10 @@ export function TileHeatScene({
   rooms.forEach((r, i) => {
     const on = roomList[i];
     const lamp = lampAnims.current[i];
-    const selectedKind = roomKinds[i];
-    const kind =
-      selectedKind && selectedKind !== "auto"
-        ? selectedKind
-        : roomKind(roomNames[i]);
+    const site = resolveSite(roomNames[i], roomSites[i]);
+    const { kind, open } = site;
     const pal = ROOM_PALETTE[kind];
+    const floorColor = siteFloorColor(site);
     const rcx = (r.x0 + r.x1) / 2;
     const rcy = (r.y0 + r.y1) / 2;
     const ix0 = r.x0 + WALL_T;
@@ -1015,7 +1035,7 @@ export function TileHeatScene({
 
     /* floor + light pools cast by the ceiling bulb */
     const floorFaces = boxFaces(`room${i}f`, r.x0, r.y0, 0, ROOM_W, ROOM_D, FLOOR_T, (nv) =>
-      nv[2] > 0 ? dim(pal.floor) : "#B9AE9C",
+      nv[2] > 0 ? dim(floorColor) : "#B9AE9C",
     );
     if (kind === "hallway") {
       // carpet runner + edge lines down the middle of the corridor
@@ -1066,20 +1086,42 @@ export function TileHeatScene({
     );
     const floorLines: LineItem[] = [];
     if (!interacting) {
-      const gridCol = "rgba(10,42,74,0.08)";
-      if (kind === "classroom" || kind === "dining") {
+      const gridCol = FLOOR_PALETTE[site.floor].line;
+      const horizontal = (y: number) => floorLines.push({ a: [ix0, y, zf + 0.002], b: [ix1, y, zf + 0.002], stroke: gridCol, w: 0.6 });
+      const vertical = (x: number) => floorLines.push({ a: [x, iy0, zf + 0.002], b: [x, iy1, zf + 0.002], stroke: gridCol, w: 0.6 });
+      if (site.floor === "tile") {
         for (let g = 1; g < 4; g += 1) {
-          const gx = ix0 + (g * (ix1 - ix0)) / 4;
-          floorLines.push({ a: [gx, iy0, zf + 0.002], b: [gx, iy1, zf + 0.002], stroke: gridCol, w: 0.6 });
+          vertical(ix0 + (g * (ix1 - ix0)) / 4);
         }
         for (let g = 1; g < 3; g += 1) {
-          const gy = iy0 + (g * (iy1 - iy0)) / 3;
-          floorLines.push({ a: [ix0, gy, zf + 0.002], b: [ix1, gy, zf + 0.002], stroke: gridCol, w: 0.6 });
+          horizontal(iy0 + (g * (iy1 - iy0)) / 3);
         }
-      } else {
+      } else if (site.floor === "concrete") {
+        vertical(ix0 + (ix1 - ix0) / 3);
+        vertical(ix0 + ((ix1 - ix0) * 2) / 3);
+        horizontal((iy0 + iy1) / 2);
+      } else if (site.floor === "paver") {
+        for (let g = 1; g < 8; g += 1) {
+          const gy = iy0 + (g * (iy1 - iy0)) / 8;
+          horizontal(gy);
+          const step = (ix1 - ix0) / 8;
+          for (let x = ix0 + (g % 2 ? step / 2 : 0); x < ix1; x += step) {
+            if (x > ix0 + 0.001) {
+              floorLines.push({ a: [x, gy, zf + 0.002], b: [x, gy + (iy1 - iy0) / 8, zf + 0.002], stroke: gridCol, w: 0.6 });
+            }
+          }
+        }
+      } else if (site.floor === "wood") {
+        for (let g = 1; g < 9; g += 1) horizontal(iy0 + (g * (iy1 - iy0)) / 9);
+      } else if (site.floor === "rubber") {
+        vertical(rcx);
+        horizontal(iy0 + 0.06);
+        horizontal(iy1 - 0.06);
+      } else if (site.floor === "asphalt" && kind !== "crosswalk") {
+        horizontal(rcy);
+      } else if (site.floor === "carpet") {
         for (let g = 1; g < 6; g += 1) {
-          const gy = iy0 + (g * (iy1 - iy0)) / 6;
-          floorLines.push({ a: [ix0, gy, zf + 0.002], b: [ix1, gy, zf + 0.002], stroke: gridCol, w: 0.6 });
+          horizontal(iy0 + (g * (iy1 - iy0)) / 6);
         }
       }
     }
@@ -1113,7 +1155,7 @@ export function TileHeatScene({
       const ro = rotN(wl.o);
       const facing = ro[0] + ro[1];
       const t = Math.min(1, Math.max(0, (facing + 0.2) / 0.4));
-      const h = WALL_H - (WALL_H - WALL_LOW) * t;
+      const h = open ? WALL_LOW : WALL_H - (WALL_H - WALL_LOW) * t;
       const faces = boxFaces(`room${i}w${wl.id}`, wl.x, wl.y, FLOOR_T, wl.w, wl.d, h, (nv) => {
         if (nv[2] > 0) return "#FFFFFF";
         const inward = nv[0] * wl.o[0] + nv[1] * wl.o[1] < -0.5;
@@ -1244,13 +1286,59 @@ export function TileHeatScene({
         furn("bench", rcx - 0.55, iy1 - 0.36, 0.8, 0.16, 0.12, "#C79A66", "#9C7248");
         furn("plant", ix1 - 0.22, iy0 + 0.08, 0.14, 0.14, 0.32, "#22C55E", "#B45309");
         furn("bin", ix0 + 0.06, iy1 - 0.3, 0.14, 0.14, 0.2, "#94A3B8", "#64748B");
-      } else {
+      } else if (kind === "dining") {
         furn("ctr", ix0 + 0.1, iy0 + 0.04, ix1 - ix0 - 0.2, 0.24, 0.2, "#CBD5E1", "#94A3B8");
         furn("tbl", rcx - 0.4, rcy - 0.02, 0.8, 0.46, 0.17, "#D9B382", "#A8814F");
         [-0.3, 0.3].forEach((ox, n) => {
           furn(`sa${n}`, rcx + ox - 0.07, rcy - 0.2, 0.14, 0.12, 0.09, "#F59E0B", "#B7791F");
           furn(`sb${n}`, rcx + ox - 0.07, rcy + 0.5, 0.14, 0.12, 0.09, "#F59E0B", "#B7791F");
         });
+      } else if (kind === "sidewalk") {
+        furn("curb", ix0, iy0, ix1 - ix0, 0.1, 0.07, "#9AA0AB", "#7B8190");
+        furn("verge", ix0, iy1 - 0.12, ix1 - ix0, 0.12, 0.03, "#7DBB6A", "#5E9B4D");
+        furn("tree-trunk", ix0 + 0.22, iy0 + 0.32, 0.1, 0.1, 0.3, "#8B5E3C", "#5B3A22");
+        parts.push({
+          id: `room${i}-tree-crown`,
+          center: [ix0 + 0.27, iy0 + 0.37, FLOOR_T + 0.54],
+          faces: [],
+          sprites: [
+            { p: [ix0 + 0.27, iy0 + 0.37, FLOOR_T + 0.56], r: 0.24, minPx: 3, fill: "#3DAA62" },
+            { p: [ix0 + 0.23, iy0 + 0.34, FLOOR_T + 0.69], r: 0.16, minPx: 2, fill: "#5CC47A" },
+          ],
+        });
+        furn("bench", rcx + 0.26, iy0 + 0.16, 0.4, 0.12, 0.1, "#C79A66", "#9C7248");
+        furn("bin", ix1 - 0.2, iy1 - 0.34, 0.12, 0.12, 0.2, "#94A3B8", "#64748B");
+      } else if (kind === "campus") {
+        furn("planter-west", ix0 + 0.08, iy0 + 0.08, 0.36, 0.36, 0.06, "#7DBB6A", "#5E9B4D");
+        furn("tree-west", ix0 + 0.2, iy0 + 0.2, 0.12, 0.12, 0.34, "#3F8F4A", "#7A5230");
+        furn("planter-east", ix1 - 0.44, iy0 + 0.08, 0.36, 0.36, 0.06, "#7DBB6A", "#5E9B4D");
+        furn("tree-east", ix1 - 0.32, iy0 + 0.2, 0.12, 0.12, 0.34, "#3F8F4A", "#7A5230");
+        furn("bench", rcx - 0.2, iy1 - 0.26, 0.4, 0.12, 0.1, "#C79A66", "#9C7248");
+      } else if (kind === "crosswalk") {
+        for (let stripe = 0; stripe < 6; stripe += 1) {
+          furn(`crosswalk-stripe-${stripe}`, ix0 + 0.08 + stripe * 0.24, iy0 + 0.1, 0.12, iy1 - iy0 - 0.2, 0.012, "#F3F4F6", "#D1D5DB");
+        }
+        furn("crosswalk-curb", ix0, iy0, ix1 - ix0, 0.06, 0.06, "#9AA0AB", "#7B8190");
+      } else if (kind === "terminal") {
+        furn("terminal-line", ix0, iy0 + 0.08, ix1 - ix0, 0.06, 0.012, "#FACC15", "#CA8A04");
+        [-0.55, -0.1, 0.35].forEach((offset, index) => {
+          furn(`terminal-seat-${index}`, rcx + offset, iy1 - 0.3, 0.36, 0.14, 0.1, "#64748B", "#475569");
+        });
+        furn("terminal-board", ix1 - 0.3, iy0 + 0.2, 0.18, 0.1, 0.3, "#1F2430", "#111827");
+      } else if (kind === "mall") {
+        [0, 1, 2].forEach((shop) => {
+          furn(`mall-shop-${shop}`, ix0 + 0.08 + shop * 0.55, iy0 + 0.04, 0.46, 0.24, 0.24, "#E2D6C2", "#B8A98E");
+        });
+        furn("mall-kiosk", rcx - 0.2, rcy + 0.28, 0.4, 0.26, 0.16, "#CBD5E1", "#94A3B8");
+      } else if (kind === "gym") {
+        furn("gym-hoop-west", ix0 + 0.04, rcy - 0.18, 0.05, 0.36, 0.4, "#F3F4F6", "#9CA3AF");
+        furn("gym-hoop-east", ix1 - 0.09, rcy - 0.18, 0.05, 0.36, 0.4, "#F3F4F6", "#9CA3AF");
+        furn("gym-bleachers", ix0 + 0.3, iy1 - 0.16, 0.9, 0.12, 0.1, "#94A3B8", "#64748B");
+      } else if (kind === "park") {
+        furn("park-path", ix0 + 0.06, rcy - 0.18, ix1 - ix0 - 0.12, 0.36, 0.012, "#D8CBA9", "#B8AA86");
+        furn("park-tree-west", ix0 + 0.2, iy0 + 0.2, 0.12, 0.12, 0.38, "#3F8F4A", "#7A5230");
+        furn("park-tree-east", ix1 - 0.32, iy1 - 0.32, 0.12, 0.12, 0.38, "#3F8F4A", "#7A5230");
+        furn("park-bench", rcx + 0.2, iy0 + 0.12, 0.36, 0.1, 0.09, "#C79A66", "#9C7248");
       }
     }
 
@@ -1312,11 +1400,27 @@ export function TileHeatScene({
         person("sit", rcx - 0.15, iy1 - 0.28, { shirt: "#22C55E", pants: "#1E293B", hair: "#2A2A33", seat: FLOOR_T + 0.12 });
         person("walk0", rcx - 0.5, rcy - 0.05, { shirt: "#3B82F6", pants: "#1F2937", hair: "#5A3B26" });
         person("walk1", rcx + 0.35, rcy + 0.02, { shirt: "#EF4444", pants: "#374151", hair: "#1B1B1F" });
-      } else {
+      } else if (kind === "dining") {
         person("cook", ix0 + 0.5, iy0 + 0.5, { shirt: "#F8FAFC", pants: "#334155", hair: "#2A2A33" });
         person("eat0", rcx + 0.3, rcy - 0.14, { shirt: "#14B8A6", pants: "#1E3A8A", hair: "#5A3B26", seat: FLOOR_T + 0.09 });
         person("eat1", rcx - 0.3, rcy + 0.56, { shirt: "#F43F5E", pants: "#1F2937", hair: "#1B1B1F", seat: FLOOR_T + 0.09 });
         person("eat2", rcx + 0.3, rcy + 0.56, { shirt: "#EAB308", pants: "#475569", hair: "#3B2A20", seat: FLOOR_T + 0.09 });
+      } else if (kind === "sidewalk" || kind === "campus" || kind === "crosswalk") {
+        person("pedestrian0", rcx - 0.35, rcy - 0.22, { shirt: "#3B82F6", pants: "#1F2937", hair: "#5A3B26" });
+        person("pedestrian1", rcx + 0.3, rcy + 0.28, { shirt: "#F43F5E", pants: "#374151", hair: "#1B1B1F" });
+      } else if (kind === "terminal") {
+        person("traveler0", rcx - 0.35, iy0 + 0.48, { shirt: "#0EA5E9", pants: "#1F2937", hair: "#5A3B26" });
+        person("traveler1", rcx + 0.45, iy1 - 0.38, { shirt: "#F59E0B", pants: "#334155", hair: "#2A2A33" });
+      } else if (kind === "mall") {
+        person("shopper0", rcx - 0.35, rcy - 0.2, { shirt: "#14B8A6", pants: "#1E3A8A", hair: "#5A3B26" });
+        person("shopper1", rcx + 0.35, rcy + 0.28, { shirt: "#F43F5E", pants: "#334155", hair: "#1B1B1F" });
+      } else if (kind === "gym") {
+        person("athlete0", rcx - 0.35, rcy - 0.18, { shirt: "#F97316", pants: "#1E3A8A", hair: "#2A2A33" });
+        person("athlete1", rcx + 0.38, rcy + 0.28, { shirt: "#22C55E", pants: "#334155", hair: "#5A3B26" });
+      } else if (kind === "park") {
+        person("park-walker", rcx + 0.25, rcy + 0.25, { shirt: "#22C55E", pants: "#334155", hair: "#2A2A33" });
+      } else if (kind === "custom" && !open) {
+        person("custom-occupant", rcx, rcy, { shirt: "#8B5CF6", pants: "#334155", hair: "#2A2A33" });
       }
     }
 
@@ -1344,46 +1448,69 @@ export function TileHeatScene({
       });
     }
 
-    /* ceiling: ghost panel + corner posts + hanging bulb */
-    parts.push({
-      id: `room${i}-ceiling`,
-      center: [rcx, rcy, CEIL_Z],
-      order: 5,
-      faces: [
-        {
-          key: `room${i}-ceil`,
-          n: UP,
-          noShade: true,
-          doubleSided: true,
-          fill: "#FFFFFF",
-          fillOpacity: dark ? 0.06 : 0.1,
-          stroke: dark ? "rgba(255,255,255,0.35)" : "rgba(10,42,74,0.3)",
-          sw: 0.9,
-          pts: [[r.x0, r.y0, CEIL_Z], [r.x1, r.y0, CEIL_Z], [r.x1, r.y1, CEIL_Z], [r.x0, r.y1, CEIL_Z]],
-        },
-      ],
-      lines: interacting ? [{ a: [rcx, rcy, CEIL_Z], b: [rcx, rcy, bulbZ + 0.08], stroke: "#6B7383", w: 1.2 }] : [
-        ...([[r.x0, r.y0], [r.x1, r.y0], [r.x1, r.y1], [r.x0, r.y1]] as V2[]).map(
-          ([px, py]): LineItem => ({
-            a: [px, py, FLOOR_T],
-            b: [px, py, CEIL_Z],
-            stroke: dark ? "rgba(255,255,255,0.4)" : "rgba(10,42,74,0.3)",
-            w: 1.1,
-          }),
-        ),
-        { a: [rcx, rcy, CEIL_Z], b: [rcx, rcy, bulbZ + 0.08], stroke: "#6B7383", w: 1.2 },
-      ],
-      sprites: [
-        { p: [rcx, rcy, CEIL_Z], r: 0.12, minPx: 4, fill: supplyColor, opacity: on ? 0.95 : 0.35 },
-        { p: [rcx, rcy, CEIL_Z], r: 0.07, minPx: 2.5, fill: "#8A93A3" },
-        { p: [rcx, rcy, bulbZ + 0.04], r: 0.05, minPx: 2, fill: "#6B7383" },
-        { p: [rcx, rcy, bulbZ], r: 0.62, fill: "#FFB23E", anim: lampOp(i, 0.14), lod: true },
-        { p: [rcx, rcy, bulbZ], r: 0.34, fill: "#FFC857", anim: lampOp(i, 0.3), lod: true },
-        { p: [rcx, rcy, bulbZ], r: 0.13, minPx: 4, fill: dark ? "#5A6170" : "#A3AABA" },
-        { p: [rcx, rcy, bulbZ], r: 0.13, minPx: 4, fill: "#FFF1B8", anim: lamp },
-        { p: [rcx - 0.03, rcy, bulbZ + 0.04], r: 0.04, minPx: 1.2, fill: "#FFFFFF", opacity: on ? 0.85 : 0.5, lod: true },
-      ],
-    });
+    if (open) {
+      const postX = ix1 - 0.06;
+      const postY = iy0 + 0.06;
+      parts.push({
+        id: `room${i}-streetlamp`,
+        center: [rcx, rcy, CEIL_Z],
+        order: 5,
+        faces: [],
+        lines: [
+          { a: [postX, postY, FLOOR_T], b: [postX, postY, CEIL_Z], stroke: "#6B7383", w: 2 },
+          { a: [postX, postY, CEIL_Z], b: [rcx, rcy, CEIL_Z], stroke: "#6B7383", w: 1.6 },
+          { a: [rcx, rcy, CEIL_Z], b: [rcx, rcy, bulbZ + 0.08], stroke: "#6B7383", w: 1.2 },
+        ],
+        sprites: [
+          { p: [rcx, rcy, CEIL_Z], r: 0.12, minPx: 4, fill: supplyColor, opacity: on ? 0.95 : 0.35 },
+          { p: [rcx, rcy, bulbZ], r: 0.62, fill: "#FFB23E", anim: lampOp(i, 0.14), lod: true },
+          { p: [rcx, rcy, bulbZ], r: 0.34, fill: "#FFC857", anim: lampOp(i, 0.3), lod: true },
+          { p: [rcx, rcy, bulbZ], r: 0.13, minPx: 4, fill: dark ? "#5A6170" : "#A3AABA" },
+          { p: [rcx, rcy, bulbZ], r: 0.13, minPx: 4, fill: "#FFF1B8", anim: lamp },
+        ],
+      });
+    } else {
+      /* ceiling: ghost panel + corner posts + hanging bulb */
+      parts.push({
+        id: `room${i}-ceiling`,
+        center: [rcx, rcy, CEIL_Z],
+        order: 5,
+        faces: [
+          {
+            key: `room${i}-ceil`,
+            n: UP,
+            noShade: true,
+            doubleSided: true,
+            fill: "#FFFFFF",
+            fillOpacity: dark ? 0.06 : 0.1,
+            stroke: dark ? "rgba(255,255,255,0.35)" : "rgba(10,42,74,0.3)",
+            sw: 0.9,
+            pts: [[r.x0, r.y0, CEIL_Z], [r.x1, r.y0, CEIL_Z], [r.x1, r.y1, CEIL_Z], [r.x0, r.y1, CEIL_Z]],
+          },
+        ],
+        lines: interacting ? [{ a: [rcx, rcy, CEIL_Z], b: [rcx, rcy, bulbZ + 0.08], stroke: "#6B7383", w: 1.2 }] : [
+          ...([[r.x0, r.y0], [r.x1, r.y0], [r.x1, r.y1], [r.x0, r.y1]] as V2[]).map(
+            ([px, py]): LineItem => ({
+              a: [px, py, FLOOR_T],
+              b: [px, py, CEIL_Z],
+              stroke: dark ? "rgba(255,255,255,0.4)" : "rgba(10,42,74,0.3)",
+              w: 1.1,
+            }),
+          ),
+          { a: [rcx, rcy, CEIL_Z], b: [rcx, rcy, bulbZ + 0.08], stroke: "#6B7383", w: 1.2 },
+        ],
+        sprites: [
+          { p: [rcx, rcy, CEIL_Z], r: 0.12, minPx: 4, fill: supplyColor, opacity: on ? 0.95 : 0.35 },
+          { p: [rcx, rcy, CEIL_Z], r: 0.07, minPx: 2.5, fill: "#8A93A3" },
+          { p: [rcx, rcy, bulbZ + 0.04], r: 0.05, minPx: 2, fill: "#6B7383" },
+          { p: [rcx, rcy, bulbZ], r: 0.62, fill: "#FFB23E", anim: lampOp(i, 0.14), lod: true },
+          { p: [rcx, rcy, bulbZ], r: 0.34, fill: "#FFC857", anim: lampOp(i, 0.3), lod: true },
+          { p: [rcx, rcy, bulbZ], r: 0.13, minPx: 4, fill: dark ? "#5A6170" : "#A3AABA" },
+          { p: [rcx, rcy, bulbZ], r: 0.13, minPx: 4, fill: "#FFF1B8", anim: lamp },
+          { p: [rcx - 0.03, rcy, bulbZ + 0.04], r: 0.04, minPx: 1.2, fill: "#FFFFFF", opacity: on ? 0.85 : 0.5, lod: true },
+        ],
+      });
+    }
 
     groups.push({ id: `room${i}`, layer: 2, center: [rcx, rcy, 0.5], parts });
   });
@@ -1534,11 +1661,116 @@ export function TileHeatScene({
         : "";
 
 
+  const hasCallouts = !!callouts;
+  const TOP = hasCallouts ? CALL_TOP : 0;
+  const VBH = VB_H + (hasCallouts ? CALL_TOP + CALL_BOT : 0);
+
+  /* ---- reference-style callouts (leader line + readout) ---- */
+  const renderCallouts = () => {
+    if (!callouts) return null;
+    const ink = dark ? "#FFFFFF" : "#0A2A4A";
+    const soft = dark ? "rgba(255,255,255,0.62)" : "rgba(10,42,74,0.62)";
+    const lineC = dark ? "rgba(255,255,255,0.45)" : "rgba(10,42,74,0.4)";
+    const at = (p: V3): V2 => {
+      const [x, y] = pr(p);
+      return [x, y + TOP];
+    };
+    const split = (v: string): [string, string] => {
+      const i = v.lastIndexOf(" ");
+      return i < 0 ? [v, ""] : [v.slice(0, i), v.slice(i + 1)];
+    };
+    const readout = (key: string, x: number, y: number, c: SceneCallout) => {
+      const [val, unit] = split(c.value);
+      return (
+        <G key={key}>
+          <SvgText x={x} y={y} fontSize={7.5} fontWeight="700" letterSpacing={1.1} fill={soft}>
+            {c.label}
+          </SvgText>
+          <SvgText x={x} y={y + 19} fontSize={16} fontWeight="800" fill={ink}>
+            {val}
+            {unit ? (
+              <TSpan fontSize={9} fontWeight="500" dx={3} fill={soft}>
+                {unit}
+              </TSpan>
+            ) : null}
+          </SvgText>
+          {c.sub ? (
+            <SvgText x={x} y={y + 32} fontSize={8} fontWeight="700" fill={c.tone ?? soft}>
+              {c.sub}
+            </SvgText>
+          ) : null}
+        </G>
+      );
+    };
+    const dot = (key: string, p: V2) => (
+      <Circle
+        key={key}
+        cx={p[0]}
+        cy={p[1]}
+        r={2.6}
+        fill={dark ? "#0B1118" : "#FFFFFF"}
+        stroke={lineC}
+        strokeWidth={1.2}
+      />
+    );
+
+    const out: React.ReactNode[] = [];
+
+    // TILES (generated energy): label on top, line drops onto the tile slab
+    const tileA = at([X / 2, Y / 2, SLAB_H + TILE_H]);
+    const tx = Math.min(Math.max(tileA[0], 16), VB_W - 120);
+    out.push(
+      <Line key="t-l" x1={tx} y1={8} x2={tx} y2={tileA[1]} stroke={lineC} strokeWidth={1} />,
+      dot("t-d", [tx, tileA[1]]),
+      readout("t-r", tx + 8, 14, callouts.tiles),
+    );
+
+    // bottom row: GRID / BATTERY / HOME ordered by where they sit on screen
+    const items: { key: string; a: V2; c: SceneCallout }[] = [
+      { key: "grid", a: at([gx, grid.y + grid.d, 0.05]), c: callouts.grid },
+      { key: "bat", a: at([bx, bat.y + bat.d, 0.05]), c: callouts.battery },
+      {
+        key: "home",
+        a: rooms.length
+          ? at([(rooms[0].x0 + rooms[rooms.length - 1].x1) / 2, rooms[0].y0, CEIL_Z])
+          : at([midX, trunkY, 0.05]),
+        c: callouts.home,
+      },
+    ].sort((p, q) => p.a[0] - q.a[0]);
+    const slotW = 104;
+    const baseY = TOP + VB_H + 8;
+    const maxX = VB_W - slotW + 6;
+    // spread the three readouts so they never overlap, staying close to their anchors
+    const xs = items.map((it) => Math.min(Math.max(it.a[0], 14), maxX));
+    for (let i = 1; i < xs.length; i += 1) xs[i] = Math.max(xs[i], xs[i - 1] + slotW);
+    for (let i = xs.length - 1; i >= 0; i -= 1) {
+      xs[i] = Math.min(xs[i], maxX - (xs.length - 1 - i) * slotW);
+    }
+    items.forEach((it, i) => {
+      const sx = xs[i];
+      const jogY = TOP + VB_H - 6;
+      out.push(
+        <Path
+          key={`${it.key}-ln`}
+          d={`M${it.a[0].toFixed(1)} ${it.a[1].toFixed(1)} V${jogY} L${sx.toFixed(1)} ${jogY + 8} V${baseY + 2}`}
+          stroke={lineC}
+          strokeWidth={1}
+          fill="none"
+          strokeLinejoin="round"
+        />,
+        dot(`${it.key}-d`, it.a),
+        readout(`${it.key}-r`, sx + 8, baseY + 14, it.c),
+      );
+    });
+    return out;
+  };
+
   return (
     <View
-      style={{ width: "100%", aspectRatio: VB_W / VB_H }}
+      style={{ width: "100%", aspectRatio: VB_W / VBH }}
     >
-      <Svg width="100%" height="100%" viewBox={`0 0 ${VB_W} ${VB_H}`}>
+      <Svg width="100%" height="100%" viewBox={`0 0 ${VB_W} ${VBH}`}>
+        <G transform={`translate(0 ${TOP})`}>
         {groups.map((g) => {
           const parts = [...g.parts].sort(
             (a, b) =>
@@ -1550,6 +1782,18 @@ export function TileHeatScene({
 
         {/* box names */}
         {(() => {
+          if (hasCallouts) {
+            // callout mode: only room names stay in the scene
+            const inkR = dark ? "#FFFFFF" : "#0A2A4A";
+            return rooms.map((r, i) => {
+              const [lx, ly] = pr([(r.x0 + r.x1) / 2, r.y0, CEIL_Z + 0.2]);
+              return (
+                <SvgText key={`l-room${i}`} x={lx} y={ly} fontSize={6.5} fontWeight="700" fill={inkR} textAnchor="middle">
+                  {(roomNames[i] || `Room ${i + 1}`).slice(0, 16).toUpperCase()}
+                </SvgText>
+              );
+            });
+          }
           const ink = dark ? "#FFFFFF" : "#0A2A4A";
           const lbl = (key: string, p: V3, text: string, color: string = ink) => {
             const [lx, ly] = pr(p);
@@ -1572,7 +1816,9 @@ export function TileHeatScene({
             lbl(
               "l-ctrl",
               [midX, ctrl.y + ctrl.d / 2, ctrl.h + 0.25],
-              !isActive
+              visualizationOnly
+                ? "ENERGY FLOW"
+                : !isActive
                 ? "NO DEVICE"
                 : isHubOffline
                   ? "CONTROL BOX"
@@ -1604,9 +1850,11 @@ export function TileHeatScene({
               onArrive={handleArrive}
             />
           ))}
+        </G>
+        {renderCallouts()}
       </Svg>
 
-      {!isHubOffline ? (
+      {!visualizationOnly && !isHubOffline ? (
         <View
           pointerEvents="none"
           style={{ position: "absolute", left: scale(2), top: scale(2) }}
@@ -1676,7 +1924,7 @@ export function TileHeatScene({
             style={{
               position: "absolute",
               left: `${(lx / VB_W) * 100}%`,
-              top: `${((ly + 3) / VB_H) * 100}%`,
+              top: `${((ly + 3 + TOP) / VBH) * 100}%`,
               marginLeft: -TW / 2,
             }}
           >
@@ -1708,18 +1956,20 @@ export function TileHeatScene({
         );
       })}
 
-      <Text
-        pointerEvents="none"
-        style={{
-          position: "absolute",
-          left: scale(2),
-          bottom: 0,
-          fontSize: scale(6.5),
-          color: hintColor,
-        }}
-      >
-        Tiles · Battery · Grid (back) · Rooms (front) · tap a tile to simulate a step
-      </Text>
+      {hasCallouts ? null : (
+        <Text
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            left: scale(2),
+            bottom: 0,
+            fontSize: scale(6.5),
+            color: hintColor,
+          }}
+        >
+          Tiles · Battery · Grid (back) · Rooms (front) · tap a tile to simulate a step
+        </Text>
+      )}
     </View>
   );
 }

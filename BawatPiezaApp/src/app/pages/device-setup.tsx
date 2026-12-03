@@ -37,6 +37,7 @@ import {
 import { supabase } from "../../lib/supabase";
 import { apiFetch } from "../../lib/api";
 import { notifyDeviceAccessChanged } from "../../components/device-status-banner";
+import { notifyDashboardSceneConfigurationChanged } from "../../components/home-dashboard/dashboard-scene-config";
 import { fonts, useTheme } from "../../theme";
 
 const MAX_BULBS_PER_ROOM = 1;
@@ -416,6 +417,7 @@ export default function DeviceSetupScreen() {
       ]);
 
       console.log("[device-setup] Setup completed successfully!");
+      notifyDashboardSceneConfigurationChanged();
       notifyDeviceAccessChanged(true);
       setSetupComplete(true);
     } catch (err: any) {

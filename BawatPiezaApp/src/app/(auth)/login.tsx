@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Alert,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -13,6 +12,7 @@ import Animated, { FadeInDown, FadeIn } from 'react-native-reanimated';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { AppText as Text } from '../../components/app-text';
+import { useUiAlert } from '../../components/ui-alert';
 import {
   AuthInput,
   AuthShell,
@@ -36,6 +36,7 @@ import { apiFetch } from '../../lib/api';
 
 export default function LoginScreen() {
   const router = useRouter();
+  const showUiAlert = useUiAlert();
   const { ready, isLoggedIn, user } = useAuth();
   const { email: emailParam } = useLocalSearchParams<{ email?: string | string[] }>();
   const [email, setEmail] = useState('');
@@ -217,7 +218,7 @@ export default function LoginScreen() {
       if (!isGoogleSignInCancelled(authError)) {
         const message = authError instanceof Error ? authError.message : 'Unable to sign in with Google right now.';
         setError(message);
-        Alert.alert('Google sign-in failed', message);
+        showUiAlert('Google sign-in failed', message);
       }
     } finally {
       setGoogleSubmitting(false);
