@@ -1,12 +1,19 @@
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { DeviceEventEmitter, Pressable, StyleSheet, Text, View } from 'react-native';
 import React from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { usePathname, useRouter, type Href } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme';
 import { QuickOverridesModal } from './quick-overrides-modal';
+import { VoiceCommandButton } from './VoiceCommandButton';
 import { usePowerOverride } from '../hooks/use-power-override';
 import { useAppTour } from '../hooks/use-app-tour';
+import {
+  DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
+  loadConfiguredDashboardZones,
+} from './home-dashboard/dashboard-scene-config';
+import { resolveSite } from './home-dashboard/room-kind';
+import type { VoiceRoomAction, VoiceRoomTarget } from '../utils/voiceCommandParser';
 
 /**
  * BottomNav — four destinations with a raised center Quick Overrides action.
@@ -44,16 +51,115 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
   const router = useRouter();
   const pathname = usePathname();
   const { colors: c, fonts: f } = useTheme();
-  const { usingGrid, override } = usePowerOverride();
+  const {
+    usingGrid,
+    override,
+    setOverride,
+    setAvailablePowerFallback,
+    voiceRoomControl,
+    runWithAllocationInterlock,
+    sendRoomRelayCommand,
+  } = usePowerOverride();
   const { registerTarget, unregisterTarget } = useAppTour();
   const insets = useSafeAreaInsets();
   const [showOverrides, setShowOverrides] = React.useState(false);
+  const [configuredVoiceRooms, setConfiguredVoiceRooms] = React.useState<VoiceRoomTarget[]>([]);
   const navRef = React.useRef<View>(null);
 
   React.useEffect(() => {
     registerTarget('nav', navRef);
     return () => unregisterTarget('nav');
   }, [registerTarget, unregisterTarget]);
+
+  React.useEffect(() => {
+    let active = true;
+    const refreshConfiguredRooms = async () => {
+      try {
+        const zones = await loadConfiguredDashboardZones();
+        if (!active) return;
+        setConfiguredVoiceRooms(
+          zones
+            .filter((zone) => zone.channel !== undefined)
+            .map((zone) => ({
+              id: zone.id,
+              name: zone.name,
+              channel: zone.channel,
+              placeType: resolveSite(zone.name, zone.site).kind,
+            })),
+        );
+      } catch (error) {
+        console.error('[voice-command] failed to load configured rooms', error);
+      }
+    };
+    const subscription = DeviceEventEmitter.addListener(
+      DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
+      () => void refreshConfiguredRooms(),
+    );
+    void refreshConfiguredRooms();
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, []);
+
+  const voiceRooms = React.useMemo(() => {
+    const registeredRooms = voiceRoomControl?.rooms ?? [];
+    const registeredIds = new Set(registeredRooms.map((room) => room.id));
+    return [
+      ...registeredRooms,
+      ...configuredVoiceRooms.filter((room) => !registeredIds.has(room.id)),
+    ];
+  }, [configuredVoiceRooms, voiceRoomControl]);
+
+  const handleVoiceRoomSelection = React.useCallback(
+    async (roomId: string, action: VoiceRoomAction) => {
+      const registeredRoom = voiceRoomControl?.rooms.some(
+        (room) => room.id === roomId,
+      );
+      if (registeredRoom && voiceRoomControl) {
+        if (action === 'turn_on') {
+          await voiceRoomControl.turnOnRoom(roomId);
+        } else {
+          await voiceRoomControl.turnOffRoom(roomId);
+        }
+        return;
+      }
+
+      const room = configuredVoiceRooms.find((item) => item.id === roomId);
+      const channel = room?.channel;
+      if (channel === undefined) {
+        throw new Error('That configured room is no longer available.');
+      }
+
+      const applyRelayCommand = async () => {
+        await sendRoomRelayCommand(channel, action === 'turn_on');
+      };
+
+      if (action === 'turn_off') {
+        await runWithAllocationInterlock(
+          'turning off a room bulb',
+          applyRelayCommand,
+        );
+      } else {
+        await applyRelayCommand();
+      }
+    },
+    [
+      configuredVoiceRooms,
+      runWithAllocationInterlock,
+      sendRoomRelayCommand,
+      voiceRoomControl,
+    ],
+  );
+
+  const handleVoiceRoomsSelection = React.useCallback(
+    async (roomIds: readonly string[]) => {
+      for (const roomId of roomIds) {
+        await handleVoiceRoomSelection(roomId, 'turn_on');
+      }
+    },
+    [handleVoiceRoomSelection],
+  );
 
   const isActive = (href: string) =>
     href === '/home'
@@ -94,44 +200,56 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
   };
 
   return (
-    <View
-      ref={navRef}
-      style={[
-        styles.wrap,
-        {
-          bottom: 0,
-          paddingTop: 4,
-          paddingBottom: Math.max(insets.bottom - 1, 6),
-          backgroundColor: c.tabBar,
-          borderTopColor: c.line,
-        },
-      ]}
-    >
-      {LEFT.map(renderItem)}
+    <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
+      <View
+        ref={navRef}
+        style={[
+          styles.wrap,
+          {
+            bottom: 0,
+            paddingTop: 4,
+            paddingBottom: Math.max(insets.bottom - 1, 6),
+            backgroundColor: c.tabBar,
+            borderTopColor: c.line,
+          },
+        ]}
+      >
+        {LEFT.map(renderItem)}
 
-      {hasDevice !== false && (
-        <Pressable
-          onPress={() => setShowOverrides(true)}
-          style={({ pressed }) => [
-            styles.centerBtn,
-            {
-              borderColor: c.tabBar,
-              backgroundColor: activeColor,
-              shadowColor: centerShadow,
-            },
-            pressed && styles.centerBtnPressed,
-          ]}
-          accessibilityRole="button"
-          accessibilityLabel={CENTER.label}
-        >
-          <Ionicons name="flash" size={26} color="#FFFFFF" />
-        </Pressable>
-      )}
+        {hasDevice !== false && (
+          <Pressable
+            onPress={() => setShowOverrides(true)}
+            style={({ pressed }) => [
+              styles.centerBtn,
+              {
+                borderColor: c.tabBar,
+                backgroundColor: activeColor,
+                shadowColor: centerShadow,
+              },
+              pressed && styles.centerBtnPressed,
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel={CENTER.label}
+          >
+            <Ionicons name="flash" size={26} color="#FFFFFF" />
+          </Pressable>
+        )}
 
-      {RIGHT.map(renderItem)}
-      <QuickOverridesModal
-        visible={showOverrides && hasDevice !== false}
-        onClose={() => setShowOverrides(false)}
+        {RIGHT.map(renderItem)}
+        <QuickOverridesModal
+          visible={showOverrides && hasDevice !== false}
+          onClose={() => setShowOverrides(false)}
+        />
+      </View>
+
+      <VoiceCommandButton
+        c={c}
+        bottomOffset={Math.max(insets.bottom + 56, 64)}
+        onSelectPowerMode={setOverride}
+        onSelectAvailablePower={setAvailablePowerFallback}
+        rooms={voiceRooms}
+        onSelectRoom={handleVoiceRoomSelection}
+        onSelectRooms={handleVoiceRoomsSelection}
       />
     </View>
   );
