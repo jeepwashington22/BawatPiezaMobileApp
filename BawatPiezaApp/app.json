@@ -91,6 +91,16 @@
       "expo-image",
       "expo-web-browser",
       "expo-video",
+      [
+        "expo-speech-recognition",
+        {
+          "microphonePermission": "Allow BawatPieza to use the microphone for voice commands.",
+          "speechRecognitionPermission": "Allow BawatPieza to use speech recognition for voice commands.",
+          "androidSpeechServicePackages": [
+            "com.google.android.googlequicksearchbox"
+          ]
+        }
+      ],
       "expo-audio",
       "expo-asset",
       "@react-native-google-signin/google-signin"

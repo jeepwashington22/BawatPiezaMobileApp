@@ -11,6 +11,7 @@ import { AppText as Text } from "../../components/app-text";
 import { Ionicons } from "@expo/vector-icons";
 import { ScreenShell } from "../../components/screen-shell";
 import { ContentCard } from "../../components/content-card";
+import { TileLoader } from "../../components/tile-loader";
 import {
   DeviceLinkScene,
   type LinkState,
@@ -25,6 +26,8 @@ import { deviceSetupRequiredKey } from "../../lib/device-setup";
 // @ts-ignore
 import Paho from "paho-mqtt";
 
+type DeviceStatus = "Checking..." | "Online" | "Offline" | "Reconnecting...";
+
 export default function DeviceScreen() {
   const router = useRouter();
   const { colors: c } = useTheme();
@@ -34,6 +37,7 @@ export default function DeviceScreen() {
   const BAD = c.danger;
 
   const [hubId, setHubId] = useState<string | null>(null);
+  const hubIdRef = useRef<string | null>(null);
   const [deviceAccessState, setDeviceAccessState] = useState<
     "checking" | "connected" | "unpaired" | "error"
   >("checking");
@@ -44,7 +48,9 @@ export default function DeviceScreen() {
   const [restarting, setRestarting] = useState(false);
 
   // Real-time status state for this screen
-  const [deviceStatus, setDeviceStatus] = useState("Offline");
+  const [deviceStatus, setDeviceStatus] =
+    useState<DeviceStatus>("Checking...");
+  const deviceStatusRef = useRef(deviceStatus);
   const [waitingForRestart, setWaitingForRestart] = useState(false);
   const [mqttPing, setMqttPing] = useState(8);
 
@@ -82,7 +88,10 @@ export default function DeviceScreen() {
             AsyncStorage.removeItem("bawatpieza_shared_access"),
           ]);
           if (!cancelled) {
+            hubIdRef.current = null;
+            deviceStatusRef.current = "Offline";
             setHubId(null);
+            setDeviceStatus("Offline");
             setCanUnlink(false);
             setDeviceAccessState("unpaired");
           }
@@ -141,6 +150,11 @@ export default function DeviceScreen() {
             await AsyncStorage.removeItem("bawatpieza_shared_access");
           }
           if (!cancelled) {
+            if (hubIdRef.current !== fetchedHubId) {
+              hubIdRef.current = fetchedHubId;
+              deviceStatusRef.current = "Checking...";
+              setDeviceStatus("Checking...");
+            }
             setHubId(fetchedHubId);
             setCanUnlink(isOwner);
             setDeviceAccessState("connected");
@@ -152,7 +166,10 @@ export default function DeviceScreen() {
             AsyncStorage.removeItem(deviceSetupRequiredKey(user.id)),
           ]);
           if (!cancelled) {
+            hubIdRef.current = null;
+            deviceStatusRef.current = "Offline";
             setHubId(null);
+            setDeviceStatus("Offline");
             setCanUnlink(false);
             setDeviceAccessState("unpaired");
           }
@@ -175,7 +192,12 @@ export default function DeviceScreen() {
 
   // === REAL-TIME STATUS WATCHDOG ===
   useEffect(() => {
+    deviceStatusRef.current = deviceStatus;
+  }, [deviceStatus]);
+
+  useEffect(() => {
     if (!hubId) return;
+    deviceStatusRef.current = "Checking...";
 
     // Sanitize MAC ID (strip colons, lowercase) to match ESP32 topic format
     const cleanHubId = hubId.replace(/:/g, "").toLowerCase();
@@ -255,6 +277,7 @@ export default function DeviceScreen() {
             "[device] Secure MQTT connection failed, retrying...",
             error,
           );
+          setDeviceStatus("Reconnecting...");
           scheduleReconnect();
         },
       });
@@ -332,8 +355,22 @@ export default function DeviceScreen() {
     }
   };
 
+  const requireOnlineHub = (action: "restart" | "disconnect") => {
+    if (deviceStatusRef.current === "Checking...") return false;
+    if (deviceStatusRef.current === "Online") return true;
+    showModal(
+      "Hub Must Be Online",
+      action === "restart"
+        ? "Power on the hub and connect it to Wi-Fi before restarting. Wait until Network Status shows Online so the hub can receive the restart command."
+        : "Power on the hub and connect it to Wi-Fi before disconnecting. Wait until Network Status shows Online, then try again. This lets the hub receive the unlink command before its pairing is removed.",
+      "warning",
+    );
+    return false;
+  };
+
   // --- RESTART LOGIC ---
   const confirmRestart = () => {
+    if (!requireOnlineHub("restart")) return;
     showModal(
       "Restart Hub",
       "This will reboot the hub. It will reconnect automatically after a few seconds. Continue?",
@@ -345,6 +382,7 @@ export default function DeviceScreen() {
   };
 
   const performRestart = async () => {
+    if (!requireOnlineHub("restart")) return;
     setRestarting(true);
     if (hubId) {
       const cleanHubId = hubId.replace(/:/g, "").toLowerCase();
@@ -407,6 +445,7 @@ export default function DeviceScreen() {
 
   // --- UNLINK LOGIC ---
   const confirmUnlink = () => {
+    if (!requireOnlineHub("disconnect")) return;
     showModal(
       canUnlink ? "Unlink Hub" : "Disconnect Shared Device",
       canUnlink
@@ -419,7 +458,21 @@ export default function DeviceScreen() {
     );
   };
 
-  const performUnlink = async () => {
+  const confirmForceDisconnect = () => {
+    showModal(
+      canUnlink ? "Force Disconnect Hub" : "Force Disconnect Shared Device",
+      canUnlink
+        ? "This removes the hub pairing and shared access from your account without waiting for the hub to come online. The hub will not receive a reset command."
+        : "This removes your shared access only. The owner remains paired, and the hub does not need to be online.",
+      "warning",
+      true,
+      () => performUnlink(true),
+      "Force disconnect",
+    );
+  };
+
+  const performUnlink = async (forceOffline = false) => {
+    if (!forceOffline && !requireOnlineHub("disconnect")) return;
     setUnlinking(true);
     unlinkInProgressRef.current = true;
     accessRefreshIdRef.current += 1;
@@ -434,6 +487,38 @@ export default function DeviceScreen() {
       const user = data.session?.user;
       if (!user) {
         throw new Error("Your session expired. Please sign in again.");
+      }
+
+      const token = data.session?.access_token;
+      let accessCleanupSucceeded = false;
+      if (token && targetHubId) {
+        try {
+          const response = await apiFetch("/accounts/device-access", {
+            method: "DELETE",
+            headers: {
+              Authorization: `Bearer ${token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              hub_id: targetHubId,
+              disconnect_mode: canUnlink ? "owner" : "shared",
+            }),
+            timeoutMs: 6_000,
+          });
+          if (!response.ok) {
+            const responseText = await response.text();
+            throw new Error(
+              `Device access notification failed (${response.status})${responseText ? `: ${responseText.slice(0, 300)}` : ""}`,
+            );
+          }
+          accessCleanupSucceeded = true;
+          clearApiGetCache("/accounts/device-access");
+        } catch (apiErr) {
+          console.warn(
+            "[device-unlink] Backend notification failed before local cleanup.",
+            apiErr,
+          );
+        }
       }
 
       if (targetHubId) {
@@ -503,26 +588,34 @@ export default function DeviceScreen() {
         await supabase.from("device_pairings").delete().eq("user_id", user.id);
       }
 
-      // API backend route deletion fallback
-      try {
-        const token = data.session?.access_token;
-        if (token && targetHubId) {
-          await apiFetch("/accounts/device-access", {
+      // Retry after local cleanup if the backend could not run before the wipe.
+      if (!accessCleanupSucceeded && token && targetHubId) {
+        try {
+          const response = await apiFetch("/accounts/device-access", {
             method: "DELETE",
             headers: {
               Authorization: `Bearer ${token}`,
               "Content-Type": "application/json",
             },
-            body: JSON.stringify({ hub_id: targetHubId }),
+            body: JSON.stringify({
+              hub_id: targetHubId,
+              disconnect_mode: canUnlink ? "owner" : "shared",
+            }),
             timeoutMs: 6_000,
           });
+          if (!response.ok) {
+            const responseText = await response.text();
+            throw new Error(
+              `Device access notification failed (${response.status})${responseText ? `: ${responseText.slice(0, 300)}` : ""}`,
+            );
+          }
           clearApiGetCache("/accounts/device-access");
+        } catch (apiErr) {
+          console.warn(
+            "[device-unlink] Backend access notification retry failed after local cleanup.",
+            apiErr,
+          );
         }
-      } catch (apiErr) {
-        console.warn(
-          "[device-unlink] API endpoint unreachable, proceeding with local clean up.",
-          apiErr,
-        );
       }
 
       // Clear local storage cache
@@ -537,14 +630,16 @@ export default function DeviceScreen() {
       notifyDeviceAccessChanged(false);
 
       setHubId(null);
+      hubIdRef.current = null;
       setCanUnlink(false);
       setDeviceAccessState("unpaired");
+      deviceStatusRef.current = "Offline";
       setDeviceStatus("Offline");
       setWaitingForRestart(false);
       accessRefreshIdRef.current += 1;
 
       // Reset ESP32 hardware back into AP Provisioning mode via MQTT
-      if (targetHubId && canUnlink) {
+      if (targetHubId && canUnlink && !forceOffline) {
         const client = new Paho.Client(
           "broker.hivemq.com",
           8884,
@@ -595,21 +690,34 @@ export default function DeviceScreen() {
       : "linked"
     : "unlinked";
   const showScene =
-    deviceAccessState === "connected" ||
+    (deviceAccessState === "connected" && deviceStatus !== "Checking...") ||
     deviceAccessState === "unpaired" ||
     unlinking;
+
+  if (deviceAccessState === "checking") {
+    return (
+      <ScreenShell
+        title="Device"
+        showBack
+        showNoDeviceNotice={false}
+        scroll={false}
+      >
+        <View style={styles.loaderScreen}>
+          <TileLoader label="Checking device connection..." size="md" />
+        </View>
+      </ScreenShell>
+    );
+  }
 
   return (
     <ScreenShell title="Device" showBack showNoDeviceNotice={false}>
       <ContentCard
         eyebrow={
-          deviceAccessState === "checking"
-            ? "Checking device pairing"
-            : deviceAccessState === "connected"
-              ? "Connected hardware"
-              : deviceAccessState === "error"
-                ? "Device status unavailable"
-                : "Device pairing"
+          deviceAccessState === "connected"
+            ? "Connected hardware"
+            : deviceAccessState === "error"
+              ? "Device status unavailable"
+              : "Device pairing"
         }
       >
         {showScene ? (
@@ -621,14 +729,7 @@ export default function DeviceScreen() {
             />
           </View>
         ) : null}
-        {deviceAccessState === "checking" ? (
-          <View style={[styles.row, { borderBottomWidth: 0 }]}>
-            <ActivityIndicator size="small" color={c.orange} />
-            <Text style={[styles.sub, { marginLeft: 12 }]}>
-              Checking whether a hub is paired...
-            </Text>
-          </View>
-        ) : deviceAccessState === "error" ? (
+        {deviceAccessState === "error" ? (
           <View style={[styles.row, { borderBottomWidth: 0 }]}>
             <View style={[styles.icon, { backgroundColor: c.surfaceMuted }]}>
               <Ionicons
@@ -653,23 +754,27 @@ export default function DeviceScreen() {
               value={hubId}
               last={false}
             />
-            <Row
-              icon="wifi-outline"
-              label="Network Status"
-              value={
-                deviceStatus === "Online"
-                  ? `Online · ${mqttPing} ms`
-                  : deviceStatus
-              }
-              valueColor={
-                deviceStatus === "Online"
-                  ? OK
-                  : deviceStatus === "Reconnecting..."
-                    ? c.orange
-                    : c.muted
-              }
-              last
-            />
+            {deviceStatus === "Checking..." ? (
+              <TileLoader label="Checking hub status..." size="sm" />
+            ) : (
+              <Row
+                icon="wifi-outline"
+                label="Network Status"
+                value={
+                  deviceStatus === "Online"
+                    ? `Online · ${mqttPing} ms`
+                    : deviceStatus
+                }
+                valueColor={
+                  deviceStatus === "Online"
+                    ? OK
+                    : deviceStatus === "Reconnecting..."
+                      ? c.orange
+                      : c.muted
+                }
+                last
+              />
+            )}
           </>
         ) : (
           <>
@@ -701,16 +806,48 @@ export default function DeviceScreen() {
       </ContentCard>
 
       {hubId ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Edit Deployment"
+          onPress={() =>
+            router.push({
+              pathname: "/pages/device-deployment-settings",
+              params: { hubId, canEdit: canUnlink ? "true" : "false" },
+            })
+          }
+          style={({ pressed }) => [
+            styles.controlRow,
+            {
+              borderColor: c.line,
+              backgroundColor: c.surface,
+              marginTop: 14,
+            },
+            pressed && { opacity: 0.82 },
+          ]}
+        >
+          <View style={[styles.controlIcon, { backgroundColor: c.surfaceMuted }]}>
+            <Ionicons name="create-outline" size={18} color={c.orange} />
+          </View>
+          <View style={styles.text}>
+            <Text style={[styles.controlTitle, { color: c.text }]}>Edit Deployment</Text>
+            <Text style={styles.sub}>Change deployment names, room illustrations, and priority.</Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={c.muted} />
+        </Pressable>
+      ) : null}
+
+      {hubId ? (
         <View style={styles.controls}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Restart hub"
-            disabled={restarting || unlinking}
+            disabled={restarting || unlinking || deviceStatus === "Checking..."}
             onPress={confirmRestart}
             style={({ pressed }) => [
               styles.controlRow,
               { borderColor: c.line, backgroundColor: c.surface },
-              unlinking && styles.controlDisabled,
+              (unlinking || deviceStatus === "Checking...") &&
+                styles.controlDisabled,
               pressed && { opacity: 0.8 },
             ]}
           >
@@ -736,7 +873,7 @@ export default function DeviceScreen() {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={canUnlink ? "Unlink hub" : "Disconnect device"}
-            disabled={restarting || unlinking}
+            disabled={restarting || unlinking || deviceStatus === "Checking..."}
             onPress={confirmUnlink}
             style={({ pressed }) => [
               styles.controlRow,
@@ -744,7 +881,8 @@ export default function DeviceScreen() {
                 borderColor: "rgba(239, 68, 68, 0.35)",
                 backgroundColor: "rgba(239, 68, 68, 0.06)",
               },
-              restarting && styles.controlDisabled,
+              (restarting || deviceStatus === "Checking...") &&
+                styles.controlDisabled,
               pressed && { opacity: 0.8 },
             ]}
           >
@@ -772,6 +910,44 @@ export default function DeviceScreen() {
                 {canUnlink
                   ? "Cuts the hub from your account and resets it."
                   : "Removes your shared access only."}
+              </Text>
+            </View>
+          </Pressable>
+
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Force disconnect device without it being online"
+            disabled={restarting || unlinking}
+            onPress={confirmForceDisconnect}
+            style={({ pressed }) => [
+              styles.controlRow,
+              {
+                borderColor: "rgba(239, 68, 68, 0.35)",
+                backgroundColor: "rgba(239, 68, 68, 0.06)",
+              },
+              (restarting || unlinking) && styles.controlDisabled,
+              pressed && { opacity: 0.8 },
+            ]}
+          >
+            <View
+              style={[
+                styles.controlIcon,
+                { backgroundColor: "rgba(239, 68, 68, 0.12)" },
+              ]}
+            >
+              {unlinking ? (
+                <ActivityIndicator size="small" color={BAD} />
+              ) : (
+                <Ionicons name="unlink-outline" size={18} color={BAD} />
+              )}
+            </View>
+            <View style={styles.text}>
+              <Text style={[styles.controlTitle, { color: BAD }]}>
+                Force disconnect
+              </Text>
+              <Text style={styles.sub}>
+                Remove this device from the app after a physical reset, even
+                while the hub is offline.
               </Text>
             </View>
           </Pressable>
@@ -908,6 +1084,7 @@ const makeStyles = (c: ThemeColors) => {
   const MUTED = c.muted;
   const LINE = c.line;
   return StyleSheet.create({
+    loaderScreen: { flex: 1, justifyContent: "center" },
     actionGroup: {
       flexDirection: "row",
       alignItems: "center",

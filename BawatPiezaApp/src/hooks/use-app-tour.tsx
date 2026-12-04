@@ -14,8 +14,14 @@ import type { Ionicons } from '@expo/vector-icons';
 
 /* ------------------------------ tour targets ------------------------------ */
 
-/** The five elements the quick tour highlights. */
-export type TourTargetId = 'battery' | 'live-stats' | 'zones' | 'heatmap' | 'nav';
+/** The six dashboard areas highlighted by the quick tour. */
+export type TourTargetId =
+  | 'simulation'
+  | 'power-mode'
+  | 'grid-consumption'
+  | 'consumption-graph'
+  | 'room-controls'
+  | 'nav';
 
 export type TourStep = {
   id: TourTargetId;
@@ -23,9 +29,8 @@ export type TourStep = {
   body: string;
   icon: keyof typeof Ionicons.glyphMap;
   /**
-   * True for targets that live outside the scrollable content (the floating
-   * bottom navigation). Those are never scrolled into view — they are already
-   * pinned to the viewport.
+   * True for targets outside the scrollable content, such as the floating
+   * bottom navigation. Those are already pinned to the viewport.
    */
   fixed?: boolean;
 };
@@ -33,33 +38,39 @@ export type TourStep = {
 /** Order matters — this is the order the spotlight walks through. */
 export const TOUR_STEPS: TourStep[] = [
   {
-    id: 'live-stats',
-    title: 'Live power readings',
-    body: 'Voltage, power draw and footsteps update in real time, so you always know what your floor is pulling right now.',
+    id: 'simulation',
+    title: 'Live 3D simulation',
+    body: 'This first card mirrors the hub in real time. Follow the power flow, room status, footsteps and generated energy as live readings update.',
+    icon: 'cube-outline',
+  },
+  {
+    id: 'power-mode',
+    title: 'Power mode',
+    body: 'See whether the hub is using grid, battery or shutdown. Tap this card to open Quick Overrides and choose a mode.',
+    icon: 'flash-outline',
+  },
+  {
+    id: 'grid-consumption',
+    title: 'Live grid consumption',
+    body: 'Check the grid meter’s live voltage, current and power, plus its cumulative energy reading.',
     icon: 'speedometer-outline',
   },
   {
-    id: 'battery',
-    title: 'Battery health',
-    body: 'See how much charge the hub has left. Tap the card to open Quick Overrides and force grid or battery.',
-    icon: 'battery-charging-outline',
+    id: 'consumption-graph',
+    title: 'Energy trend graph',
+    body: 'Review the energy graph and use the date selector to compare its available time ranges.',
+    icon: 'analytics-outline',
   },
   {
-    id: 'zones',
-    title: 'Your zones',
-    body: 'Toggle a zone on or off, or open one to see its live readout, schedule and thresholds.',
+    id: 'room-controls',
+    title: 'Control a specific room',
+    body: 'Use a room’s switch to turn it on or off individually, or open the room for its settings. Its state is reflected in the 3D simulation.',
     icon: 'layers-outline',
   },
   {
-    id: 'heatmap',
-    title: 'Footsteps become energy',
-    body: 'Every step on a tile is converted into energy. The heatmap shows which tiles are walked on the most.',
-    icon: 'footsteps-outline',
-  },
-  {
     id: 'nav',
-    title: 'Move around fast',
-    body: 'The bottom bar jumps to Power, Reports and Profile. The flash button in the middle opens Quick Overrides.',
+    title: 'Try switching the power mode',
+    body: 'Tap the raised flash button in the bottom bar, then choose Grid, Battery or Shutdown in Quick Overrides.',
     icon: 'compass-outline',
     fixed: true,
   },
@@ -111,7 +122,7 @@ export type TourContextValue = {
 const TourContext = createContext<TourContextValue | null>(null);
 
 /**
- * AppTourProvider — single source of truth for the five-step quick tour.
+ * AppTourProvider — single source of truth for the dashboard quick tour.
  *
  * - Persistence lives in AsyncStorage (`bawatpieza.tour.*`), so the tour only
  *   auto-launches the very first time it is seen and can be replayed forever

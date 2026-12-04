@@ -37,6 +37,7 @@ import {
 import { supabase } from "../../lib/supabase";
 import { apiFetch } from "../../lib/api";
 import { notifyDeviceAccessChanged } from "../../components/device-status-banner";
+import { notifyDashboardSceneConfigurationChanged } from "../../components/home-dashboard/dashboard-scene-config";
 import { fonts, useTheme } from "../../theme";
 
 const MAX_BULBS_PER_ROOM = 1;
@@ -91,28 +92,36 @@ export default function DeviceSetupScreen() {
   const [saving, setSaving] = useState(false);
   const [setupComplete, setSetupComplete] = useState(false);
   const [activeHubId, setActiveHubId] = useState<string>("");
+  const [navigationError, setNavigationError] = useState("");
+  const [navigatingAfterSetup, setNavigatingAfterSetup] = useState(false);
 
-  useEffect(() => {
-    if (!setupComplete) return;
-    const redirectTimer = setTimeout(() => {
-      void (async () => {
-        try {
-          if (user?.id) {
-            await AsyncStorage.removeItem(deviceSetupRequiredKey(user.id));
-          }
-          if (returnTo === "heatmap") {
-            router.back();
-            return;
-          }
-          router.replace("/pages/system-allocation?autoMeasure=true");
-        } catch (redirectError) {
-          console.error("[device-setup] Redirect error:", redirectError);
-          setError("Setup was saved, but the dashboard could not be opened.");
-        }
-      })();
-    }, 2000);
-    return () => clearTimeout(redirectTimer);
-  }, [router, returnTo, setupComplete, user]);
+  const continueAfterSetup = async (
+    destination: "allocation" | "dashboard" | "heatmap",
+  ) => {
+    if (navigatingAfterSetup) return;
+    setNavigatingAfterSetup(true);
+    setNavigationError("");
+    try {
+      if (user?.id) {
+        await AsyncStorage.removeItem(deviceSetupRequiredKey(user.id));
+      }
+      if (destination === "heatmap") {
+        router.back();
+      } else if (destination === "allocation") {
+        router.replace({
+          pathname: "/pages/power-management",
+          params: { tab: "allocation", allocationIntro: "true" },
+        });
+      } else {
+        router.replace("/home");
+      }
+    } catch (navigationErr) {
+      console.error("[device-setup] Post-setup navigation failed:", navigationErr);
+      setNavigationError("Setup was saved, but the selected screen could not be opened.");
+    } finally {
+      setNavigatingAfterSetup(false);
+    }
+  };
 
   useEffect(() => {
     void loadLocalHardwareConfiguration();
@@ -340,6 +349,7 @@ export default function DeviceSetupScreen() {
             {
               name: ch.room.name.trim(),
               bulbs: ch.room.bulbs,
+              place_type: specOf(ch.room).kind,
               site: specOf(ch.room),
             },
           ],
@@ -407,6 +417,7 @@ export default function DeviceSetupScreen() {
       ]);
 
       console.log("[device-setup] Setup completed successfully!");
+      notifyDashboardSceneConfigurationChanged();
       notifyDeviceAccessChanged(true);
       setSetupComplete(true);
     } catch (err: any) {
@@ -754,7 +765,14 @@ export default function DeviceSetupScreen() {
         )}
       </ScreenShell>
 
-      <Modal visible={setupComplete} transparent animationType="fade">
+      <Modal
+        visible={setupComplete}
+        transparent
+        animationType="fade"
+        onRequestClose={() => {
+          void continueAfterSetup(returnTo === "heatmap" ? "heatmap" : "dashboard");
+        }}
+      >
         <View style={styles.successOverlay}>
           <View
             style={[
@@ -772,11 +790,69 @@ export default function DeviceSetupScreen() {
               Setup Complete
             </Text>
             <Text style={[styles.successCopy, { color: c.muted }]}>
-              F1 hub pairing and hardware configuration saved successfully.
               {returnTo === "heatmap"
-                ? " Returning to Heatmap..."
-                : " Redirecting to your dashboard..."}
+                ? "Your F1 hub and hardware configuration are saved. Return to Heatmap when you are ready."
+                : "Your F1 hub pairing and room configuration are saved. Choose whether to set up an allocation or go straight to the dashboard. Allocation setup lets you choose System Allocation or Schedule Allocation."}
             </Text>
+            {navigationError ? (
+              <Text style={styles.navigationError}>{navigationError}</Text>
+            ) : null}
+            <View style={styles.successActions}>
+              {returnTo === "heatmap" ? (
+                <Pressable
+                  onPress={() => void continueAfterSetup("heatmap")}
+                  disabled={navigatingAfterSetup}
+                  style={[
+                    styles.successPrimaryButton,
+                    navigatingAfterSetup && { opacity: 0.65 },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Return to Heatmap"
+                >
+                  {navigatingAfterSetup ? (
+                    <ActivityIndicator color="#FFFFFF" />
+                  ) : (
+                    <Ionicons name="arrow-back" size={scale(16)} color="#FFFFFF" />
+                  )}
+                  <Text style={styles.successPrimaryText}>Return to Heatmap</Text>
+                </Pressable>
+              ) : (
+                <>
+                  <Pressable
+                    onPress={() => void continueAfterSetup("allocation")}
+                    disabled={navigatingAfterSetup}
+                    style={[
+                      styles.successPrimaryButton,
+                      navigatingAfterSetup && { opacity: 0.65 },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Set up allocation"
+                  >
+                    {navigatingAfterSetup ? (
+                      <ActivityIndicator color="#FFFFFF" />
+                    ) : (
+                      <Ionicons name="options-outline" size={scale(16)} color="#FFFFFF" />
+                    )}
+                    <Text style={styles.successPrimaryText}>Set up Allocation</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void continueAfterSetup("dashboard")}
+                    disabled={navigatingAfterSetup}
+                    style={[
+                      styles.successSecondaryButton,
+                      { borderColor: c.line },
+                      navigatingAfterSetup && { opacity: 0.65 },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Go to Dashboard"
+                  >
+                    <Text style={[styles.successSecondaryText, { color: c.text }]}>
+                      Go to Dashboard
+                    </Text>
+                  </Pressable>
+                </>
+              )}
+            </View>
           </View>
         </View>
       </Modal>
@@ -1004,6 +1080,46 @@ const styles = StyleSheet.create({
     fontSize: scale(11),
     fontFamily: fonts.medium,
     lineHeight: scale(17),
+    textAlign: "center",
+    marginTop: scale(8),
+  },
+  successActions: {
+    alignSelf: "stretch",
+    gap: scale(9),
+    marginTop: scale(18),
+  },
+  successPrimaryButton: {
+    minHeight: scale(46),
+    borderRadius: scale(14),
+    backgroundColor: "#F97316",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: scale(8),
+    paddingHorizontal: scale(14),
+  },
+  successPrimaryText: {
+    color: "#FFFFFF",
+    fontSize: scale(11),
+    fontFamily: fonts.extrabold,
+  },
+  successSecondaryButton: {
+    minHeight: scale(44),
+    borderRadius: scale(14),
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: scale(14),
+  },
+  successSecondaryText: {
+    fontSize: scale(11),
+    fontFamily: fonts.extrabold,
+  },
+  navigationError: {
+    color: "#DC2626",
+    fontSize: scale(10),
+    fontFamily: fonts.semibold,
+    lineHeight: scale(15),
     textAlign: "center",
     marginTop: scale(8),
   },

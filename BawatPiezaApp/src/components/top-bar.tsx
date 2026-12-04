@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Alert, DeviceEventEmitter, Image, Modal, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { DeviceEventEmitter, Image, Modal, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { AppText as Text } from './app-text';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
+import { useUiAlert } from './ui-alert';
 
 import { supabase } from '../lib/supabase';
 import { apiFetch } from '../lib/api';
@@ -16,6 +17,10 @@ import {
   type InviteResponseAction,
   type InviteResponseStage,
 } from './invite-response-modal';
+import {
+  decideSystemAllocationAccessRequest,
+  type AllocationType,
+} from '../features/system-allocation/allocation-api';
 import { useTheme } from '../theme';
 import { scale } from './glass-ui';
 
@@ -31,6 +36,7 @@ type FeedItem = {
   tone: NotificationTone;
   /** Raw API type (e.g. `share_invite`) — drives inline action buttons. */
   kind?: string;
+  payload?: Record<string, unknown> | null;
   /** `notifications.reference_id` — for invites this is the `share_invites` id. */
   refId?: string | null;
   read?: boolean;
@@ -45,16 +51,38 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
       return { icon: 'people-outline', tone: 'success' };
     case 'share_declined':
       return { icon: 'close-circle-outline', tone: 'warning' };
+    case 'device_access_changed':
+      return { icon: 'link-outline', tone: 'warning' };
+    case 'system_allocation_access_revoked':
+    case 'schedule_allocation_access_revoked':
+      return { icon: 'people-outline', tone: 'warning' };
     case 'battery_full':
       return { icon: 'battery-full-outline', tone: 'success' };
     case 'battery_usable':
       return { icon: 'battery-half-outline', tone: 'success' };
     case 'battery_low':
       return { icon: 'battery-dead-outline', tone: 'warning' };
+    case 'hub_offline':
+      return { icon: 'cloud-offline-outline', tone: 'danger' };
+    case 'hub_online':
+      return { icon: 'cloud-done-outline', tone: 'success' };
     case 'power_mode_changed':
       return { icon: 'flash-outline', tone: 'notice' };
+    case 'system_allocation_battery_insufficient':
+      return { icon: 'battery-dead-outline', tone: 'warning' };
+    case 'system_allocation_started':
+      return { icon: 'time-outline', tone: 'notice' };
     case 'system_allocation_ended':
       return { icon: 'checkmark-circle-outline', tone: 'success' };
+    case 'schedule_allocation_started':
+      return { icon: 'play-circle-outline', tone: 'success' };
+    case 'schedule_allocation_ended':
+      return { icon: 'checkmark-circle-outline', tone: 'success' };
+    case 'schedule_allocation_changed':
+      return { icon: 'calendar-outline', tone: 'notice' };
+    case 'system_allocation_access_request':
+    case 'schedule_allocation_access_request':
+      return { icon: 'people-outline', tone: 'notice' };
     case 'smoke_detected':
       return { icon: 'warning-outline', tone: 'danger' };
     case 'short_circuit_detected':
@@ -62,6 +90,13 @@ function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone
     default:
       return { icon: 'notifications-outline', tone: 'notice' };
   }
+}
+
+function isAllocationAccessRequestKind(kind: string | undefined): boolean {
+  return (
+    kind === 'system_allocation_access_request' ||
+    kind === 'schedule_allocation_access_request'
+  );
 }
 
 /** "3 min ago" / "Yesterday" style label for a notification timestamp. */
@@ -128,6 +163,7 @@ function greeting(): string {
 
 export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTitleChevron = false, lightContent = false, glass = false }: TopBarProps) {
   const router = useRouter();
+  const showUiAlert = useUiAlert();
   const { colors: c, fonts: f, mode } = useTheme();
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();
 
@@ -147,6 +183,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
   const notificationLoadVersion = useRef(0);
   // Invite id currently being accepted/declined from inside the bell panel.
   const [respondingId, setRespondingId] = useState<string | null>(null);
+  const [allocationRequestActionId, setAllocationRequestActionId] = useState<string | null>(null);
   const [inviteDialog, setInviteDialog] = useState<{
     item: FeedItem;
     action: InviteResponseAction;
@@ -207,7 +244,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
       });
     } catch (error) {
       console.error('Could not mark notifications as read when opening the bell.', error);
-      Alert.alert('Could not mark notifications read', 'Please check your connection and try again.');
+      showUiAlert('Could not mark notifications read', 'Please check your connection and try again.');
     }
   }
 
@@ -222,6 +259,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
         });
       });
       setNotificationsOpen(true);
+      void loadNotifications();
       void markNotificationsReadOnOpen();
       return;
     }
@@ -280,6 +318,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
             detail: n.body ?? '',
             time: timeAgo(n.created_at),
             kind: n.type,
+            payload: n.payload,
             refId: n.reference_id,
             read: n.read_at !== null,
           };
@@ -319,6 +358,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
             detail: n.body ?? '',
             time: timeAgo(n.created_at),
             kind: n.type,
+            payload: n.payload,
             refId: n.reference_id,
             read: n.read_at !== null,
           };
@@ -354,6 +394,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
           detail: n.body ?? '',
           time: timeAgo(n.created_at),
           kind: n.type,
+          payload: n.payload,
           refId: n.reference_id,
           read: n.read_at !== null,
         };
@@ -385,6 +426,7 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
               detail: n.body ?? '',
               time: timeAgo(n.created_at),
               kind: n.type,
+              payload: n.payload,
               refId: n.reference_id,
               read: n.read_at !== null,
             };
@@ -521,6 +563,60 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
 
   const confirmInviteResponse = (item: FeedItem, action: 'accept' | 'decline'): void => {
     setInviteDialog({ item, action, stage: 'confirm' });
+  };
+
+  const reviewAllocationAccessRequest = async (
+    item: FeedItem,
+    decision: 'approve' | 'reject',
+  ): Promise<void> => {
+    const requestId = item.refId;
+    const hubId = item.payload?.hubId;
+    const allocationType: AllocationType =
+      item.kind === 'schedule_allocation_access_request' ||
+      item.payload?.allocationType === 'schedule'
+        ? 'schedule'
+        : 'system';
+    const featureName =
+      allocationType === 'system' ? 'System Allocation' : 'Schedule Allocation';
+    if (!requestId || typeof hubId !== 'string') {
+      showUiAlert('Invalid request', 'This allocation access request is missing its hub details.');
+      return;
+    }
+    if (allocationRequestActionId) return;
+    setAllocationRequestActionId(requestId);
+    try {
+      await decideSystemAllocationAccessRequest(
+        hubId,
+        requestId,
+        decision,
+        allocationType,
+      );
+      const requesterName =
+        typeof item.payload?.requesterName === 'string'
+          ? item.payload.requesterName
+          : 'The shared user';
+      showUiAlert(
+        decision === 'approve' ? 'Access approved' : 'Request declined',
+        decision === 'approve'
+          ? `${requesterName} can now manage ${featureName}.`
+          : `You declined ${requesterName}'s ${featureName} access request.`,
+      );
+      const { data: authData } = await supabase.auth.getSession();
+      const userId = authData.session?.user?.id;
+      if (userId) {
+        notificationSnapshots.delete(userId);
+        notificationAttempts.delete(userId);
+      }
+      DeviceEventEmitter.emit('bawatpieza:refresh-notifications');
+      await loadNotifications();
+    } catch (error) {
+      showUiAlert(
+        'Could not update access request',
+        error instanceof Error ? error.message : 'Please check your connection and try again.',
+      );
+    } finally {
+      setAllocationRequestActionId(null);
+    }
   };
 
   useEffect(() => {
@@ -806,6 +902,13 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
                 }[notification.tone];
                 const isInvite = notification.kind === 'share_invite' && !!notification.refId;
                 const busy = isInvite && respondingId === notification.refId;
+                const isAllocationRequest =
+                  isAllocationAccessRequestKind(notification.kind) &&
+                  !!notification.refId &&
+                  notification.payload?.status !== 'approved' &&
+                  notification.payload?.status !== 'rejected';
+                const allocationBusy =
+                  isAllocationRequest && allocationRequestActionId === notification.refId;
                 return (
                   <View
                     key={notification.id ?? notification.title}
@@ -855,6 +958,43 @@ export function TopBar({ gutter = 18, title, subtitle, showBack = false, showTit
                           >
                             <Text style={[styles.inviteDeclineText, { color: c.danger }]}>
                               {busy ? 'Working...' : 'Decline'}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ) : null}
+                      {isAllocationRequest ? (
+                        <View style={styles.inviteActions}>
+                          <Pressable
+                            disabled={allocationRequestActionId !== null}
+                            onPress={() => void reviewAllocationAccessRequest(notification, 'approve')}
+                            style={({ pressed }) => [
+                              styles.inviteBtn,
+                              styles.inviteAccept,
+                              pressed && { opacity: 0.75 },
+                              allocationRequestActionId !== null && { opacity: 0.6 },
+                            ]}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Approve allocation access: ${notification.title}`}
+                          >
+                            <Text style={styles.inviteAcceptText}>
+                              {allocationBusy ? 'Approving...' : 'Approve'}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            disabled={allocationRequestActionId !== null}
+                            onPress={() => void reviewAllocationAccessRequest(notification, 'reject')}
+                            style={({ pressed }) => [
+                              styles.inviteBtn,
+                              styles.inviteDecline,
+                              { borderColor: c.line },
+                              pressed && { opacity: 0.75 },
+                              allocationRequestActionId !== null && { opacity: 0.6 },
+                            ]}
+                            accessibilityRole="button"
+                            accessibilityLabel={`Reject allocation access: ${notification.title}`}
+                          >
+                            <Text style={[styles.inviteDeclineText, { color: c.danger }]}>
+                              {allocationBusy ? 'Working...' : 'Reject'}
                             </Text>
                           </Pressable>
                         </View>

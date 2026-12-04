@@ -26,6 +26,34 @@ export const DEFAULT_NOTIFICATION_SOUND_PREFERENCES: NotificationSoundPreference
   emergency: "emergency",
   default: "default_tone",
 };
+export type SchedulePowerUnavailableAlert = {
+  title: string;
+  body: string;
+};
+export type SystemAllocationBatteryInsufficientAlert = {
+  title: string;
+  body: string;
+};
+export type SystemAllocationEndedAlert = {
+  title: string;
+  body: string;
+};
+export type ScheduleAllocationStartedAlert = {
+  title: string;
+  body: string;
+};
+export type ScheduleAllocationEndedAlert = {
+  title: string;
+  body: string;
+};
+export type SystemAllocationStartedAlert = {
+  title: string;
+  body: string;
+};
+export type ScheduledSystemAllocationStartNotification = {
+  eventKey: string;
+  notificationId: string | null;
+};
 
 export const NOTIFICATION_SOUND_OPTIONS: Record<
   keyof NotificationSoundPreferences,
@@ -49,7 +77,6 @@ export const NOTIFICATION_SOUND_OPTIONS: Record<
     { id: "confirmation_tone", label: "Confirmation tone", description: "confirmation_tone.wav" },
     { id: "correct_tone", label: "Correct tone", description: "correct_tone.wav" },
     { id: "default_tone", label: "Default tone", description: "default.wav" },
-    { id: "emergency", label: "Emergency tone", description: "emergency.wav" },
     { id: "option_preference_tone", label: "Option preference", description: "Option_Preference.wav" },
     { id: "wrong_answer_fail", label: "Wrong answer fail", description: "wrong answer fail.wav" },
   ],
@@ -89,6 +116,51 @@ const persistedSafetyEvents = new Set<string>();
 const notifiedPowerModeEvents = new Set<string>();
 const notifiedAllocationEndEvents = new Set<string>();
 const locallyScheduledAllocationEndEvents = new Set<string>();
+const shownSchedulePowerAlertEvents = new Set<string>();
+const schedulePowerAlertListeners = new Set<
+  (alert: SchedulePowerUnavailableAlert) => void
+>();
+let pendingSchedulePowerAlert: SchedulePowerUnavailableAlert | null = null;
+const shownSystemAllocationBatteryInsufficientEvents = new Set<string>();
+const systemAllocationBatteryInsufficientAlertListeners = new Set<
+  (alert: SystemAllocationBatteryInsufficientAlert) => void
+>();
+let pendingSystemAllocationBatteryInsufficientAlert: SystemAllocationBatteryInsufficientAlert | null =
+  null;
+const shownSystemAllocationEndedEvents = new Set<string>();
+const systemAllocationEndedAlertListeners = new Set<
+  (alert: SystemAllocationEndedAlert) => void
+>();
+let pendingSystemAllocationEndedAlert: SystemAllocationEndedAlert | null = null;
+const shownScheduleAllocationStartedEvents = new Set<string>();
+const scheduleAllocationStartedAlertListeners = new Set<
+  (alert: ScheduleAllocationStartedAlert) => void
+>();
+let pendingScheduleAllocationStartedAlert: ScheduleAllocationStartedAlert | null =
+  null;
+const shownScheduleAllocationEndedEvents = new Set<string>();
+const scheduleAllocationEndedAlertListeners = new Set<
+  (alert: ScheduleAllocationEndedAlert) => void
+>();
+let pendingScheduleAllocationEndedAlert: ScheduleAllocationEndedAlert | null =
+  null;
+const shownSystemAllocationStartedEvents = new Set<string>();
+const systemAllocationStartedAlertListeners = new Set<
+  (alert: SystemAllocationStartedAlert) => void
+>();
+let pendingSystemAllocationStartedAlert: SystemAllocationStartedAlert | null =
+  null;
+const pendingSystemAllocationStartNotifications = new Map<
+  string,
+  {
+    hubId: string;
+    eventId: string;
+    roomNames: string;
+    scheduledAtMs: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  }
+>();
+const MAX_SYSTEM_ALLOCATION_START_TIMEOUT_MS = 2_147_000_000;
 
 function soundFile(sound: NotificationSoundId): string | undefined {
   if (sound === "system") return undefined;
@@ -126,7 +198,10 @@ export async function fetchNotificationSoundPreferences(
   ) {
     throw new Error("Backend returned unsupported notification sound preferences");
   }
-  return { emergency, default: defaultSound };
+  return {
+    emergency,
+    default: defaultSound === "emergency" ? "default_tone" : defaultSound,
+  };
 }
 
 export async function saveNotificationSoundPreferences(
@@ -199,6 +274,780 @@ function signalNotificationFeedRefresh(): void {
     feedRefreshTimeout = null;
     DeviceEventEmitter.emit("bawatpieza:refresh-notifications");
   }, 1_000);
+}
+
+export function subscribeToSchedulePowerUnavailableAlert(
+  listener: (alert: SchedulePowerUnavailableAlert) => void,
+): () => void {
+  schedulePowerAlertListeners.add(listener);
+  if (pendingSchedulePowerAlert) {
+    listener(pendingSchedulePowerAlert);
+    pendingSchedulePowerAlert = null;
+  }
+  return () => {
+    schedulePowerAlertListeners.delete(listener);
+  };
+}
+
+function signalSchedulePowerUnavailableAlert(
+  notification: import("expo-notifications").Notification,
+): void {
+  const content = notification.request.content;
+  if (content.data?.type !== "schedule_power_unavailable") return;
+  const eventId =
+    typeof content.data.eventId === "string" ? content.data.eventId : null;
+  signalSchedulePowerUnavailableAlertContent(
+    content.title ?? "Schedule Allocation has no available power",
+    content.body ??
+      "Grid power is unavailable and the battery is at or below its safe reserve. Scheduled rooms will stay off until safe power is available.",
+    eventId,
+  );
+}
+
+function signalSchedulePowerUnavailableAlertContent(
+  title: string,
+  body: string,
+  eventId: string | null,
+): void {
+  if (eventId && shownSchedulePowerAlertEvents.has(eventId)) return;
+  if (eventId) {
+    shownSchedulePowerAlertEvents.add(eventId);
+    if (shownSchedulePowerAlertEvents.size > 100) {
+      const oldest = shownSchedulePowerAlertEvents.values().next().value;
+      if (oldest) shownSchedulePowerAlertEvents.delete(oldest);
+    }
+  }
+  const alert: SchedulePowerUnavailableAlert = {
+    title,
+    body,
+  };
+  if (schedulePowerAlertListeners.size === 0) {
+    pendingSchedulePowerAlert = alert;
+    return;
+  }
+  schedulePowerAlertListeners.forEach((listener) => listener(alert));
+}
+
+export function subscribeToSystemAllocationBatteryInsufficientAlert(
+  listener: (alert: SystemAllocationBatteryInsufficientAlert) => void,
+): () => void {
+  systemAllocationBatteryInsufficientAlertListeners.add(listener);
+  if (pendingSystemAllocationBatteryInsufficientAlert) {
+    listener(pendingSystemAllocationBatteryInsufficientAlert);
+    pendingSystemAllocationBatteryInsufficientAlert = null;
+  }
+  return () => {
+    systemAllocationBatteryInsufficientAlertListeners.delete(listener);
+  };
+}
+
+function signalSystemAllocationBatteryInsufficientAlertContent(
+  hubId: string,
+  eventId: string,
+  alert: SystemAllocationBatteryInsufficientAlert,
+): void {
+  const eventKey = `${hubId}:${eventId}`;
+  if (shownSystemAllocationBatteryInsufficientEvents.has(eventKey)) return;
+  shownSystemAllocationBatteryInsufficientEvents.add(eventKey);
+  if (shownSystemAllocationBatteryInsufficientEvents.size > 100) {
+    const oldest =
+      shownSystemAllocationBatteryInsufficientEvents.values().next().value;
+    if (oldest) shownSystemAllocationBatteryInsufficientEvents.delete(oldest);
+  }
+
+  if (systemAllocationBatteryInsufficientAlertListeners.size === 0) {
+    pendingSystemAllocationBatteryInsufficientAlert = alert;
+    return;
+  }
+  systemAllocationBatteryInsufficientAlertListeners.forEach((listener) =>
+    listener(alert),
+  );
+}
+
+function signalSystemAllocationBatteryInsufficientAlert(
+  notification: import("expo-notifications").Notification,
+): void {
+  const content = notification.request.content;
+  if (content.data?.type !== "system_allocation_battery_insufficient") return;
+  const hubId =
+    typeof content.data.hubId === "string" ? content.data.hubId : null;
+  const eventId =
+    typeof content.data.eventId === "string" ? content.data.eventId : null;
+  if (!hubId || !eventId) {
+    console.warn(
+      "[push-notifications] Insufficient-battery alert is missing its hub or event ID.",
+    );
+    return;
+  }
+  signalSystemAllocationBatteryInsufficientAlertContent(hubId, eventId, {
+    title: content.title ?? "System Allocation runtime requirement not met",
+    body:
+      content.body ??
+      "The battery does not meet the calculated runtime requirement. The affected rooms were not started, and the hub's existing grid failover behavior is unchanged.",
+  });
+}
+
+export async function notifySystemAllocationBatteryInsufficientLocally(
+  hubId: string,
+  eventId: string,
+  batteryPercent: number | null,
+  roomNames: string[],
+  reason: string,
+): Promise<void> {
+  const affectedRooms = roomNames.map((name) => name.trim()).filter(Boolean);
+  if (
+    !hubId.trim() ||
+    !eventId.trim() ||
+    (batteryPercent !== null &&
+      (!Number.isFinite(batteryPercent) ||
+        batteryPercent < 0 ||
+        batteryPercent > 100)) ||
+    affectedRooms.length === 0 ||
+    !reason.trim()
+  ) {
+    throw new Error(
+      "Insufficient-battery alert requires valid hub, event, room, and reason data, with an optional valid battery percentage.",
+    );
+  }
+
+  const title = "System Allocation runtime requirement not met";
+  const batterySummary =
+    batteryPercent === null
+      ? "Battery percentage is unavailable."
+      : `Battery is at ${batteryPercent.toFixed(1)}%.`;
+  const body = [
+    batterySummary,
+    reason,
+    `Affected rooms: ${affectedRooms.join(", ")}.`,
+    "They were not started.",
+    "The hub's existing grid failover behavior is unchanged.",
+    "Recharge or recalculate the runtime plan before retrying.",
+  ].join(" ");
+  signalSystemAllocationBatteryInsufficientAlertContent(hubId, eventId, {
+    title,
+    body,
+  });
+
+  const localId = `local:system_allocation_battery_insufficient:${encodeURIComponent(hubId)}:${encodeURIComponent(eventId)}`;
+  try {
+    const { data: sessionData, error: sessionError } =
+      await supabase.auth.getSession();
+    if (sessionError) throw sessionError;
+    const userId = sessionData.session?.user.id;
+    if (userId) {
+      await saveLocalNotification(userId, {
+        id: localId,
+        type: "system_allocation_battery_insufficient",
+        title,
+        body,
+        payload: {
+          type: "system_allocation_battery_insufficient",
+          source: "allocation_local",
+          eventId,
+          hubId,
+          batteryPercent,
+          roomNames: affectedRooms,
+        },
+        reference_id: null,
+        read_at: null,
+        created_at: new Date().toISOString(),
+      });
+      signalNotificationFeedRefresh();
+    } else {
+      console.warn(
+        `[push-notifications] Cannot save insufficient-battery alert while signed out (hub=${hubId}).`,
+      );
+    }
+  } catch (error) {
+    console.error(
+      `[push-notifications] Failed to save insufficient-battery alert (hub=${hubId}, event_id=${eventId}).`,
+      error,
+    );
+  }
+
+  const notifications = Notifications;
+  if (!notifications) {
+    console.warn(
+      "[push-notifications] Native notifications are unavailable for the insufficient-battery alert.",
+    );
+    return;
+  }
+  try {
+    const currentPermission = await notifications.getPermissionsAsync();
+    const permission =
+      currentPermission.granted || currentPermission.status === "granted"
+        ? currentPermission
+        : await notifications.requestPermissionsAsync();
+    if (!permission.granted && permission.status !== "granted") {
+      console.warn(
+        "[push-notifications] Notification permission is disabled for the insufficient-battery alert.",
+      );
+      return;
+    }
+
+    await configureNotificationChannels();
+    const defaultSound = effectiveSound(soundPreferences.default);
+    const defaultSoundFile = soundFile(defaultSound);
+    await notifications.scheduleNotificationAsync({
+      content: {
+        title,
+        body,
+        sound: defaultSoundFile ?? "default",
+        priority: notifications.AndroidNotificationPriority.MAX,
+        data: {
+          type: "system_allocation_battery_insufficient",
+          source: "allocation_local",
+          eventId,
+          hubId,
+          batteryPercent,
+          roomNames: affectedRooms,
+          title,
+          body,
+        },
+        ...(Platform.OS === "android"
+          ? { channelId: `default-notification-v2-${defaultSound}` }
+          : {}),
+      },
+      trigger: null,
+    });
+  } catch (error) {
+    console.error(
+      "[push-notifications] Failed to show insufficient-battery heads-up notification.",
+      error,
+    );
+  }
+}
+
+export function subscribeToSystemAllocationEndedAlert(
+  listener: (alert: SystemAllocationEndedAlert) => void,
+): () => void {
+  systemAllocationEndedAlertListeners.add(listener);
+  if (pendingSystemAllocationEndedAlert) {
+    listener(pendingSystemAllocationEndedAlert);
+    pendingSystemAllocationEndedAlert = null;
+  }
+  return () => {
+    systemAllocationEndedAlertListeners.delete(listener);
+  };
+}
+
+function signalSystemAllocationEndedAlertContent(
+  title: string,
+  body: string,
+  hubId: string,
+  eventId: string,
+  reason: "runtime_complete" | "force_stop",
+): void {
+  const eventKey = `${hubId}:${eventId}`;
+  if (shownSystemAllocationEndedEvents.has(eventKey)) return;
+  shownSystemAllocationEndedEvents.add(eventKey);
+  if (shownSystemAllocationEndedEvents.size > 100) {
+    const oldest = shownSystemAllocationEndedEvents.values().next().value;
+    if (oldest) shownSystemAllocationEndedEvents.delete(oldest);
+  }
+
+  const alert = { title, body };
+  if (systemAllocationEndedAlertListeners.size === 0) {
+    pendingSystemAllocationEndedAlert = alert;
+    return;
+  }
+  systemAllocationEndedAlertListeners.forEach((listener) => listener(alert));
+}
+
+function signalSystemAllocationEndedAlert(
+  notification: import("expo-notifications").Notification,
+): void {
+  const content = notification.request.content;
+  if (content.data?.type !== "system_allocation_ended") return;
+  if (
+    typeof content.data.hubId !== "string" ||
+    typeof content.data.eventId !== "string" ||
+    (content.data.reason !== "runtime_complete" &&
+      content.data.reason !== "force_stop")
+  ) {
+    return;
+  }
+  signalSystemAllocationEndedAlertContent(
+    content.title ?? "System Allocation complete",
+    content.body ??
+      "The calculated System Allocation runtime is complete. All scheduled room relays are confirmed off.",
+    content.data.hubId,
+    content.data.eventId,
+    content.data.reason,
+  );
+}
+
+export function subscribeToScheduleAllocationStartedAlert(
+  listener: (alert: ScheduleAllocationStartedAlert) => void,
+): () => void {
+  scheduleAllocationStartedAlertListeners.add(listener);
+  if (pendingScheduleAllocationStartedAlert) {
+    listener(pendingScheduleAllocationStartedAlert);
+    pendingScheduleAllocationStartedAlert = null;
+  }
+  return () => {
+    scheduleAllocationStartedAlertListeners.delete(listener);
+  };
+}
+
+function signalScheduleAllocationStartedAlert(
+  notification: import("expo-notifications").Notification,
+): void {
+  const content = notification.request.content;
+  if (content.data?.type !== "schedule_allocation_started") return;
+  const hubId =
+    typeof content.data.hubId === "string" ? content.data.hubId : null;
+  const eventId =
+    typeof content.data.eventId === "string" ? content.data.eventId : null;
+  if (!hubId || !eventId) {
+    console.warn(
+      "[push-notifications] schedule-start push is missing its hub or event ID",
+    );
+    return;
+  }
+
+  const eventKey = `${hubId}:${eventId}`;
+  if (shownScheduleAllocationStartedEvents.has(eventKey)) return;
+  shownScheduleAllocationStartedEvents.add(eventKey);
+  if (shownScheduleAllocationStartedEvents.size > 100) {
+    const oldest = shownScheduleAllocationStartedEvents.values().next().value;
+    if (oldest) shownScheduleAllocationStartedEvents.delete(oldest);
+  }
+
+  const alert: ScheduleAllocationStartedAlert = {
+    title:
+      content.title ?? "Schedule Allocation started",
+    body:
+      content.body ??
+      "The scheduled rooms are now receiving power.",
+  };
+  if (scheduleAllocationStartedAlertListeners.size === 0) {
+    pendingScheduleAllocationStartedAlert = alert;
+    return;
+  }
+  scheduleAllocationStartedAlertListeners.forEach((listener) => listener(alert));
+}
+
+export function subscribeToScheduleAllocationEndedAlert(
+  listener: (alert: ScheduleAllocationEndedAlert) => void,
+): () => void {
+  scheduleAllocationEndedAlertListeners.add(listener);
+  if (pendingScheduleAllocationEndedAlert) {
+    listener(pendingScheduleAllocationEndedAlert);
+    pendingScheduleAllocationEndedAlert = null;
+  }
+  return () => {
+    scheduleAllocationEndedAlertListeners.delete(listener);
+  };
+}
+
+function signalScheduleAllocationEndedAlert(
+  notification: import("expo-notifications").Notification,
+): void {
+  const content = notification.request.content;
+  if (content.data?.type !== "schedule_allocation_ended") return;
+  const hubId =
+    typeof content.data.hubId === "string" ? content.data.hubId : null;
+  const eventId =
+    typeof content.data.eventId === "string" ? content.data.eventId : null;
+  if (!hubId || !eventId) {
+    console.warn(
+      "[push-notifications] schedule-end push is missing its hub or event ID",
+    );
+    return;
+  }
+
+  const eventKey = `${hubId}:${eventId}`;
+  if (shownScheduleAllocationEndedEvents.has(eventKey)) return;
+  shownScheduleAllocationEndedEvents.add(eventKey);
+  if (shownScheduleAllocationEndedEvents.size > 100) {
+    const oldest = shownScheduleAllocationEndedEvents.values().next().value;
+    if (oldest) shownScheduleAllocationEndedEvents.delete(oldest);
+  }
+
+  const alert: ScheduleAllocationEndedAlert = {
+    title: content.title ?? "Schedule Allocation complete",
+    body:
+      content.body ??
+      "The scheduled run has ended. The hub confirmed the scheduled room relays are off.",
+  };
+  if (scheduleAllocationEndedAlertListeners.size === 0) {
+    pendingScheduleAllocationEndedAlert = alert;
+    return;
+  }
+  scheduleAllocationEndedAlertListeners.forEach((listener) => listener(alert));
+}
+
+function systemAllocationStartMessage(
+  roomNames: string,
+  scheduledAtMs: number,
+): SystemAllocationStartedAlert {
+  const startTime = new Date(scheduledAtMs).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+  return {
+    title: "System Allocation is starting",
+    body: `The scheduled start time for ${roomNames} has arrived (${startTime}). The app is preparing the room relays; starting requires battery above the 20% reserve and hub confirmation.`,
+  };
+}
+
+async function persistSystemAllocationStartedNotification(
+  hubId: string,
+  eventId: string,
+  alert: SystemAllocationStartedAlert,
+): Promise<void> {
+  const { data: sessionData, error: sessionError } =
+    await supabase.auth.getSession();
+  if (sessionError) throw sessionError;
+  const userId = sessionData.session?.user.id;
+  if (!userId) return;
+
+  await saveLocalNotification(userId, {
+    id: `local:system_allocation_started:${encodeURIComponent(hubId)}:${encodeURIComponent(eventId)}`,
+    type: "system_allocation_started",
+    title: alert.title,
+    body: alert.body,
+    payload: {
+      type: "system_allocation_started",
+      source: "allocation_local",
+      eventId,
+      hubId,
+    },
+    reference_id: null,
+    read_at: null,
+    created_at: new Date().toISOString(),
+  });
+  signalNotificationFeedRefresh();
+}
+
+function publishSystemAllocationStartedAlert(
+  hubId: string,
+  eventId: string,
+  alert: SystemAllocationStartedAlert,
+): void {
+  const eventKey = `${hubId}:${eventId}`;
+  if (shownSystemAllocationStartedEvents.has(eventKey)) return;
+  shownSystemAllocationStartedEvents.add(eventKey);
+  if (shownSystemAllocationStartedEvents.size > 100) {
+    const oldest = shownSystemAllocationStartedEvents.values().next().value;
+    if (oldest) shownSystemAllocationStartedEvents.delete(oldest);
+  }
+
+  if (systemAllocationStartedAlertListeners.size === 0) {
+    pendingSystemAllocationStartedAlert = alert;
+  } else {
+    systemAllocationStartedAlertListeners.forEach((listener) => listener(alert));
+  }
+
+  void persistSystemAllocationStartedNotification(hubId, eventId, alert).catch(
+    (error) => {
+      console.error(
+        "[push-notifications] Failed to save the System Allocation start notification",
+        error,
+      );
+    },
+  );
+}
+
+function clearPendingSystemAllocationStartAlert(eventKey: string): void {
+  const pending = pendingSystemAllocationStartNotifications.get(eventKey);
+  if (pending?.timer) clearTimeout(pending.timer);
+  pendingSystemAllocationStartNotifications.delete(eventKey);
+}
+
+function armPendingSystemAllocationStartAlert(eventKey: string): void {
+  const pending = pendingSystemAllocationStartNotifications.get(eventKey);
+  if (!pending) return;
+
+  const delay = Math.max(0, pending.scheduledAtMs - Date.now());
+  pending.timer = setTimeout(() => {
+    pending.timer = null;
+    if (pending.scheduledAtMs > Date.now()) {
+      armPendingSystemAllocationStartAlert(eventKey);
+      return;
+    }
+    pendingSystemAllocationStartNotifications.delete(eventKey);
+    notifySystemAllocationStartingLocally(
+      pending.hubId,
+      pending.eventId,
+      pending.roomNames,
+      pending.scheduledAtMs,
+    );
+  }, Math.min(delay, MAX_SYSTEM_ALLOCATION_START_TIMEOUT_MS));
+}
+
+function dispatchDueSystemAllocationStartAlerts(): void {
+  const now = Date.now();
+  for (const [eventKey, pending] of pendingSystemAllocationStartNotifications) {
+    if (pending.scheduledAtMs > now) continue;
+    clearPendingSystemAllocationStartAlert(eventKey);
+    notifySystemAllocationStartingLocally(
+      pending.hubId,
+      pending.eventId,
+      pending.roomNames,
+      pending.scheduledAtMs,
+    );
+  }
+}
+
+export function notifySystemAllocationStartingLocally(
+  hubId: string,
+  eventId: string,
+  roomNames: string,
+  scheduledAtMs: number,
+): void {
+  if (
+    !hubId.trim() ||
+    !eventId.trim() ||
+    !roomNames.trim() ||
+    !Number.isFinite(scheduledAtMs)
+  ) {
+    throw new Error("System Allocation start alert requires a hub, event, rooms, and valid start time.");
+  }
+  clearPendingSystemAllocationStartAlert(`${hubId}:${eventId}`);
+  publishSystemAllocationStartedAlert(
+    hubId,
+    eventId,
+    systemAllocationStartMessage(roomNames, scheduledAtMs),
+  );
+}
+
+export async function scheduleSystemAllocationStartNotification(
+  hubId: string,
+  eventId: string,
+  roomNames: string,
+  scheduledAtMs: number,
+): Promise<ScheduledSystemAllocationStartNotification> {
+  if (
+    !hubId.trim() ||
+    !eventId.trim() ||
+    !roomNames.trim() ||
+    !Number.isFinite(scheduledAtMs)
+  ) {
+    throw new Error("System Allocation notification requires a hub, event, rooms, and valid start time.");
+  }
+  const eventKey = `${hubId}:${eventId}`;
+  const scheduledAt = new Date(scheduledAtMs);
+  if (!Number.isFinite(scheduledAt.getTime())) {
+    throw new Error("System Allocation notification requires a valid scheduled date.");
+  }
+  clearPendingSystemAllocationStartAlert(eventKey);
+  pendingSystemAllocationStartNotifications.set(eventKey, {
+    hubId,
+    eventId,
+    roomNames,
+    scheduledAtMs,
+    timer: null,
+  });
+  armPendingSystemAllocationStartAlert(eventKey);
+
+  const alert = systemAllocationStartMessage(roomNames, scheduledAtMs);
+  const scheduledAlert: ScheduledSystemAllocationStartNotification = {
+    eventKey,
+    notificationId: null,
+  };
+  const notifications = Notifications;
+  if (!notifications) {
+    console.warn(
+      "[push-notifications] Native notifications are unavailable for scheduled System Allocation starts.",
+    );
+    return scheduledAlert;
+  }
+
+  try {
+    const currentPermission = await notifications.getPermissionsAsync();
+    const permission =
+      currentPermission.granted || currentPermission.status === "granted"
+        ? currentPermission
+        : await notifications.requestPermissionsAsync();
+    if (!permission.granted && permission.status !== "granted") {
+      console.warn(
+        "[push-notifications] Notification permission is disabled. The System Allocation start modal will appear when the app is open or returns to the foreground.",
+      );
+      return scheduledAlert;
+    }
+
+    const defaultSound = effectiveSound(soundPreferences.default);
+    const defaultSoundFile = soundFile(defaultSound);
+    await configureNotificationChannels();
+    scheduledAlert.notificationId = await notifications.scheduleNotificationAsync({
+      content: {
+        title: alert.title,
+        body: alert.body,
+        sound: defaultSoundFile ?? "default",
+        priority: notifications.AndroidNotificationPriority.MAX,
+        data: {
+          type: "system_allocation_started",
+          source: "allocation_local",
+          eventId,
+          hubId,
+          roomNames,
+          scheduledAt: scheduledAt.toISOString(),
+        },
+        ...(Platform.OS === "android"
+          ? { channelId: `default-notification-v2-${defaultSound}` }
+          : {}),
+      },
+      trigger: {
+        type: notifications.SchedulableTriggerInputTypes.DATE,
+        date: scheduledAt,
+      },
+    });
+  } catch (error) {
+    console.error(
+      "[push-notifications] Could not schedule the System Allocation start notification.",
+      error,
+    );
+  }
+  return scheduledAlert;
+}
+
+export async function cancelScheduledSystemAllocationStartNotifications(
+  scheduledAlerts: ScheduledSystemAllocationStartNotification[],
+): Promise<void> {
+  scheduledAlerts.forEach(({ eventKey }) =>
+    clearPendingSystemAllocationStartAlert(eventKey),
+  );
+  const notifications = Notifications;
+  const notificationIds = scheduledAlerts
+    .map(({ notificationId }) => notificationId)
+    .filter((notificationId): notificationId is string => notificationId !== null);
+  if (!notifications || notificationIds.length === 0) return;
+  await Promise.all(
+    notificationIds.map((notificationId) =>
+      notifications.cancelScheduledNotificationAsync(notificationId),
+    ),
+  );
+}
+
+export function subscribeToSystemAllocationStartedAlert(
+  listener: (alert: SystemAllocationStartedAlert) => void,
+): () => void {
+  systemAllocationStartedAlertListeners.add(listener);
+  if (pendingSystemAllocationStartedAlert) {
+    listener(pendingSystemAllocationStartedAlert);
+    pendingSystemAllocationStartedAlert = null;
+  }
+  return () => {
+    systemAllocationStartedAlertListeners.delete(listener);
+  };
+}
+
+function signalSystemAllocationStartedAlert(
+  notification: import("expo-notifications").Notification,
+): void {
+  const content = notification.request.content;
+  if (content.data?.type !== "system_allocation_started") return;
+  const hubId =
+    typeof content.data.hubId === "string" ? content.data.hubId : null;
+  const eventId =
+    typeof content.data.eventId === "string" ? content.data.eventId : null;
+  if (!hubId || !eventId) {
+    console.warn(
+      "[push-notifications] System Allocation start notification is missing its hub or event ID",
+    );
+    return;
+  }
+
+  publishSystemAllocationStartedAlert(hubId, eventId, {
+    title: content.title ?? "System Allocation is starting",
+    body:
+      content.body ??
+      "The scheduled start time has arrived. The app is preparing the room relays.",
+  });
+}
+
+export async function notifySchedulePowerUnavailableLocally(
+  hubId: string,
+  eventId: string,
+): Promise<void> {
+  if (!hubId.trim() || !eventId.trim()) {
+    throw new Error("Schedule power alert requires a hub and event ID.");
+  }
+
+  const title = "Schedule Allocation has no available power";
+  const body =
+    "Grid power is unavailable and the battery is at or below its safe reserve. Scheduled rooms will stay off until safe power is available.";
+  signalSchedulePowerUnavailableAlertContent(title, body, eventId);
+
+  const localId = `local:schedule_power_unavailable:${encodeURIComponent(hubId)}:${encodeURIComponent(eventId)}`;
+  try {
+    const { data: sessionData, error: sessionError } =
+      await supabase.auth.getSession();
+    if (sessionError) throw sessionError;
+    const userId = sessionData.session?.user.id;
+    if (userId) {
+      await saveLocalNotification(userId, {
+        id: localId,
+        type: "schedule_power_unavailable",
+        title,
+        body,
+        payload: {
+          type: "schedule_power_unavailable",
+          source: "mqtt_local",
+          eventId,
+          hubId,
+        },
+        reference_id: null,
+        read_at: null,
+        created_at: new Date().toISOString(),
+      });
+      signalNotificationFeedRefresh();
+    } else {
+      console.warn(
+        `[push-notifications] schedule power alert is not signed in; cannot save inbox item hub=${hubId}`,
+      );
+    }
+  } catch (error) {
+    console.error(
+      `[push-notifications] failed to save schedule power alert to the local inbox hub=${hubId} event_id=${eventId}`,
+      error,
+    );
+  }
+
+  if (!Notifications) {
+    throw new Error("Local notifications are not initialized.");
+  }
+
+  const currentPermission = await Notifications.getPermissionsAsync();
+  const permission =
+    currentPermission.granted ||
+    currentPermission.status === "granted"
+      ? currentPermission
+      : await Notifications.requestPermissionsAsync();
+  if (!permission.granted && permission.status !== "granted") {
+    throw new Error(
+      "Notification permission is disabled. Enable BawatPieza notifications in device settings.",
+    );
+  }
+
+  await configureNotificationChannels();
+  const defaultSound = effectiveSound(soundPreferences.default);
+  const defaultSoundFile = soundFile(defaultSound);
+  const notificationId = await Notifications.scheduleNotificationAsync({
+    content: {
+      title,
+      body,
+      sound: defaultSoundFile ?? "default",
+      priority: Notifications.AndroidNotificationPriority.MAX,
+      data: {
+        type: "schedule_power_unavailable",
+        source: "mqtt_local",
+        eventId,
+        hubId,
+        title,
+        body,
+      },
+      ...(Platform.OS === "android"
+        ? { channelId: `default-notification-v2-${defaultSound}` }
+        : {}),
+    },
+    trigger: null,
+  });
+  console.info(
+    `[push-notifications] local schedule power alert scheduled hub=${hubId} event_id=${eventId} notification_id=${notificationId}`,
+  );
 }
 
 async function persistSafetyEvent(
@@ -373,11 +1222,21 @@ export async function notifySystemAllocationEnded(
     if (oldest) notifiedAllocationEndEvents.delete(oldest);
   }
 
-  const title = "System allocation ended";
+  const title =
+    reason === "runtime_complete"
+      ? "System Allocation complete"
+      : "System Allocation ended";
   const body =
     reason === "force_stop"
-      ? "The system allocation was force-stopped. All configured room relays were confirmed off."
-      : "The scheduled system allocation has ended. All scheduled room relays were confirmed off.";
+      ? "System Allocation was force-stopped. All configured room relays were confirmed off."
+      : "The calculated System Allocation runtime is complete. All scheduled room relays are confirmed off.";
+  signalSystemAllocationEndedAlertContent(
+    title,
+    body,
+    hubId,
+    eventId,
+    reason,
+  );
   const createdAt = new Date().toISOString();
   const localId = `local:system_allocation_ended:${encodeURIComponent(hubId)}:${encodeURIComponent(eventId)}`;
   if (Notifications) {
@@ -591,10 +1450,29 @@ try {
       };
     },
   });
-  Notifications.addNotificationReceivedListener(signalNotificationFeedRefresh);
-  Notifications.addNotificationResponseReceivedListener(signalNotificationFeedRefresh);
+  Notifications.addNotificationReceivedListener((notification) => {
+    signalNotificationFeedRefresh();
+    signalSchedulePowerUnavailableAlert(notification);
+    signalSystemAllocationBatteryInsufficientAlert(notification);
+    signalSystemAllocationEndedAlert(notification);
+    signalScheduleAllocationStartedAlert(notification);
+    signalScheduleAllocationEndedAlert(notification);
+    signalSystemAllocationStartedAlert(notification);
+  });
+  Notifications.addNotificationResponseReceivedListener((response) => {
+    signalNotificationFeedRefresh();
+    signalSchedulePowerUnavailableAlert(response.notification);
+    signalSystemAllocationBatteryInsufficientAlert(response.notification);
+    signalSystemAllocationEndedAlert(response.notification);
+    signalScheduleAllocationStartedAlert(response.notification);
+    signalScheduleAllocationEndedAlert(response.notification);
+    signalSystemAllocationStartedAlert(response.notification);
+  });
   AppState.addEventListener("change", (state) => {
-    if (state === "active") signalNotificationFeedRefresh();
+    if (state === "active") {
+      dispatchDueSystemAllocationStartAlerts();
+      signalNotificationFeedRefresh();
+    }
   });
 } catch (error) {
   console.warn(

@@ -1,21 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Image,
   KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   TextInput,
   View,
 } from 'react-native';
-import { AppText as Text } from '../../components/app-text';
-import { LinearGradient } from 'expo-linear-gradient';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import Animated, { FadeInDown, FadeInRight } from 'react-native-reanimated';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { fonts } from '../../theme';
+import { AppText as Text } from '../../components/app-text';
+import {
+  AuthInput,
+  AuthShell,
+  Banner,
+  OtpInput,
+  OutlineButton,
+  PrimaryButton,
+  TileMeter,
+  palette,
+  type AuthInputProps,
+} from '../../components/auth-ui';
+import { brand } from '../../components/brand-fonts';
 import { isEmailRegistered, termsAcceptanceMetadata } from '../../lib/supabase';
 import { useAuth } from '../../hooks/use-auth';
 import { TermsModal } from '../../components/terms-modal';
@@ -30,11 +38,7 @@ import {
   validateNewPassword,
 } from '../../lib/validation';
 
-const ORANGE = '#F97316';
-const ORANGE_DARK = '#EA580C';
-const TEXT_PRIMARY = '#0F172A';
-const TEXT_SECONDARY = '#64748B';
-const BORDER = '#E2E8F0';
+type IconName = keyof typeof Ionicons.glyphMap;
 
 type Step = 0 | 1 | 2;
 
@@ -263,7 +267,6 @@ export default function SignupScreen() {
         throw new Error(result.error ?? result.message ?? 'Unable to verify the code.');
       }
       setVerified(true);
-      setVerified(true);
       setJustSignedUp(false);
       setResendMessage(result.message ?? 'Email verified. You can now sign in.');
     } catch (verifyError) {
@@ -310,196 +313,187 @@ export default function SignupScreen() {
   ];
 
   const renderInput = (
-    icon: keyof typeof Ionicons.glyphMap,
-    placeholder: string,
+    icon: IconName,
+    label: string,
     value: string,
     onChangeText: (value: string) => void,
-    options?: Partial<React.ComponentProps<typeof TextInput>>,
-  ) => (
-    <View style={styles.inputBox}>
-      <Ionicons name={icon} size={17} color="#94A3B8" style={styles.inputIcon} />
-      <TextInput
-        style={styles.input}
-        placeholder={placeholder}
-        placeholderTextColor="#94A3B8"
-        value={value}
-        onChangeText={onChangeText}
-        {...options}
-      />
-    </View>
-  );
+    options?: Omit<AuthInputProps, 'label' | 'icon' | 'value' | 'onChangeText'>,
+  ) => <AuthInput icon={icon} label={label} value={value} onChangeText={onChangeText} {...options} />;
 
   const renderPasswordInput = (
-    placeholder: string,
+    label: string,
     value: string,
     onChangeText: (value: string) => void,
     visible: boolean,
     setVisible: (value: boolean) => void,
   ) => (
-    <View style={styles.inputBox}>
-      <Ionicons name="lock-closed-outline" size={17} color="#94A3B8" style={styles.inputIcon} />
-      <TextInput
-        style={styles.input}
-        placeholder={placeholder}
-        placeholderTextColor="#94A3B8"
-        value={value}
-        onChangeText={onChangeText}
-        secureTextEntry={!visible}
-        autoCapitalize="none"
-      />
-      <Pressable onPress={() => setVisible(!visible)} hitSlop={10} accessibilityLabel={visible ? 'Hide password' : 'Show password'}>
-        <Ionicons name={visible ? 'eye-off-outline' : 'eye-outline'} size={18} color="#94A3B8" />
-      </Pressable>
-    </View>
+    <AuthInput
+      icon="lock-closed-outline"
+      label={label}
+      value={value}
+      onChangeText={onChangeText}
+      secureTextEntry={!visible}
+      autoCapitalize="none"
+      right={
+        <Pressable
+          onPress={() => setVisible(!visible)}
+          hitSlop={10}
+          accessibilityRole="button"
+          accessibilityLabel={visible ? 'Hide password' : 'Show password'}
+        >
+          <Ionicons name={visible ? 'eye-outline' : 'eye-off-outline'} size={20} color={palette.faint} />
+        </Pressable>
+      }
+    />
   );
 
+  const metCount = passwordChecks.filter((check) => check.met).length;
+  const createDisabled = step === 2 && (!termsOpened || !termsAcceptedAt);
+
   return (
-    <View style={styles.container}>
-      <LinearGradient colors={['#FFFFFF', '#F8FAFC', '#F1F5F9']} style={StyleSheet.absoluteFill} />
-      <SafeAreaView style={styles.safeArea}>
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.flex}>
-          <ScrollView
-            style={styles.scrollView}
-            contentContainerStyle={styles.scrollContent}
-            keyboardShouldPersistTaps="handled"
-            keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
-            showsVerticalScrollIndicator={false}
-          >
-          <View style={styles.header}>
-            <Image
-              source={require('../../../assets/images/LOGO3.png')}
-              style={styles.logo}
-              resizeMode="contain"
-              accessibilityLabel="BawatPieza logo"
-            />
-            <Text style={styles.welcomeText}>Welcome</Text>
-            <Text style={styles.brandTitle}>Create your account</Text>
-            <Text style={styles.brandSubtitle}>Step {step + 1} of 3 · Your details stay secure</Text>
-          </View>
-
-          <View style={styles.progressTrack}>
-            {[0, 1, 2].map((item) => <View key={item} style={[styles.progressStep, item <= step && styles.progressStepActive]} />)}
-          </View>
-
-          <View style={styles.card}>
-            {step === 0 && (
-              <>
-                <Text style={styles.stepTitle}>Personal information</Text>
-                <Text style={styles.stepCopy}>Tell us what to call you.</Text>
-                {renderInput('person-outline', 'First name', firstName, setFirstName, { autoCapitalize: 'words' })}
-                {renderInput('person-outline', 'Middle name (optional)', middleName, setMiddleName, { autoCapitalize: 'words' })}
-                {renderInput('person-outline', 'Last name', lastName, setLastName, { autoCapitalize: 'words' })}
-              </>
-            )}
-
-            {step === 1 && (
-              <>
-                <Text style={styles.stepTitle}>Contact details</Text>
-                <Text style={styles.stepCopy}>We will use these details to secure your account.</Text>
-                {renderInput('mail-outline', 'Email address', email, setEmail, { autoCapitalize: 'none', keyboardType: 'email-address' })}
-                <View style={styles.inputBox}>
-                  <Ionicons name="call-outline" size={17} color="#94A3B8" style={styles.inputIcon} />
-                  <Text style={styles.phonePrefix}>+639</Text>
-                  <TextInput
-                    style={styles.phoneInput}
-                    placeholder="XXXXXXXXX"
-                    placeholderTextColor="#94A3B8"
-                    value={contactDigits}
-                    onChangeText={handleContactDigitsChange}
-                    keyboardType="number-pad"
-                    maxLength={9}
-                  />
-                </View>
-                <Text style={styles.phoneHint}>Enter the 9 digits after +639.</Text>
-                <Text style={styles.helperText}>Your email will be checked for an existing account when you create it.</Text>
-              </>
-            )}
-
-            {step === 2 && (
-              <>
-                <Text style={styles.stepTitle}>Secure your account</Text>
-                <Text style={styles.stepCopy}>Use at least 8 characters with upper/lowercase letters, a number, and a symbol.</Text>
-                {renderPasswordInput('Password', password, setPassword, showPassword, setShowPassword)}
-                <View style={styles.passwordChecklist} accessibilityLiveRegion="polite">
-                  <Text style={styles.passwordChecklistTitle}>Password requirements</Text>
-                  {passwordChecks.map((check) => (
-                    <View key={check.label} style={styles.passwordCheckRow}>
-                      <Ionicons
-                        name={check.met ? 'checkmark-circle' : 'ellipse-outline'}
-                        size={14}
-                        color={check.met ? '#16A34A' : '#CBD5E1'}
-                      />
-                      <Text style={[styles.passwordCheckText, check.met && styles.passwordCheckTextMet]}>
-                        {check.label}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-                {renderPasswordInput('Confirm password', confirmPassword, setConfirmPassword, showConfirmPassword, setShowConfirmPassword)}
-                {confirmPassword.length > 0 && (
-                  <View style={styles.passwordMatchRow}>
-                    <Ionicons
-                      name={password === confirmPassword ? 'checkmark-circle' : 'close-circle'}
-                      size={14}
-                      color={password === confirmPassword ? '#16A34A' : '#EA580C'}
-                    />
-                    <Text style={[styles.passwordCheckText, password === confirmPassword && styles.passwordCheckTextMet]}>
-                      {password === confirmPassword ? 'Passwords match' : 'Passwords do not match'}
-                    </Text>
-                  </View>
-                )}
-                <Pressable
-                  style={styles.termsLink}
-                  onPress={() => {
-                    setTermsOpened(true);
-                    setTermsVisible(true);
-                    setError(null);
-                  }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Read Terms and Conditions"
-                >
-                  <Ionicons name={termsAcceptedAt ? 'checkmark-circle' : 'document-text-outline'} size={15} color={termsAcceptedAt ? '#16A34A' : ORANGE_DARK} />
-                  <Text style={[styles.termsLinkText, termsAcceptedAt && styles.termsLinkAccepted]}>
-                    {termsAcceptedAt ? 'Terms & Conditions accepted' : 'Read and agree to the Terms & Conditions'}
-                  </Text>
-                  {!termsAcceptedAt && <Ionicons name="chevron-forward" size={14} color={ORANGE_DARK} />}
-                </Pressable>
-              </>
-            )}
-
-            {error && <Text style={styles.errorText}>{error}</Text>}
-
-            <View style={styles.buttonRow}>
-              {step > 0 && (
-                <Pressable style={styles.backButton} onPress={() => { setError(null); setStep((current) => (current - 1) as Step); }}>
-                  <Ionicons name="arrow-back" size={16} color={TEXT_SECONDARY} />
-                  <Text style={styles.backButtonText}>Back</Text>
-                </Pressable>
-              )}
-              <Pressable
-                style={[
-                  styles.primaryButton,
-                  step === 2 && (!termsOpened || !termsAcceptedAt) && styles.primaryButtonDisabled,
-                ]}
-                onPress={step === 2 ? handleCreateAccount : nextStep}
-                disabled={submitting || checkingEmail || (step === 2 && (!termsOpened || !termsAcceptedAt))}
-              >
-                <LinearGradient colors={[ORANGE, ORANGE_DARK]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={styles.primaryButtonInner}>
-                  <><Text style={styles.primaryButtonText}>{step === 2 ? 'Create account' : 'Continue'}</Text><Ionicons name="arrow-forward" size={16} color="#FFFFFF" /></>
-                </LinearGradient>
-              </Pressable>
-            </View>
-          </View>
-
+    <>
+      <AuthShell
+        logoSize="md"
+        title="Create your account"
+        subtitle={`Step ${step + 1} of 3`}
+        footer={
           <View style={styles.footerRow}>
             <Text style={styles.footerText}>Already registered?</Text>
-            <Pressable onPress={() => router.replace('/')}>
+            <Pressable onPress={() => router.replace('/')} hitSlop={8} accessibilityRole="link">
               <Text style={styles.footerLink}>Back to sign in</Text>
             </Pressable>
           </View>
-          </ScrollView>
-        </KeyboardAvoidingView>
-      </SafeAreaView>
+        }
+      >
+        <TileMeter
+          total={3}
+          filled={step + 1}
+          height={4}
+          style={styles.stepMeter}
+          accessibilityLabel={`Step ${step + 1} of 3`}
+        />
+
+        {step === 0 && (
+          <Animated.View key="step-0" entering={FadeInRight.duration(320)}>
+            <Text style={styles.stepTitle}>Personal information</Text>
+            <Text style={styles.stepCopy}>Tell us what to call you.</Text>
+            {renderInput('person-outline', 'First name', firstName, setFirstName, { autoCapitalize: 'words' })}
+            {renderInput('person-outline', 'Middle name (optional)', middleName, setMiddleName, { autoCapitalize: 'words' })}
+            {renderInput('person-outline', 'Last name', lastName, setLastName, { autoCapitalize: 'words' })}
+          </Animated.View>
+        )}
+
+        {step === 1 && (
+          <Animated.View key="step-1" entering={FadeInRight.duration(320)}>
+            <Text style={styles.stepTitle}>Contact details</Text>
+            <Text style={styles.stepCopy}>We will use these details to secure your account.</Text>
+            {renderInput('mail-outline', 'Email address', email, setEmail, {
+              autoCapitalize: 'none',
+              keyboardType: 'email-address',
+              autoComplete: 'email',
+            })}
+            {renderInput('call-outline', 'Mobile number', contactDigits, handleContactDigitsChange, {
+              prefix: '+639',
+              alwaysLifted: true,
+              placeholder: 'XXXXXXXXX',
+              keyboardType: 'number-pad',
+              maxLength: 9,
+            })}
+            <Text style={styles.helperText}>Enter the 9 digits after +639. Your email is checked for an existing account when you continue.</Text>
+          </Animated.View>
+        )}
+
+        {step === 2 && (
+          <Animated.View key="step-2" entering={FadeInRight.duration(320)}>
+            <Text style={styles.stepTitle}>Secure your account</Text>
+            <Text style={styles.stepCopy}>
+              Use at least {PASSWORD_MIN_LENGTH} characters with upper and lowercase letters, a number, and a symbol.
+            </Text>
+            {renderPasswordInput('Password', password, setPassword, showPassword, setShowPassword)}
+            <View style={styles.passwordChecklist} accessibilityLiveRegion="polite">
+              <View style={styles.strengthHeader}>
+                <Text style={styles.passwordChecklistTitle}>Password requirements</Text>
+                <Text style={styles.strengthCount}>{metCount} of {passwordChecks.length}</Text>
+              </View>
+              <TileMeter
+                total={passwordChecks.length}
+                filled={metCount}
+                height={6}
+                style={styles.strengthMeter}
+                accessibilityLabel={`${metCount} of ${passwordChecks.length} password requirements met`}
+              />
+              {passwordChecks.map((check) => (
+                <View key={check.label} style={styles.passwordCheckRow}>
+                  <Ionicons
+                    name={check.met ? 'checkmark-circle' : 'ellipse-outline'}
+                    size={15}
+                    color={check.met ? palette.success : '#CBD5E1'}
+                  />
+                  <Text style={[styles.passwordCheckText, check.met && styles.passwordCheckTextMet]}>
+                    {check.label}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            {renderPasswordInput('Confirm password', confirmPassword, setConfirmPassword, showConfirmPassword, setShowConfirmPassword)}
+            {confirmPassword.length > 0 && (
+              <View style={styles.passwordMatchRow}>
+                <Ionicons
+                  name={password === confirmPassword ? 'checkmark-circle' : 'close-circle'}
+                  size={15}
+                  color={password === confirmPassword ? palette.success : palette.danger}
+                />
+                <Text style={[styles.passwordCheckText, password === confirmPassword && styles.passwordCheckTextMet]}>
+                  {password === confirmPassword ? 'Passwords match' : 'Passwords do not match'}
+                </Text>
+              </View>
+            )}
+            <Pressable
+              style={[styles.termsRow, termsAcceptedAt ? styles.termsRowAccepted : null]}
+              onPress={() => {
+                setTermsOpened(true);
+                setTermsVisible(true);
+                setError(null);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Read Terms and Conditions"
+            >
+              <Ionicons
+                name={termsAcceptedAt ? 'checkmark-circle' : 'document-text-outline'}
+                size={20}
+                color={termsAcceptedAt ? palette.success : palette.orangeDeep}
+              />
+              <Text style={[styles.termsText, termsAcceptedAt ? styles.termsTextAccepted : null]}>
+                {termsAcceptedAt ? 'Terms & Conditions accepted' : 'Read and agree to the Terms & Conditions'}
+              </Text>
+              {!termsAcceptedAt && <Ionicons name="chevron-forward" size={16} color={palette.orangeDeep} />}
+            </Pressable>
+          </Animated.View>
+        )}
+
+        {error ? <Banner kind="error">{error}</Banner> : null}
+
+        <View style={styles.buttonRow}>
+          {step > 0 && (
+            <OutlineButton
+              label="Back"
+              icon="arrow-back"
+              iconColor={palette.muted}
+              onPress={() => {
+                setError(null);
+                setStep((current) => (current - 1) as Step);
+              }}
+            />
+          )}
+          <PrimaryButton
+            label={step === 2 ? 'Create account' : 'Continue'}
+            onPress={step === 2 ? handleCreateAccount : nextStep}
+            disabled={submitting || checkingEmail || createDisabled}
+            style={styles.flexButton}
+          />
+        </View>
+      </AuthShell>
+
       <TermsModal
         visible={termsVisible}
         variant="light"
@@ -530,11 +524,15 @@ export default function SignupScreen() {
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
           style={styles.successOverlay}
         >
-          <View style={styles.successCard}>
-            <View style={styles.successIconWrap}>
-              <Ionicons name={verified ? 'checkmark-circle' : 'mail-unread-outline'} size={44} color={verified ? '#16A34A' : ORANGE_DARK} />
+          <Animated.View entering={FadeInDown.duration(260)} style={styles.successCard}>
+            <View style={[styles.successIconWrap, verified && styles.successIconVerified]}>
+              <Ionicons
+                name={verified ? 'checkmark-circle' : 'mail-unread-outline'}
+                size={40}
+                color={verified ? palette.success : palette.orangeDeep}
+              />
             </View>
-            <Text style={styles.successTitle}>{verified ? 'Email verified successfully' : 'Account created successfully'}</Text>
+            <Text style={styles.successTitle}>{verified ? 'Email verified' : 'Account created'}</Text>
             <Text style={styles.successCopy}>
               {verified ? (
                 <>
@@ -555,43 +553,26 @@ export default function SignupScreen() {
               )}
             </Text>
             {!verified && emailSent && (
-              <View style={styles.otpRow}>
-                {otpDigits.map((digit, index) => (
-                  <TextInput
-                    key={index}
-                    ref={(input) => {
-                      otpInputs.current[index] = input;
-                    }}
-                    style={styles.otpInput}
-                    value={digit}
-                    onChangeText={(value) => handleOtpDigitChange(index, value)}
-                    onKeyPress={({ nativeEvent }) => handleOtpKeyPress(index, nativeEvent.key)}
-                    keyboardType="number-pad"
-                    maxLength={6}
-                    selectTextOnFocus
-                    editable={!verifying && !resending}
-                    accessibilityLabel={`Verification code digit ${index + 1}`}
-                  />
-                ))}
-              </View>
+              <OtpInput
+                digits={otpDigits}
+                onChangeDigit={handleOtpDigitChange}
+                onKeyPress={handleOtpKeyPress}
+                inputRefs={otpInputs}
+                editable={!verifying && !resending}
+                style={styles.otpWrap}
+              />
             )}
             {verificationError ? <Text style={styles.verificationError}>{verificationError}</Text> : null}
             {(verifying || resending) && (
               <TileLoader label={verifying ? 'Verifying your email...' : 'Sending a new code...'} size="sm" />
             )}
             {resendMessage ? <Text style={styles.successResendMessage}>{resendMessage}</Text> : null}
-            <Pressable
-              style={[styles.successPrimary, (verifying || resending || (!verified && !emailSent)) && styles.primaryButtonDisabled]}
+            <PrimaryButton
+              label={verified ? 'Go to sign in' : 'Verify email'}
               onPress={verified ? handleContinueAfterVerification : handleVerifyEmail}
               disabled={verifying || resending || (!verified && !emailSent)}
-              accessibilityRole="button"
-              accessibilityLabel={verified ? 'Go to sign in' : 'Verify email address'}
-            >
-              <LinearGradient colors={[ORANGE, ORANGE_DARK]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }} style={styles.successPrimaryInner}>
-                <Text style={styles.successPrimaryText}>{verified ? 'Go to sign in' : 'Verify email'}</Text>
-                <Ionicons name="arrow-forward" size={16} color="#FFFFFF" />
-              </LinearGradient>
-            </Pressable>
+              style={styles.successPrimary}
+            />
             {!verified && (
               <Pressable
                 style={styles.successResend}
@@ -603,72 +584,84 @@ export default function SignupScreen() {
                 <Text style={styles.successResendText}>Didn&apos;t get the code? Resend verification email</Text>
               </Pressable>
             )}
-          </View>
+          </Animated.View>
         </KeyboardAvoidingView>
       </Modal>
-    </View>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#FFFFFF' },
-  safeArea: { flex: 1 },
-  flex: { flex: 1 },
-  scrollView: { flex: 1, width: '100%' },
-  scrollContent: { alignItems: 'center', paddingHorizontal: 18, paddingTop: 24, paddingBottom: 32 },
-  header: { width: '100%', alignItems: 'center', paddingBottom: 14 },
-  logo: { width: 132, height: 106, marginBottom: 2 },
-  welcomeText: { color: TEXT_SECONDARY, fontSize: 11, letterSpacing: 1.1, textTransform: 'uppercase', fontFamily: fonts.bold },
-  brandTitle: { color: TEXT_PRIMARY, fontSize: 26, lineHeight: 32, fontFamily: fonts.extrabold, marginTop: 4 },
-  brandSubtitle: { marginTop: 6, color: TEXT_SECONDARY, fontSize: 12, fontFamily: fonts.medium },
-  progressTrack: { width: '100%', maxWidth: 420, flexDirection: 'row', gap: 6, marginBottom: 12 },
-  progressStep: { flex: 1, height: 4, borderRadius: 99, backgroundColor: '#E2E8F0' },
-  progressStepActive: { backgroundColor: ORANGE },
-  card: { width: '100%', maxWidth: 420, paddingVertical: 14, paddingHorizontal: 4 },
-  stepTitle: { color: TEXT_PRIMARY, fontSize: 18, fontFamily: fonts.extrabold, marginBottom: 4 },
-  stepCopy: { color: TEXT_SECONDARY, fontSize: 12, lineHeight: 17, fontFamily: fonts.medium, marginBottom: 16 },
-  inputBox: { flexDirection: 'row', alignItems: 'center', backgroundColor: '#FFFFFF', borderRadius: 8, borderWidth: 1, borderColor: BORDER, paddingHorizontal: 14, paddingVertical: 14, marginBottom: 14, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.02, shadowRadius: 3, elevation: 1 },
-  inputIcon: { marginRight: 10 },
-  input: { flex: 1, fontSize: 15, color: TEXT_PRIMARY, paddingVertical: 2 },
-  phonePrefix: { color: TEXT_PRIMARY, fontSize: 15, fontFamily: fonts.semibold, paddingRight: 4 },
-  phoneInput: { flex: 1, fontSize: 15, color: TEXT_PRIMARY, paddingVertical: 2 },
-  phoneHint: { color: '#94A3B8', fontSize: 11, marginTop: -6, marginBottom: 14 },
-  passwordChecklist: { marginTop: -4, marginBottom: 14, padding: 12, borderRadius: 8, backgroundColor: '#F8FAFC', borderWidth: 1, borderColor: BORDER },
-  passwordChecklistTitle: { color: TEXT_PRIMARY, fontSize: 11, fontFamily: fonts.semibold, marginBottom: 8 },
+  stepMeter: { marginBottom: 26 },
+  stepTitle: { color: palette.ink, fontSize: 22, fontFamily: brand.extrabold, marginBottom: 6, letterSpacing: -0.4 },
+  stepCopy: { color: palette.muted, fontSize: 14, lineHeight: 21, fontFamily: brand.medium, marginBottom: 22 },
+  helperText: { color: palette.faint, fontSize: 12, lineHeight: 17, fontFamily: brand.medium, marginTop: -4, marginBottom: 6 },
+
+  passwordChecklist: {
+    marginTop: -2,
+    marginBottom: 18,
+    padding: 16,
+    borderRadius: 20,
+    backgroundColor: palette.soft,
+    borderWidth: 1,
+    borderColor: palette.softLine,
+  },
+  strengthHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  passwordChecklistTitle: { color: palette.ink, fontSize: 12, fontFamily: brand.bold },
+  strengthCount: { color: palette.muted, fontSize: 12, fontFamily: brand.semibold },
+  strengthMeter: { marginTop: 8, marginBottom: 10 },
   passwordCheckRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginVertical: 3 },
-  passwordCheckText: { color: TEXT_SECONDARY, fontSize: 11, fontFamily: fonts.medium },
-  passwordCheckTextMet: { color: '#16A34A' },
+  passwordCheckText: { color: palette.muted, fontSize: 12, fontFamily: brand.medium },
+  passwordCheckTextMet: { color: palette.success },
   passwordMatchRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: -6, marginBottom: 14, marginLeft: 4 },
-  termsLink: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4, marginBottom: 12, paddingVertical: 6 },
-  termsLinkText: { flex: 1, color: ORANGE_DARK, fontSize: 12, fontFamily: fonts.semibold },
-  termsLinkAccepted: { color: '#16A34A' },
-  helperText: { color: '#94A3B8', fontSize: 11, lineHeight: 16, marginTop: -4, marginBottom: 6 },
-  errorText: { color: '#DC2626', fontSize: 12, lineHeight: 16, fontFamily: fonts.semibold, marginBottom: 12 },
-  buttonRow: { flexDirection: 'row', gap: 10, marginTop: 12 },
-  backButton: { minWidth: 90, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderRadius: 9, borderWidth: 1, borderColor: BORDER, backgroundColor: '#FFFFFF', paddingHorizontal: 14, shadowColor: '#000', shadowOffset: { width: 0, height: 1 }, shadowOpacity: 0.03, shadowRadius: 3, elevation: 1 },
-  backButtonText: { color: TEXT_PRIMARY, fontSize: 13, fontFamily: fonts.bold },
-  primaryButton: { flex: 1, borderRadius: 9, overflow: 'hidden', shadowColor: ORANGE, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.2, shadowRadius: 8, elevation: 4 },
-  primaryButtonDisabled: { opacity: 0.5 },
-  primaryButtonInner: { minHeight: 52, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 14 },
-  primaryButtonText: { color: '#FFFFFF', fontSize: 14, fontFamily: fonts.extrabold },
-  footerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginTop: 24 },
-  footerText: { color: TEXT_SECONDARY, fontSize: 13 },
-  footerLink: { color: ORANGE_DARK, fontSize: 13, fontFamily: fonts.extrabold, marginLeft: 6 },
-  loadingOverlay: { flex: 1, backgroundColor: 'rgba(15,23,42,0.5)', alignItems: 'center', justifyContent: 'center', padding: 20 },
-  loadingCard: { width: '100%', maxWidth: 300, borderRadius: 18, backgroundColor: '#FFFFFF', padding: 16 },
-  successOverlay: { flex: 1, backgroundColor: 'rgba(15,23,42,0.5)', alignItems: 'center', justifyContent: 'center', padding: 20 },
-  successCard: { width: '100%', maxWidth: 400, borderRadius: 18, backgroundColor: '#FFFFFF', borderWidth: 1, borderColor: BORDER, padding: 24, alignItems: 'center', shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.05, shadowRadius: 12, elevation: 3 },
-  successIconWrap: { width: 72, height: 72, borderRadius: 36, backgroundColor: '#DCFCE7', alignItems: 'center', justifyContent: 'center', marginBottom: 14 },
-  successTitle: { color: TEXT_PRIMARY, fontSize: 20, fontFamily: fonts.extrabold, textAlign: 'center' },
-  successCopy: { color: TEXT_SECONDARY, fontSize: 13, lineHeight: 20, fontFamily: fonts.medium, textAlign: 'center', marginTop: 12 },
-  successEmail: { color: ORANGE_DARK, fontFamily: fonts.bold },
-  otpRow: { width: '100%', flexDirection: 'row', justifyContent: 'space-between', gap: 6, marginTop: 20 },
-  otpInput: { flex: 1, minWidth: 0, height: 48, borderRadius: 8, borderWidth: 1, borderColor: BORDER, backgroundColor: '#F8FAFC', color: TEXT_PRIMARY, fontSize: 20, fontFamily: fonts.bold, textAlign: 'center' },
-  verificationError: { color: '#DC2626', fontSize: 12, lineHeight: 18, fontFamily: fonts.semibold, textAlign: 'center', marginTop: 12 },
-  successResendMessage: { color: '#166534', fontSize: 12, lineHeight: 18, fontFamily: fonts.semibold, textAlign: 'center', marginTop: 10 },
-  successPrimary: { width: '100%', borderRadius: 9, overflow: 'hidden', marginTop: 16, shadowColor: ORANGE, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.2, shadowRadius: 8, elevation: 4 },
-  successPrimaryInner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 15 },
-  successPrimaryText: { color: '#FFFFFF', fontSize: 14, fontFamily: fonts.extrabold },
+
+  termsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: palette.softLine,
+    backgroundColor: palette.soft,
+    paddingHorizontal: 14,
+    paddingVertical: 16,
+    marginBottom: 18,
+  },
+  termsRowAccepted: { borderColor: '#BBF7D0', backgroundColor: '#F0FDF4' },
+  termsText: { flex: 1, color: palette.orangeDeep, fontSize: 13, fontFamily: brand.semibold },
+  termsTextAccepted: { color: '#166534' },
+
+  buttonRow: { flexDirection: 'row', gap: 12, marginTop: 8 },
+  flexButton: { flex: 1 },
+
+  footerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
+  footerText: { color: palette.muted, fontSize: 14, fontFamily: brand.medium },
+  footerLink: { color: palette.orangeDeep, fontSize: 14, fontFamily: brand.extrabold, marginLeft: 6 },
+
+  loadingOverlay: { flex: 1, backgroundColor: 'rgba(10,14,26,0.62)', alignItems: 'center', justifyContent: 'center', padding: 20 },
+  loadingCard: { width: '100%', maxWidth: 300, borderRadius: 28, backgroundColor: '#FFFFFF', padding: 16 },
+
+  successOverlay: { flex: 1, backgroundColor: 'rgba(10,14,26,0.62)', alignItems: 'center', justifyContent: 'center', padding: 20 },
+  successCard: { width: '100%', maxWidth: 400, borderRadius: 32, backgroundColor: '#FFFFFF', paddingHorizontal: 26, paddingTop: 30, paddingBottom: 24, alignItems: 'center', shadowColor: '#0F172A', shadowOpacity: 0.25, shadowRadius: 30, shadowOffset: { width: 0, height: 16 }, elevation: 12, },
+  successIconWrap: {
+    width: 72,
+    height: 72,
+    borderRadius: 24,
+    backgroundColor: palette.soft,
+    borderWidth: 1,
+    borderColor: palette.softLine,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 14,
+  },
+  successIconVerified: { backgroundColor: '#DCFCE7', borderColor: '#BBF7D0' },
+  successTitle: { color: palette.ink, fontSize: 22, fontFamily: brand.extrabold, textAlign: 'center', letterSpacing: -0.4 },
+  successCopy: { color: palette.muted, fontSize: 13, lineHeight: 20, fontFamily: brand.medium, textAlign: 'center', marginTop: 10 },
+  successEmail: { color: palette.orangeDeep, fontFamily: brand.bold },
+  otpWrap: { marginTop: 20 },
+  verificationError: { color: palette.danger, fontSize: 12, lineHeight: 18, fontFamily: brand.semibold, textAlign: 'center', marginTop: 12 },
+  successResendMessage: { color: '#166534', fontSize: 12, lineHeight: 18, fontFamily: brand.semibold, textAlign: 'center', marginTop: 10 },
+  successPrimary: { width: '100%', marginTop: 18 },
   successResend: { marginTop: 14, paddingVertical: 8, paddingHorizontal: 6 },
-  successResendText: { color: ORANGE_DARK, fontSize: 13, fontFamily: fonts.semibold, textAlign: 'center' },
+  successResendText: { color: palette.orangeDeep, fontSize: 13, fontFamily: brand.semibold, textAlign: 'center' },
 });

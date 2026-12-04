@@ -15,6 +15,14 @@ import { TourSpot } from "../app-tour-overlay";
 import { TileLoader } from "../tile-loader";
 import { getHeatmapTileColor } from "../heatmap-tile-grid";
 import { TileHeatScene } from "./tile-heat-scene-adaptive";
+import {
+  GENERATION_CHART_H,
+  GENERATION_CHART_W,
+  GenerationChart,
+  METRIC_ACCENT,
+  MetricScene3D,
+  PowerModeIcon3D,
+} from "./power-visuals";
 import type { DashboardZone } from "./dashboard-actions";
 import Svg, {
   Defs,
@@ -29,11 +37,16 @@ import {
   useDashboardWeather,
   type LocatedDashboardWeatherReport,
 } from "../../hooks/use-dashboard-weather";
-import { skyLabel, type SkyKind } from "../../lib/weather";
+import {
+  getMoonPhaseFraction,
+  getMoonPhaseLabel,
+  getSolarClockState,
+  skyLabel,
+  type SkyKind,
+} from "../../lib/weather";
 import { WeatherSky } from "./weather-sky";
 import { st } from "./home-styles";
 
-const BRAND_ORANGE_DARK = "#E6641F";
 const AnimatedPath = Animated.createAnimatedComponent(Path);
 
 function formatWeatherDate(date: string): string {
@@ -58,6 +71,66 @@ function formatWeatherDate(date: string): string {
   return monthName ? `Today · ${monthName} ${day}` : "Today";
 }
 
+function formatLocationDateTime(timestamp: number, timeZone: string | null) {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: timeZone ?? undefined,
+    }).format(new Date(timestamp));
+  } catch {
+    return new Date(timestamp).toLocaleString();
+  }
+}
+
+function formatLocationTime(timestamp: number, timeZone: string | null) {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: timeZone ?? undefined,
+    }).format(new Date(timestamp));
+  } catch {
+    return new Date(timestamp).toLocaleTimeString([], {
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  }
+}
+
+function solarMinutes(value: string | null): number | null {
+  const match = value?.match(/T(\d{2}):(\d{2})/);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  return hours < 24 && minutes < 60 ? hours * 60 + minutes : null;
+}
+
+function formatSolarTime(value: string | null): string {
+  const minutes = solarMinutes(value);
+  if (minutes === null) return "—";
+  const hours = Math.floor(minutes / 60);
+  return `${hours % 12 || 12}:${String(minutes % 60).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+}
+
+function formatTelemetryValue(value: number | null, decimals: number): string {
+  const safeValue =
+    typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return safeValue.toFixed(decimals);
+}
+
+function formatSolarNoon(sunriseTime: string | null, sunsetTime: string | null) {
+  const sunrise = solarMinutes(sunriseTime);
+  const sunset = solarMinutes(sunsetTime);
+  if (sunrise === null || sunset === null) return "—";
+  const noonMinutes = Math.floor((sunrise + sunset) / 2);
+  const hours = Math.floor(noonMinutes / 60);
+  return `${hours % 12 || 12}:${String(noonMinutes % 60).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+}
+
 type IoniconName = React.ComponentProps<typeof Ionicons>["name"];
 
 const SKY_OPTIONS: { kind: SkyKind; icon: IoniconName }[] = [
@@ -72,27 +145,48 @@ function skyIcon(sky: SkyKind, isDay: boolean): IoniconName {
   return isDay ? "sunny-outline" : "moon-outline";
 }
 
-function WeatherWidget({
+export function WeatherWidget({
   weather,
   c,
   skyPreview,
   onSkyPreviewChange,
+  currentTimeMs,
 }: {
   weather:
-    | { status: "loading"; refresh: () => Promise<void> }
+    | {
+        status: "loading";
+        isRefreshing: boolean;
+        refresh: () => Promise<void>;
+      }
     | {
         status: "ready";
         report: LocatedDashboardWeatherReport;
+        isRefreshing: boolean;
         refresh: () => Promise<void>;
       }
-    | { status: "error"; message: string; refresh: () => Promise<void> };
+    | {
+        status: "error";
+        message: string;
+        isRefreshing: boolean;
+        refresh: () => Promise<void>;
+      };
   c: ThemeColors;
   skyPreview: SkyKind | null;
   onSkyPreviewChange: (sky: SkyKind | null) => void;
+  currentTimeMs: number;
 }) {
   const [isOpen, setIsOpen] = React.useState(false);
   const report = weather.status === "ready" ? weather.report : null;
   const activeSky: SkyKind | null = skyPreview ?? report?.sky ?? null;
+  const solarClock = report
+    ? getSolarClockState(
+        currentTimeMs,
+        report.timeZone,
+        report.sunriseTime,
+        report.sunsetTime,
+        report.isDay,
+      )
+    : null;
 
   const renderChip = (
     key: string,
@@ -173,14 +267,14 @@ function WeatherWidget({
         accessibilityLabel="Toggle today's weather"
         accessibilityState={{ expanded: isOpen }}
       >
-        {weather.status === "loading" ? (
+        {weather.status === "loading" || weather.isRefreshing ? (
           <ActivityIndicator size="small" color={c.orange} />
         ) : (
           <Ionicons
             name={
               weather.status === "error" || !activeSky
                 ? "location-outline"
-                : skyIcon(activeSky, report?.isDay ?? true)
+                : skyIcon(activeSky, solarClock?.isDay ?? report?.isDay ?? true)
             }
             size={scale(20)}
             color={c.orange}
@@ -235,7 +329,7 @@ function WeatherWidget({
             <Pressable
               onPress={() => void weather.refresh()}
               hitSlop={6}
-              disabled={weather.status === "loading"}
+              disabled={weather.status === "loading" || weather.isRefreshing}
               accessibilityRole="button"
               accessibilityLabel={
                 weather.status === "error"
@@ -254,6 +348,20 @@ function WeatherWidget({
                 {Math.round(report.currentTemperatureC)}°C now · Low{" "}
                 {Math.round(report.minimumTemperatureC)}° / High{" "}
                 {Math.round(report.maximumTemperatureC)}°
+              </Text>
+              <Text
+                style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
+              >
+                Now: {formatLocationDateTime(currentTimeMs, report.timeZone)} ·{" "}
+                {solarClock?.isDay ? "Daylight" : "Night"} · Moon{" "}
+                {getMoonPhaseLabel(currentTimeMs)}
+              </Text>
+              <Text
+                style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
+              >
+                Sunrise {formatSolarTime(report.sunriseTime)} · Solar noon{" "}
+                {formatSolarNoon(report.sunriseTime, report.sunsetTime)} ·
+                Sunset {formatSolarTime(report.sunsetTime)}
               </Text>
               <Text
                 style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
@@ -380,7 +488,7 @@ type Props = {
   gridCurrent: number | null;
   gridPower: number | null;
   gridEnergyKwh: number | null;
-  mqttStatus: "Connecting..." | "Live" | "Offline";
+  deviceStatus: "Connecting..." | "Online" | "Offline";
   batteryCardInk: string;
   batteryCardMutedInk: string;
   statsPop: Animated.Value;
@@ -417,7 +525,7 @@ export function DashboardStats({
   gridCurrent,
   gridPower,
   gridEnergyKwh,
-  mqttStatus,
+  deviceStatus,
   batteryCardInk,
   batteryCardMutedInk,
   statsPop,
@@ -440,10 +548,24 @@ export function DashboardStats({
   smokeDetected = false,
 }: Props) {
   const weather = useDashboardWeather();
+  const [weatherClockMs, setWeatherClockMs] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    const timer = setInterval(() => setWeatherClockMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
   // null = follow the live forecast; otherwise the sky the user is previewing
   const [skyPreview, setSkyPreview] = React.useState<SkyKind | null>(null);
   const liveReport = weather.status === "ready" ? weather.report : null;
   const activeSky = skyPreview ?? liveReport?.sky ?? null;
+  const solarClock = liveReport
+    ? getSolarClockState(
+        weatherClockMs,
+        liveReport.timeZone,
+        liveReport.sunriseTime,
+        liveReport.sunsetTime,
+        liveReport.isDay,
+      )
+    : null;
   // stable callback so the memoised 3D scene is not re-rendered on every packet
   const zonesRef = React.useRef(zones);
   zonesRef.current = zones;
@@ -468,6 +590,16 @@ export function DashboardStats({
   const generationArea = `${generationLine} L320 78 L0 78 Z`;
   const isShutdown = powerMode === "shutdown";
   const isBatteryMode = powerMode === "battery";
+  const isDeviceOffline = deviceStatus === "Offline";
+  const hasBatteryReading =
+    typeof batteryPct === "number" && Number.isFinite(batteryPct);
+  const safeBatteryPct = hasBatteryReading
+    ? Math.min(100, Math.max(0, batteryPct))
+    : 0;
+  const voltageNumber = Number(displayVoltage);
+  const safeVoltage = Number.isFinite(voltageNumber)
+    ? voltageNumber.toFixed(2)
+    : "0.00";
   const activeModeColor = isShutdown
     ? c.danger
     : usingGrid
@@ -477,7 +609,7 @@ export function DashboardStats({
   return (
     <>
       <EnterView delay={90} style={st.statsSection}>
-        <TourSpot id="live-stats">
+        <TourSpot id="simulation">
           <Animated.View
             style={[
               st.statsPop,
@@ -532,46 +664,69 @@ export function DashboardStats({
                       more
                     </Text>
                   </View>
-                  <Pressable
-                    onPress={onOpenHeatmap}
-                    hitSlop={8}
-                    accessibilityRole="button"
-                    accessibilityLabel="Full heatmap"
-                    style={st.hsLink}
-                  >
-                    <Text style={[st.hsLinkText, { color: activeOrangeDark }]}>
-                      Full heatmap
-                    </Text>
-                    <Ionicons
-                      name="chevron-forward"
-                      size={scale(11)}
-                      color={activeOrangeDark}
-                    />
-                  </Pressable>
+                  <View style={{ alignItems: "flex-end" }}>
+                    <Pressable
+                      onPress={onOpenHeatmap}
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel="Full heatmap"
+                      style={st.hsLink}
+                    >
+                      <Text style={[st.hsLinkText, { color: activeOrangeDark }]}>
+                        Full heatmap
+                      </Text>
+                      <Ionicons
+                        name="chevron-forward"
+                        size={scale(11)}
+                        color={activeOrangeDark}
+                      />
+                    </Pressable>
+                    {liveReport ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: c.muted,
+                          fontSize: scale(7),
+                          marginTop: scale(1),
+                          textAlign: "right",
+                        }}
+                      >
+                        {formatLocationTime(
+                          weatherClockMs,
+                          liveReport.timeZone,
+                        )}{" "}
+                        · {solarClock?.isDay ? "Daylight" : "Night"}
+                      </Text>
+                    ) : null}
+                  </View>
                 </View>
 
                 <View style={{ position: "relative" }}>
                   <TileHeatScene
                     mode={mode}
                     isActive={isActive}
+                    deviceStatus={deviceStatus}
                     installedTileCount={installedTileCount}
                     footsteps={footsteps}
                     batteryPct={batteryPct}
                     activeTile={activeTile}
                     bulbs={zones.map((zone) => isActive && zone.on)}
                     roomNames={zones.map((zone) => zone.name)}
-                    roomKinds={zones.map((zone) => zone.site?.kind)}
+                    roomSites={zones.map((zone) => zone.site)}
                     powerMode={powerMode}
                     gridVoltage={gridVoltage}
                     gridPower={gridPower}
                     onToggleRoom={onToggleRoom}
-                    roomSwitchDisabled={smokeDetected}
+                    roomSwitchDisabled={smokeDetected || deviceStatus !== "Online"}
                   />
                   {/* light, see-through weather over the scene; touches pass through */}
                   <WeatherSky
                     sky={activeSky}
                     dark={mode === "dark"}
-                    isDay={liveReport?.isDay ?? true}
+                    isDay={solarClock?.isDay ?? liveReport?.isDay ?? true}
+                    dayProgress={solarClock?.dayProgress ?? 0.85}
+                    nightProgress={solarClock?.nightProgress ?? 0.15}
+                    moonPhase={getMoonPhaseFraction(weatherClockMs)}
                     cloudCoverPct={liveReport?.cloudCoverPct ?? 0}
                     windSpeedKmh={
                       skyPreview === "breezy"
@@ -592,9 +747,9 @@ export function DashboardStats({
                     c={c}
                     skyPreview={skyPreview}
                     onSkyPreviewChange={setSkyPreview}
+                    currentTimeMs={weatherClockMs}
                   />
                 </View>
-
                 <View style={st.hsTop}>
                   <View style={st.hsTopData}>
                     <Text style={[st.hsEyebrow, { color: c.text }]}>
@@ -602,7 +757,9 @@ export function DashboardStats({
                     </Text>
                     <View style={st.hsKwhRow}>
                       <Text style={[st.hsKwh, { color: c.text }]}>
-                        {isActive ? selectedConsumption.kwh.toFixed(4) : "--"}
+                        {isActive
+                          ? formatTelemetryValue(selectedConsumption.kwh, 4)
+                          : "0.0000"}
                       </Text>
                       <Text style={[st.hsKwhUnit, { color: c.text }]}>kWh</Text>
                     </View>
@@ -677,7 +834,7 @@ export function DashboardStats({
         </TourSpot>
       </EnterView>
 
-      <TourSpot id="battery">
+      <TourSpot id="power-mode">
         <EnterView delay={120} style={st.dashboardCard}>
           <Pressable
             onPress={openOverrides}
@@ -698,26 +855,37 @@ export function DashboardStats({
                 },
               ]}
             >
+              <View
+                pointerEvents="none"
+                style={{
+                  position: "absolute",
+                  left: scale(4),
+                  top: 0,
+                  bottom: 0,
+                  width: scale(92),
+                }}
+                accessibilityRole="image"
+                accessibilityLabel={
+                  isDeviceOffline
+                    ? "Hub offline, last reported power mode"
+                    : isShutdown
+                      ? "Power mode: shutdown"
+                      : usingGrid
+                        ? "Power mode: grid"
+                        : "Power mode: battery"
+                }
+              >
+                <PowerModeIcon3D
+                  mode={isShutdown ? "shutdown" : usingGrid ? "grid" : "battery"}
+                  offline={isDeviceOffline}
+                  batteryPct={batteryPct}
+                  dark={mode === "dark"}
+                  uid="pmi"
+                />
+              </View>
+              <View style={{ marginLeft: scale(92) }}>
               <View style={st.batteryCardHeader}>
                 <View style={st.batteryCardIdentity}>
-                  <View
-                    style={[
-                      st.batteryCardIcon,
-                      { backgroundColor: c.accentSoft },
-                    ]}
-                  >
-                    <Ionicons
-                      name={
-                        isShutdown
-                          ? "power"
-                          : usingGrid
-                            ? "flash"
-                            : "battery-charging"
-                      }
-                      size={scale(21)}
-                      color={isShutdown ? "#DC2626" : c.accent}
-                    />
-                  </View>
                   <View>
                     <Text
                       style={[
@@ -727,11 +895,17 @@ export function DashboardStats({
                         },
                       ]}
                     >
-                      {isShutdown
-                        ? "SYSTEM SHUTDOWN"
-                        : usingGrid
-                          ? "CURRENTLY USING GRID"
-                          : "CURRENTLY USING BATTERY"}
+                      {isDeviceOffline
+                        ? isShutdown
+                          ? "LAST MODE: SHUTDOWN"
+                          : usingGrid
+                            ? "LAST MODE: GRID"
+                            : "LAST MODE: BATTERY"
+                        : isShutdown
+                          ? "SYSTEM SHUTDOWN"
+                          : usingGrid
+                            ? "CURRENTLY USING GRID"
+                            : "CURRENTLY USING BATTERY"}
                     </Text>
                     <View
                       style={{
@@ -743,9 +917,11 @@ export function DashboardStats({
                     >
                       <LiveDot
                         color={
-                          mqttStatus === "Live"
-                            ? BRAND_ORANGE_DARK
-                            : BRAND_ORANGE_DARK
+                          deviceStatus === "Online"
+                            ? c.ok
+                            : deviceStatus === "Offline"
+                              ? c.danger
+                              : c.muted
                         }
                       />
                       <Text
@@ -755,9 +931,11 @@ export function DashboardStats({
                           color: c.muted,
                         }}
                       >
-                        {mqttStatus === "Live"
+                        {deviceStatus === "Online"
                           ? "hardware online"
-                          : `status: ${mqttStatus}`}
+                          : deviceStatus === "Offline"
+                            ? "hardware offline"
+                            : "checking hardware"}
                       </Text>
                     </View>
                   </View>
@@ -780,7 +958,7 @@ export function DashboardStats({
                             { color: batteryCardInk },
                           ]}
                         >
-                          {batteryPct !== null ? Math.floor(batteryPct) : "--"}
+                          {Math.floor(safeBatteryPct)}
                         </Text>
                         <Text
                           style={[
@@ -790,22 +968,6 @@ export function DashboardStats({
                         >
                           %
                         </Text>
-                      </View>
-                      <View
-                        style={[
-                          st.batteryCardTrack,
-                          { backgroundColor: c.accentSoft },
-                        ]}
-                      >
-                        <View
-                          style={[
-                            st.batteryCardFill,
-                            {
-                              width: `${batteryPct !== null ? Math.min(100, Math.max(0, batteryPct)) : 0}%`,
-                              backgroundColor: c.accent,
-                            },
-                          ]}
-                        />
                       </View>
                     </>
                   )}
@@ -818,11 +980,26 @@ export function DashboardStats({
                       textAlign: "right",
                     }}
                   >
-                    {displayVoltage === "--" ? "-- V" : `${displayVoltage} V`}
+                    {safeVoltage} V
                   </Text>
                 </View>
               </View>
-              {usingGrid && (
+              {isDeviceOffline ? (
+                <View
+                  style={[st.batteryGridBanner, { backgroundColor: c.danger }]}
+                  accessibilityRole="text"
+                  accessibilityLabel="Hub offline. The displayed power mode is the last reported mode."
+                >
+                  <Ionicons
+                    name="cloud-offline-outline"
+                    size={scale(13)}
+                    color="#FFFFFF"
+                  />
+                  <Text style={st.batteryGridBannerText}>
+                    HUB OFFLINE — mode shown is last reported
+                  </Text>
+                </View>
+              ) : usingGrid ? (
                 <View style={st.batteryGridBanner}>
                   <Ionicons name="flash" size={scale(12)} color="#FFFFFF" />
                   <Text style={st.batteryGridBannerText}>
@@ -834,8 +1011,7 @@ export function DashboardStats({
                     color="#FFFFFF"
                   />
                 </View>
-              )}
-              {isShutdown && (
+              ) : isShutdown ? (
                 <View
                   style={[st.batteryGridBanner, { backgroundColor: "#DC2626" }]}
                   accessibilityRole="text"
@@ -846,395 +1022,365 @@ export function DashboardStats({
                     Shutdown — Grid and Battery Outputs Off
                   </Text>
                 </View>
-              )}
+              ) : null}
               <Text
                 style={[
                   st.batteryCardDescription,
                   {
-                    color: isShutdown
-                      ? "#DC2626"
-                      : usingGrid
-                        ? c.muted
-                        : batteryCardMutedInk,
+                    color: isDeviceOffline
+                      ? c.danger
+                      : isShutdown
+                        ? "#DC2626"
+                        : usingGrid
+                          ? c.muted
+                          : batteryCardMutedInk,
                   },
                 ]}
               >
-                {isShutdown
-                  ? "Power outputs are disabled. Tap to choose Grid or Battery."
-                  : usingGrid
-                    ? "Normally open logic: grid is active by default. Tap to change."
-                    : batteryPct !== null
-                      ? `live telemetry: 4s lifepo4 bank detected at ${batteryPct.toFixed(1)}% (${displayVoltage}v)`
-                      : "Awaiting hardware telemetry to detect battery..."}
+                {isDeviceOffline
+                  ? "The hub is offline. The power mode shown above may be outdated."
+                  : isShutdown
+                    ? "Power outputs are disabled. Tap to choose Grid or Battery."
+                    : usingGrid
+                      ? "Normally open logic: grid is active by default. Tap to change."
+                      : batteryPct !== null
+                        ? `live telemetry: 4s lifepo4 bank detected at ${safeBatteryPct.toFixed(1)}% (${safeVoltage}v)`
+                        : "Awaiting hardware telemetry to detect battery..."}
               </Text>
-              {!usingGrid && !isShutdown && (
-                <View style={st.batteryCardTapHint}>
-                  <Text
-                    style={[
-                      st.batteryCardTapText,
-                      { color: batteryCardMutedInk },
-                    ]}
-                  >
-                    Tap to open quick overrides
-                  </Text>
-                  <Ionicons
-                    name="chevron-forward"
-                    size={scale(11)}
-                    color={batteryCardMutedInk}
-                  />
-                </View>
-              )}
+              </View>
             </Card>
           </Pressable>
         </EnterView>
       </TourSpot>
 
-      <EnterView delay={150} style={st.dashboardCard}>
-        <View style={st.sectionTitleRow}>
-          <Ionicons name="speedometer" size={scale(15)} color={activeAccent} />
-          <Text style={[st.sectionTitle, { color: c.text }]}>
-            live grid consumption
-          </Text>
-        </View>
-        {/* No card: four readings on the page itself, separated by hairlines. */}
-        <View
-          style={{
-            borderColor: c.line,
-            borderWidth: 1,
-            borderRadius: scale(16),
-            overflow: "hidden",
-            paddingHorizontal: scale(10),
-            backgroundColor: c.surface,
-          }}
-        >
-          {[
-            [
-              {
-                label: "Voltage",
-                value: gridVoltage === null ? "--" : gridVoltage.toFixed(1),
-                unit: "V",
-                icon: "flash-outline" as const,
-              },
-              {
-                label: "Current",
-                value: gridCurrent === null ? "--" : gridCurrent.toFixed(3),
-                unit: "A",
-                icon: "pulse-outline" as const,
-              },
-            ],
-            [
-              {
-                label: "Power",
-                value: gridPower === null ? "--" : gridPower.toFixed(1),
-                unit: "W",
-                icon: "speedometer-outline" as const,
-              },
-              {
-                label: "Energy",
-                value:
-                  gridEnergyKwh === null ? "--" : gridEnergyKwh.toFixed(3),
-                unit: "kWh",
-                icon: "analytics-outline" as const,
-              },
-            ],
-          ].map((pair, rowIndex) => (
-            <View
-              key={rowIndex}
-              style={[
-                { flexDirection: "row" },
-                rowIndex > 0 && {
-                  borderTopWidth: StyleSheet.hairlineWidth,
-                  borderTopColor: c.line,
-                },
-              ]}
-            >
-              {pair.map((metric, colIndex) => (
-                <View
-                  key={metric.label}
-                  style={[
-                    {
-                      flex: 1,
-                      paddingVertical: scale(13),
-                      paddingLeft: colIndex === 0 ? scale(2) : scale(16),
-                      paddingRight: scale(8),
-                    },
-                    colIndex > 0 && {
-                      borderLeftWidth: StyleSheet.hairlineWidth,
-                      borderLeftColor: c.line,
-                    },
-                  ]}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: scale(5),
-                    }}
-                  >
-                    <Ionicons
-                      name={metric.icon}
-                      size={scale(12)}
-                      color={activeAccent}
-                    />
-                    <Text
-                      style={{
-                        color: c.muted,
-                        fontSize: scale(8.5),
-                        fontFamily: fonts.semibold,
-                      }}
-                    >
-                      {metric.label}
-                    </Text>
-                  </View>
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "baseline",
-                      gap: scale(4),
-                      marginTop: scale(6),
-                    }}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        color: c.text,
-                        fontSize: scale(21),
-                        fontFamily: fonts.extrabold,
-                        flexShrink: 1,
-                      }}
-                    >
-                      {metric.value}
-                    </Text>
-                    <Text
-                      style={{
-                        color: c.muted,
-                        fontSize: scale(9),
-                        fontFamily: fonts.medium,
-                      }}
-                    >
-                      {metric.unit}
-                    </Text>
-                  </View>
-                </View>
-              ))}
-            </View>
-          ))}
-        </View>
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: scale(5),
-            marginTop: scale(8),
-          }}
-        >
-          {mqttStatus === "Live" && <LiveDot color={BRAND_ORANGE_DARK} />}
-          <Text
-            style={{
-              color: c.muted,
-              fontSize: scale(8),
-              fontFamily: fonts.medium,
-              flex: 1,
-            }}
-          >
-            {mqttStatus === "Live"
-              ? "Live PZEM-004T readings · energy is the meter's cumulative kWh"
-              : `Waiting for device telemetry · status: ${mqttStatus}`}
-          </Text>
-        </View>
-      </EnterView>
-
-      <EnterView delay={180} style={st.dashboardCard}>
-        <View
-          style={[
-            st.sectionTitleRow,
-            { justifyContent: "space-between", zIndex: 10, elevation: 10 },
-          ]}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: scale(6) }}>
-            <Ionicons name="analytics" size={scale(15)} color={activeAccent} />
+      <TourSpot id="grid-consumption">
+        <EnterView delay={150} style={st.dashboardCard}>
+          <View style={st.sectionTitleRow}>
+            <Ionicons name="speedometer" size={scale(15)} color={activeAccent} />
             <Text style={[st.sectionTitle, { color: c.text }]}>
-              Energy Generation
+              live grid consumption
             </Text>
           </View>
-          <View style={st.statsFilterWrap}>
-            <Pressable
-              onPress={() => setRangeMenuOpen((open) => !open)}
-              style={[
-                st.statsFilterButton,
-                { backgroundColor: c.surface, borderColor: c.line },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={`generation date range: ${selectedConsumption.label}`}
+          {/* Four separate colour-coded cards, 2 rows x 2 columns. */}
+          <View style={{ gap: scale(9) }}>
+            {[
+              [
+                { label: "Voltage", value: formatTelemetryValue(gridVoltage, 1), unit: "V", kind: "voltage" as const, raw: gridVoltage },
+                { label: "Current", value: formatTelemetryValue(gridCurrent, 3), unit: "A", kind: "current" as const, raw: gridCurrent },
+              ],
+              [
+                { label: "Power", value: formatTelemetryValue(gridPower, 1), unit: "W", kind: "power" as const, raw: gridPower },
+                { label: "Energy", value: formatTelemetryValue(gridEnergyKwh, 3), unit: "kWh", kind: "energy" as const, raw: gridEnergyKwh },
+              ],
+            ].map((pair, rowIndex) => (
+              <View key={rowIndex} style={{ flexDirection: "row", gap: scale(9) }}>
+                {pair.map((metric) => {
+                  const live = deviceStatus === "Online";
+                  const tone = METRIC_ACCENT[metric.kind];
+                  return (
+                    <View
+                      key={metric.label}
+                      style={{
+                        flex: 1,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: scale(4),
+                        minHeight: scale(84),
+                        borderRadius: 0,
+                        backgroundColor: mode === "dark" ? c.surface : "#FFFFFF",
+                        borderWidth: 0,
+                        borderColor: "transparent",
+                        shadowOpacity: 0,
+                        shadowRadius: 0,
+                        elevation: 0,
+                        paddingVertical: scale(10),
+                        paddingLeft: scale(4),
+                        paddingRight: scale(10),
+                      }}
+                    >
+                      <MetricScene3D
+                        kind={metric.kind}
+                        value={metric.raw}
+                        live={live}
+                        dark={mode === "dark"}
+                        size={scale(62)}
+                        uid={`gm-${metric.kind}`}
+                      />
+                      <View style={{ flex: 1 }}>
+                        <Text
+                          style={{
+                            color: tone,
+                            fontSize: scale(8.5),
+                            letterSpacing: 0.8,
+                            fontFamily: fonts.extrabold,
+                          }}
+                        >
+                          {metric.label.toUpperCase()}
+                        </Text>
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "baseline",
+                            gap: scale(3),
+                            marginTop: scale(3),
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.6}
+                            style={{
+                              color: c.text,
+                              fontSize: scale(22),
+                              fontFamily: fonts.extrabold,
+                              flexShrink: 1,
+                            }}
+                          >
+                            {metric.value}
+                          </Text>
+                          <Text
+                            style={{
+                              color: c.muted,
+                              fontSize: scale(9),
+                              fontFamily: fonts.medium,
+                            }}
+                          >
+                            {metric.unit}
+                          </Text>
+                        </View>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            ))}
+          </View>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: scale(5),
+              marginTop: scale(8),
+            }}
+          >
+            {deviceStatus === "Online" && <LiveDot color={c.ok} />}
+            <Text
+              style={{
+                color: c.muted,
+                fontSize: scale(8),
+                fontFamily: fonts.medium,
+                flex: 1,
+              }}
             >
-              <Ionicons
-                name="calendar-outline"
-                size={scale(11)}
-                color={activeAccent}
-              />
-              <Text style={[st.statsFilterButtonText, { color: c.text }]}>
-                {selectedConsumption.label}
+              {deviceStatus === "Online"
+                ? "Live PZEM-004T readings · energy is the meter's cumulative kWh"
+                : deviceStatus === "Offline"
+                  ? "Device offline · readings may be outdated"
+                  : "Waiting for device telemetry"}
+            </Text>
+          </View>
+        </EnterView>
+      </TourSpot>
+
+      <TourSpot id="consumption-graph">
+        <EnterView delay={180} style={st.dashboardCard}>
+          <View
+            style={[
+              st.sectionTitleRow,
+              { justifyContent: "space-between", zIndex: 10, elevation: 10 },
+            ]}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: scale(6) }}>
+              <Ionicons name="analytics" size={scale(15)} color={activeAccent} />
+              <Text style={[st.sectionTitle, { color: c.text }]}>
+                Energy Generation
               </Text>
-              <Ionicons
-                name={rangeMenuOpen ? "chevron-up" : "chevron-down"}
-                size={scale(10)}
-                color={c.muted}
-              />
-            </Pressable>
-            {rangeMenuOpen && (
-              <View
+            </View>
+            <View style={st.statsFilterWrap}>
+              <Pressable
+                onPress={() => setRangeMenuOpen((open) => !open)}
                 style={[
-                  st.statsFilterMenu,
+                  st.statsFilterButton,
                   { backgroundColor: c.surface, borderColor: c.line },
                 ]}
+                accessibilityRole="button"
+                accessibilityLabel={`generation date range: ${selectedConsumption.label}`}
               >
-                {(
-                  Object.keys(
-                    consumptionData,
-                  ) as (keyof typeof consumptionData)[]
-                ).map((range) => (
-                  <Pressable
-                    key={range}
-                    onPress={() => {
-                      setConsumptionRange(range);
-                      setRangeMenuOpen(false);
-                    }}
-                    style={st.rangeOption}
-                  >
-                    <Text
-                      style={[
-                        st.rangeOptionText,
-                        {
-                          color:
-                            range === consumptionRange ? activeAccent : c.muted,
-                        },
-                      ]}
-                    >
-                      {consumptionData[range].label}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-            )}
-          </View>
-        </View>
-        <Card
-          mode={mode}
-          style={[
-            st.balanceChartCard,
-            {
-              backgroundColor: c.surface,
-              borderColor: c.line,
-              shadowColor: activeAccent,
-            },
-          ]}
-        >
-          <View style={st.balanceChartHeader}>
-            <View>
-              <Text style={[st.balanceChartEyebrow, { color: c.muted }]}>
-                Generation Trend
-              </Text>
-              <View style={st.balanceChartValueRow}>
-                <CountUpText
-                  value={selectedConsumption.kwh}
-                  decimals={4}
-                  style={[st.balanceChartValue, { color: c.text }]}
+                <Ionicons
+                  name="calendar-outline"
+                  size={scale(11)}
+                  color={activeAccent}
                 />
-                <Text style={[st.balanceChartValue, { color: c.text }]}>
-                  kWh
+                <Text style={[st.statsFilterButtonText, { color: c.text }]}>
+                  {selectedConsumption.label}
+                </Text>
+                <Ionicons
+                  name={rangeMenuOpen ? "chevron-up" : "chevron-down"}
+                  size={scale(10)}
+                  color={c.muted}
+                />
+              </Pressable>
+              {rangeMenuOpen && (
+                <View
+                  style={[
+                    st.statsFilterMenu,
+                    { backgroundColor: c.surface, borderColor: c.line },
+                  ]}
+                >
+                  {(
+                    Object.keys(
+                      consumptionData,
+                    ) as (keyof typeof consumptionData)[]
+                  ).map((range) => (
+                    <Pressable
+                      key={range}
+                      onPress={() => {
+                        setConsumptionRange(range);
+                        setRangeMenuOpen(false);
+                      }}
+                      style={st.rangeOption}
+                    >
+                      <Text
+                        style={[
+                          st.rangeOptionText,
+                          {
+                            color:
+                              range === consumptionRange ? activeAccent : c.muted,
+                          },
+                        ]}
+                      >
+                        {consumptionData[range].label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+            </View>
+          </View>
+          <Card
+            mode={mode}
+            style={[
+              st.balanceChartCard,
+              {
+                backgroundColor: c.surface,
+                borderColor: c.line,
+                borderWidth: StyleSheet.hairlineWidth,
+                borderRadius: scale(14),
+                paddingVertical: scale(8),
+                paddingHorizontal: scale(10),
+                shadowOpacity: 0,
+                elevation: 0,
+              },
+            ]}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <View
+                style={{
+                  flex: 1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: scale(6),
+                }}
+              >
+                <MetricScene3D
+                  kind="energy"
+                  value={selectedConsumption.kwh}
+                  live={deviceStatus === "Online"}
+                  dark={mode === "dark"}
+                  size={scale(60)}
+                  uid="gen-kwh"
+                />
+                <View>
+                  <View style={st.balanceChartValueRow}>
+                    <CountUpText
+                      value={selectedConsumption.kwh}
+                      decimals={4}
+                      style={[st.balanceChartValue, { color: c.text }]}
+                    />
+                    <Text style={[st.balanceChartValue, { color: c.text }]}>
+                      kWh
+                    </Text>
+                  </View>
+                  <Text style={[st.balanceChartPeriod, { color: c.muted }]}>
+                    {selectedConsumption.label.toLowerCase()} generation
+                  </Text>
+                </View>
+              </View>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: scale(3),
+                }}
+              >
+                <Ionicons
+                  name={
+                    selectedConsumption.delta.startsWith("-")
+                      ? "trending-down"
+                      : "trending-up"
+                  }
+                  size={scale(11)}
+                  color={activeAccent}
+                />
+                <Text
+                  style={{
+                    color: activeAccent,
+                    fontSize: scale(9),
+                    fontFamily: fonts.medium,
+                  }}
+                >
+                  {selectedConsumption.delta}
                 </Text>
               </View>
-              <Text style={[st.balanceChartPeriod, { color: c.muted }]}>
-                {selectedConsumption.label.toLowerCase()} generation
-              </Text>
             </View>
             <View
-              style={[
-                st.balanceChartChange,
-                {
-                  backgroundColor: usingGrid ? c.accentSoft : c.accentSoft,
-                },
-              ]}
+              style={{
+                aspectRatio: GENERATION_CHART_W / GENERATION_CHART_H,
+                marginTop: scale(2),
+              }}
             >
-              <Ionicons
-                name={
-                  selectedConsumption.delta.startsWith("-")
-                    ? "trending-down"
-                    : "trending-up"
-                }
-                size={scale(11)}
-                color={activeAccent}
+              <GenerationChart
+                trend={generationTrend}
+                accent={activeAccent}
+                grid={c.line}
+                muted={c.muted}
+                dark={mode === "dark"}
+                progress={graphProgress}
+                uid="gen"
               />
-              <Text
-                style={[st.balanceChartChangeText, { color: activeAccent }]}
-              >
-                {selectedConsumption.delta}
-              </Text>
             </View>
-          </View>
-          <View style={st.balanceGraph}>
-            <Svg viewBox="0 0 320 88" width="100%" height="100%">
-              <Defs>
-                <SvgGradient id="balanceArea" x1="0" y1="0" x2="0" y2="1">
-                  <Stop
-                    offset="0"
-                    stopColor={activeAccent}
-                    stopOpacity="0.38"
-                  />
-                  <Stop offset="1" stopColor={activeAccent} stopOpacity="0" />
-                </SvgGradient>
-              </Defs>
-              <Line
-                x1="0"
-                y1="78"
-                x2="320"
-                y2="78"
-                stroke={c.line}
-                strokeWidth="1"
-              />
-              <Path d={generationArea} fill="url(#balanceArea)" />
-              <AnimatedPath
-                d={generationLine}
-                fill="none"
-                stroke={activeAccent}
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                strokeDasharray="430"
-                strokeDashoffset={graphProgress.interpolate({
-                  inputRange: [0, 1],
-                  outputRange: [430, 0],
-                })}
-              />
-            </Svg>
-            <View style={st.balanceChartLabels}>
-              <Text
-                style={[
-                  st.balanceChartLabel,
-                  st.balanceChartLabelStart,
-                  { color: activeAccent },
-                ]}
-              >
-                6 days ago
-              </Text>
-              <Text style={[st.balanceChartLabel, { color: activeAccent }]}>
-                4 days ago
-              </Text>
-              <Text style={[st.balanceChartLabel, { color: activeAccent }]}>
-                2 days ago
-              </Text>
-              <Text
-                style={[
-                  st.balanceChartLabel,
-                  st.balanceChartLabelEnd,
-                  { color: activeAccent },
-                ]}
-              >
-                today
-              </Text>
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "space-between",
+                paddingHorizontal: scale(2),
+                marginTop: scale(2),
+              }}
+            >
+              {["6 days ago", "4 days ago", "2 days ago", "today"].map(
+                (label) => (
+                  <Text
+                    key={label}
+                    style={{
+                      color: c.muted,
+                      fontSize: scale(8),
+                      fontFamily: fonts.medium,
+                    }}
+                  >
+                    {label}
+                  </Text>
+                ),
+              )}
             </View>
-          </View>
-        </Card>
-      </EnterView>
+          </Card>
+        </EnterView>
+      </TourSpot>
     </>
   );
 }

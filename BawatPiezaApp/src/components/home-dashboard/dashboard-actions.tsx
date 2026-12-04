@@ -314,7 +314,7 @@ export function DashboardActions({
       </View>
 
       <EnterView delay={270} style={st.zonesSection}>
-        <TourSpot id="zones">
+        <TourSpot id="room-controls">
           <View
             pointerEvents={isActive ? "auto" : "none"}
             style={[!isActive && { opacity: 0.6 }]}

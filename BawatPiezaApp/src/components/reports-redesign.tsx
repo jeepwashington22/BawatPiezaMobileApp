@@ -1,240 +1,699 @@
-import { useState } from 'react';
-import { Pressable, StyleSheet, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, DeviceEventEmitter, Modal, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppText as Text } from './app-text';
 import { Ionicons } from '@expo/vector-icons';
-import { LinearGradient } from 'expo-linear-gradient';
-import Svg, { Defs, Line, LinearGradient as SvgGradient, Path, Stop } from 'react-native-svg';
 
 import { ScreenShell } from './screen-shell';
 import { TopBar } from './top-bar';
-import { HeroGlow } from './hero-glow';
 import { Card, scale } from './glass-ui';
+import { TileLoader } from './tile-loader';
 import { fonts, useTheme, type ThemeColors } from '../theme';
-import { CountUpText } from './count-up-text';
+import { supabase } from '../lib/supabase';
+import { apiFetch } from '../lib/api';
+import { TileHeatScene } from './home-dashboard/tile-heat-scene-adaptive';
+import { WeatherSky } from './home-dashboard/weather-sky';
+import { WeatherWidget } from './home-dashboard/stats-and-battery';
+import {
+  DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
+  loadConfiguredDashboardZones,
+  loadInstalledDashboardTileCount,
+} from './home-dashboard/dashboard-scene-config';
+import type { DashboardZone } from './home-dashboard/dashboard-actions';
+import { useDashboardWeather } from '../hooks/use-dashboard-weather';
+import { getMoonPhaseFraction, getSolarClockState, type SkyKind } from '../lib/weather';
+import {
+  ConsumptionChart,
+  KpiMeter,
+  PowerMixVisual,
+  ReportKpiIcon,
+  type KpiKind,
+} from './report-visuals';
 
-const FORECAST = [12, 37, 29, 34, 26, 31, 42, 20, 15, 25, 29, 12, 30, 35, 15];
-const TREND = [58, 88, 60, 88, 72, 94, 47];
-const DAYS = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
 
-type ReportRange = 'today' | 'week' | 'month';
+type ReportRange = 'day' | 'month' | 'year';
 
-type HeroMetric = {
-  key: 'harvested' | 'savings';
-  icon: keyof typeof Ionicons.glyphMap;
-  label: string;
-  prefix?: string;
-  suffix?: string;
-  desc: string;
-  values: Record<ReportRange, string>;
+type EnergyAnalytics = {
+  total_consumption_kwh: number;
+  battery_consumption_kwh: number;
+  grid_consumption_kwh: number;
+  piezo_generated_kwh: number;
+  grid_offset_percent: number;
+  actual_grid_bill_php: number;
+  saved_bill_php: number;
+  baseline_bill_without_piezo_php: number;
+  breakdown: Record<string, unknown>[];
+  available_years: number[];
 };
 
-// The hero carousel: [kWh harvested] <-> [billing impact].
-// Billing impact is the default view, so the left arrow steps back to kWh
-// harvested (and the right arrow returns).
-const METRICS: HeroMetric[] = [
-  {
-    key: 'harvested',
-    icon: 'flash',
-    label: 'kWh harvested',
-    suffix: 'kWh',
-    desc: 'Kinetic energy captured across all zones',
-    values: { today: '30', week: '214', month: '890' },
-  },
-  {
-    key: 'savings',
-    icon: 'wallet',
-    label: 'Billing impact',
-    prefix: '\u20B1',
-    desc: 'Meralco savings from harvested energy',
-    values: { today: '114', week: '688', month: '2,314' },
-  },
-];
+function formatEnergy(kwh: number, unit: 'Wh' | 'kWh'): string {
+  const amount = Number.isFinite(kwh) && kwh > 0
+    ? unit === 'Wh' ? kwh * 1000 : kwh
+    : 0;
+  const formatted = new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: unit === 'Wh' ? 2 : 6,
+  }).format(amount);
+  return `${formatted} ${unit}`;
+}
+
+function positiveEnergyValue(value: unknown): number {
+  const amount = Number(value);
+  return Number.isFinite(amount) ? Math.max(0, amount) : 0;
+}
+
+/** Short form for tight SVG labels (full precision stays in the KPI cards). */
+function formatEnergyCompact(kwh: number, unit: 'Wh' | 'kWh'): string {
+  const amount = Number.isFinite(kwh) && kwh > 0 ? (unit === 'Wh' ? kwh * 1000 : kwh) : 0;
+  const formatted = new Intl.NumberFormat('en-US', {
+    maximumFractionDigits: unit === 'Wh' ? (amount >= 100 ? 0 : 2) : 3,
+  }).format(amount);
+  return `${formatted} ${unit}`;
+}
 
 export function ReportsRedesign() {
   const { colors: c, mode } = useTheme();
-  const [range, setRange] = useState<ReportRange>('today');
-  // Default to the billing impact slide; the left arrow reveals kWh harvested.
-  const [metricIndex, setMetricIndex] = useState(1);
-  const active = METRICS[metricIndex];
+  const now = new Date();
+  const [range, setRange] = useState<ReportRange>('day');
+  const [selectedDate, setSelectedDate] = useState(now.toISOString().slice(0, 10));
+  const [selectedMonth, setSelectedMonth] = useState(now.getMonth() + 1);
+  const [selectedYear, setSelectedYear] = useState(now.getFullYear());
+  const [analytics, setAnalytics] = useState<EnergyAnalytics | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [initialAnalyticsReady, setInitialAnalyticsReady] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const [energyUnit, setEnergyUnit] = useState<'Wh' | 'kWh'>('Wh');
+  const [zones, setZones] = useState<DashboardZone[]>([]);
+  const [installedTileCount, setInstalledTileCount] = useState(0);
+  const [sceneConfigReady, setSceneConfigReady] = useState(false);
+  const [weatherClockMs, setWeatherClockMs] = useState(() => Date.now());
+  const [skyPreview, setSkyPreview] = useState<SkyKind | null>(null);
+  const [billInfoOpen, setBillInfoOpen] = useState(false);
+  const weather = useDashboardWeather();
 
-  const goPrev = () => setMetricIndex((i) => (i - 1 + METRICS.length) % METRICS.length);
-  const goNext = () => setMetricIndex((i) => (i + 1) % METRICS.length);
+  useEffect(() => {
+    const timer = setInterval(() => setWeatherClockMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
 
-  // Hero (glow header) colours — same warm ink language as the home dashboard,
-  // so the glow stays legible on BOTH themes.
+  useEffect(() => {
+    let cancelled = false;
+    let latestRequestId = 0;
+    const loadSceneConfiguration = async () => {
+      const requestId = ++latestRequestId;
+      try {
+        const hubId = await AsyncStorage.getItem('bawatpieza_hub_id');
+        const [configuredZones, tileCount] = await Promise.all([
+          loadConfiguredDashboardZones(hubId),
+          loadInstalledDashboardTileCount(hubId),
+        ]);
+        if (!cancelled && requestId === latestRequestId) {
+          setZones(configuredZones);
+          setInstalledTileCount(tileCount);
+        }
+      } catch (error) {
+        if (!cancelled && requestId === latestRequestId) {
+          console.warn('[reports] failed to load dashboard scene configuration', error);
+        }
+      } finally {
+        if (!cancelled && requestId === latestRequestId) setSceneConfigReady(true);
+      }
+    };
+
+    const subscription = DeviceEventEmitter.addListener(
+      DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
+      () => void loadSceneConfiguration(),
+    );
+    void loadSceneConfiguration();
+    return () => {
+      cancelled = true;
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    let requestActive = false;
+    let hasLoaded = false;
+    const loadAnalytics = async () => {
+      if (requestActive) return;
+      requestActive = true;
+      if (!hasLoaded) setLoading(true);
+      try {
+        const hubId = await AsyncStorage.getItem('bawatpieza_hub_id');
+        const token = (await supabase.auth.getSession()).data.session?.access_token;
+        if (!hubId) throw new Error('No paired hub is selected.');
+        if (!token) throw new Error('Sign in to load energy analytics.');
+        const params = new URLSearchParams({ mode: range });
+        if (range === 'day') params.set('date', selectedDate);
+        if (range === 'month') {
+          params.set('month', String(selectedMonth));
+          params.set('year', String(selectedYear));
+        }
+        if (range === 'year') params.set('year', String(selectedYear));
+        const response = await apiFetch(
+          `/api/v1/telemetry/hubs/${encodeURIComponent(hubId)}/energy-analytics?${params}`,
+          { headers: { Authorization: `Bearer ${token}` }, timeoutMs: 8_000, cacheTtlMs: 0 },
+        );
+        const json = await response.json().catch(() => null) as
+          | (EnergyAnalytics & { ok?: boolean; message?: string; error?: string })
+          | null;
+        if (!response.ok) {
+          throw new Error(json?.message ?? json?.error ?? `Analytics request failed (${response.status}).`);
+        }
+        if (!json) throw new Error('The analytics response was empty.');
+        if (!cancelled) {
+          setAnalytics(json);
+          setAnalyticsError(null);
+        }
+      } catch (error) {
+        if (!cancelled) {
+          const message = error instanceof Error ? error.message : String(error);
+          setAnalyticsError(message);
+          console.warn('[reports] failed to load energy analytics', error);
+        }
+      } finally {
+        requestActive = false;
+        hasLoaded = true;
+        if (!cancelled) {
+          setLoading(false);
+          setInitialAnalyticsReady(true);
+        }
+      }
+    };
+
+    void loadAnalytics();
+    const refreshInterval = setInterval(() => void loadAnalytics(), 5_000);
+    return () => {
+      cancelled = true;
+      clearInterval(refreshInterval);
+    };
+  }, [range, selectedDate, selectedMonth, selectedYear]);
+
+  // Hero header colours use the dashboard's warm ink palette in both themes.
   const heroInk = mode === 'dark' ? '#FFFFFF' : '#2B1205';
   const heroInkSoft = mode === 'dark' ? 'rgba(255,255,255,0.70)' : 'rgba(43,18,5,0.72)';
-  const heroTrack = mode === 'dark' ? 'rgba(255,255,255,0.14)' : 'rgba(43,18,5,0.16)';
-  const heroBtnBg = mode === 'dark' ? 'rgba(255,255,255,0.10)' : 'rgba(255,255,255,0.55)';
-  const heroBtnBorder = mode === 'dark' ? 'rgba(255,255,255,0.22)' : 'rgba(255,255,255,0.85)';
+  const breakdown = analytics?.breakdown ?? [];
+  const batteryKwh = analytics?.battery_consumption_kwh ?? 0;
+  const gridKwh = analytics?.grid_consumption_kwh ?? 0;
+  const offsetPct = Math.min(100, Math.max(0, analytics?.grid_offset_percent ?? 0));
+  const totalKwh = batteryKwh + gridKwh;
+  const piezoKwh = analytics?.piezo_generated_kwh ?? 0;
+  const pctOf = (v: number) => (totalKwh > 0 ? `${Math.round((v / totalKwh) * 100)}% of load` : undefined);
+  const batteryShare = totalKwh > 0 ? batteryKwh / totalKwh : undefined;
+  const reportPowerMode = totalKwh > 0
+    ? batteryKwh >= gridKwh ? 'battery' : 'grid'
+    : null;
+  const liveWeatherReport = weather.status === 'ready' ? weather.report : null;
+  const activeSky = skyPreview ?? liveWeatherReport?.sky ?? null;
+  const solarClock = liveWeatherReport
+    ? getSolarClockState(
+        weatherClockMs,
+        liveWeatherReport.timeZone,
+        liveWeatherReport.sunriseTime,
+        liveWeatherReport.sunsetTime,
+        liveWeatherReport.isDay,
+      )
+    : null;
+  const baselineBill = analytics?.baseline_bill_without_piezo_php ?? 0;
+  const billRatio = (value: number) => (baselineBill > 0 ? value / baselineBill : 0);
+  const chartPoints = breakdown.slice(0, 31).map((item, index) => {
+    const key = String(item.date ?? item.month ?? index);
+    return {
+      key,
+      label: String(item.label ?? key).slice(0, 3).toUpperCase(),
+      battery: positiveEnergyValue(item.battery_kwh),
+      grid: positiveEnergyValue(item.grid_kwh),
+    };
+  });
+
+  if (!initialAnalyticsReady || !sceneConfigReady) {
+    return (
+      <ScreenShell title="Reports" scroll={false} showNoDeviceNotice>
+        <View style={styles.initialLoading}>
+          <TileLoader label="Loading your energy report..." size="md" />
+        </View>
+      </ScreenShell>
+    );
+  }
 
   return (
     <ScreenShell showNoDeviceNotice>
-      {/* ============ HERO: GLASS TOP BAR + BILLING IMPACT ON A GLOW ============ */}
+      {/* ============ PERIOD FILTERS + 3D ENERGY SIMULATION ============ */}
       <View style={styles.hero}>
-        <HeroGlow mode={mode} intensity={1} bleedBottom={scale(40)} />
         <TopBar gutter={0} title="Reports" glass />
 
-        {/* Period selector — kept at the top, above the metric it controls */}
-        <View style={styles.heroPeriodRow}>
+        {/* Period selector stays above the visualization and report cards. */}
+        <View style={styles.ddRow}>
           <Text style={[styles.heroPeriodLabel, { color: heroInkSoft }]}>PERIOD</Text>
-          <View style={styles.rangeTabs}>
-            {(['today', 'week', 'month'] as ReportRange[]).map((item) => (
-              <Pressable key={item} onPress={() => setRange(item)}>
-                <View style={[styles.rangeChip, range === item && { backgroundColor: mode === 'dark' ? 'rgba(96,165,250,0.22)' : '#DBEAFE', borderColor: mode === 'dark' ? 'rgba(147,197,253,0.50)' : '#93C5FD' }]}>
-                  <Text style={[styles.rangeText, { color: range === item ? (mode === 'dark' ? '#BFDBFE' : '#1D4ED8') : heroInkSoft }]}>{item === 'today' ? 'Today' : item === 'week' ? '7D' : '30D'}</Text>
-                </View>
-              </Pressable>
-            ))}
+          <HeroDropdown
+            selected={range}
+            options={[
+              { key: 'day', label: 'Daily' },
+              { key: 'month', label: 'Monthly' },
+              { key: 'year', label: 'Yearly' },
+            ]}
+            onSelect={(key) => setRange(key as ReportRange)}
+            dark={mode === 'dark'}
+            ink={heroInk}
+            inkSoft={heroInkSoft}
+          />
+        </View>
+
+        <View style={styles.ddRow}>
+          <HeroDropdown
+            prefix="Unit"
+            align="left"
+            selected={energyUnit}
+            options={[
+              { key: 'Wh', label: 'Watt-hour (Wh)' },
+              { key: 'kWh', label: 'Kilowatt-hour (kWh)' },
+            ]}
+            onSelect={(key) => setEnergyUnit(key as 'Wh' | 'kWh')}
+            dark={mode === 'dark'}
+            ink={heroInk}
+            inkSoft={heroInkSoft}
+          />
+
+          <View style={styles.dateNav}>
+            {range === 'day' ? (
+              <>
+                <Pressable
+                  onPress={() => {
+                    const date = new Date(`${selectedDate}T00:00:00`);
+                    date.setDate(date.getDate() - 1);
+                    setSelectedDate(date.toISOString().slice(0, 10));
+                  }}
+                  style={styles.filterArrow}
+                  hitSlop={scale(6)}
+                >
+                  <Ionicons name="chevron-back" size={scale(14)} color={heroInk} />
+                </Pressable>
+                <Text style={[styles.filterValue, { color: heroInk, minWidth: scale(66) }]}>{selectedDate}</Text>
+                <Pressable
+                  onPress={() => {
+                    const date = new Date(`${selectedDate}T00:00:00`);
+                    date.setDate(date.getDate() + 1);
+                    setSelectedDate(date.toISOString().slice(0, 10));
+                  }}
+                  style={styles.filterArrow}
+                  hitSlop={scale(6)}
+                >
+                  <Ionicons name="chevron-forward" size={scale(14)} color={heroInk} />
+                </Pressable>
+              </>
+            ) : (
+              <>
+                {range === 'month' ? (
+                  <>
+                    <Pressable onPress={() => setSelectedMonth((selectedMonth + 10) % 12 + 1)} style={styles.filterArrow} hitSlop={scale(6)}>
+                      <Ionicons name="chevron-back" size={scale(14)} color={heroInk} />
+                    </Pressable>
+                    <Text style={[styles.filterValue, { color: heroInk }]}>
+                      {['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][selectedMonth - 1]}
+                    </Text>
+                    <Pressable onPress={() => setSelectedMonth((selectedMonth % 12) + 1)} style={styles.filterArrow} hitSlop={scale(6)}>
+                      <Ionicons name="chevron-forward" size={scale(14)} color={heroInk} />
+                    </Pressable>
+                    <View style={styles.dateSep} />
+                  </>
+                ) : null}
+                <Pressable onPress={() => setSelectedYear((year) => year - 1)} style={styles.filterArrow} hitSlop={scale(6)}>
+                  <Ionicons name="chevron-back" size={scale(14)} color={heroInk} />
+                </Pressable>
+                <Text style={[styles.filterValue, { color: heroInk }]}>{selectedYear}</Text>
+                <Pressable onPress={() => setSelectedYear((year) => year + 1)} style={styles.filterArrow} hitSlop={scale(6)}>
+                  <Ionicons name="chevron-forward" size={scale(14)} color={heroInk} />
+                </Pressable>
+              </>
+            )}
           </View>
         </View>
 
-        <View style={styles.heroBody}>
-          <View style={styles.heroCarousel}>
-            <Pressable
-              onPress={goPrev}
-              hitSlop={8}
-              style={[styles.heroArrow, { backgroundColor: heroBtnBg, borderColor: heroBtnBorder }]}
-              accessibilityRole="button"
-              accessibilityLabel="Show kWh harvested"
-            >
-              <Ionicons name="chevron-back" size={scale(18)} color={heroInk} />
-            </Pressable>
-
-            <View style={styles.heroCenter}>
-              <View style={styles.heroLabelRow}>
-                <Ionicons name={active.icon} size={scale(14)} color={heroInkSoft} />
-                <Text style={[styles.heroLabel, { color: heroInkSoft }]}>{active.label}</Text>
-              </View>
-
-              <View style={styles.heroNumberRow}>
-                {active.prefix ? (
-                  <Text style={[styles.heroPrefix, { color: heroInkSoft }]}>{active.prefix}</Text>
-                ) : null}
-                <CountUpText
-                  value={Number(active.values[range].replace(/,/g, ''))}
-                  style={[styles.heroNumber, { color: heroInk }]}
-                />
-                {active.suffix ? (
-                  <Text style={[styles.heroUnit, { color: heroInkSoft }]}>{active.suffix}</Text>
-                ) : null}
-              </View>
-
-              <Text style={[styles.heroDesc, { color: heroInkSoft }]}>{active.desc}</Text>
+        <View style={styles.simulationCard}>
+          <View style={styles.simulationHeader}>
+            <View style={styles.simulationHeading}>
+              <Text style={[styles.cardTitle, { color: c.text }]}>Energy Flow Simulation</Text>
+              <Text style={[styles.cardSubtitle, { color: c.muted }]}>
+                Tiles, battery and grid · current local weather
+              </Text>
             </View>
-
-            <Pressable
-              onPress={goNext}
-              hitSlop={8}
-              style={[styles.heroArrow, { backgroundColor: heroBtnBg, borderColor: heroBtnBorder }]}
-              accessibilityRole="button"
-              accessibilityLabel="Show billing impact"
-            >
-              <Ionicons name="chevron-forward" size={scale(18)} color={heroInk} />
-            </Pressable>
+            <View style={[styles.simulationBadge, { backgroundColor: mode === 'dark' ? '#1D2937' : '#EEF3F8' }]}>
+              <Text style={[styles.simulationBadgeText, { color: c.muted }]}>
+                {reportPowerMode === 'battery' ? 'BATTERY' : reportPowerMode === 'grid' ? 'GRID' : 'NO DATA'}
+              </Text>
+            </View>
           </View>
-
-          <View style={styles.heroDots}>
-            {METRICS.map((metric, index) => (
+          <View style={styles.sceneWrapper}>
+            {sceneConfigReady ? (
+              <View pointerEvents="none">
+                <TileHeatScene
+                  mode={mode}
+                  isActive={totalKwh > 0}
+                  deviceStatus="Connecting..."
+                  visualizationOnly
+                  installedTileCount={installedTileCount}
+                  footsteps={0}
+                  batteryPct={null}
+                  activeTile={null}
+                  bulbs={zones.map((zone) => zone.on)}
+                  roomNames={zones.map((zone) => zone.name)}
+                  roomSites={zones.map((zone) => zone.site)}
+                  powerMode={reportPowerMode}
+                  callouts={{
+                    tiles: { label: 'TILES GENERATED', value: formatEnergyCompact(piezoKwh, energyUnit) },
+                    battery: {
+                      label: batteryKwh > 0 ? 'DISCHARGING' : 'BATTERY',
+                      value: formatEnergyCompact(batteryKwh, energyUnit),
+                      sub: pctOf(batteryKwh),
+                      tone: '#F5A220',
+                    },
+                    grid: {
+                      label: gridKwh > 0 ? 'GRID IMPORTING' : 'GRID',
+                      value: formatEnergyCompact(gridKwh, energyUnit),
+                      sub: pctOf(gridKwh),
+                      tone: '#22C55E',
+                    },
+                    home: {
+                      label: 'ROOM LOAD',
+                      value: formatEnergyCompact(totalKwh, energyUnit),
+                      sub: totalKwh > 0 ? `${offsetPct.toFixed(0)}% battery offset` : undefined,
+                    },
+                  }}
+                />
+              </View>
+            ) : (
               <View
-                key={metric.key}
-                style={[styles.heroDot, { backgroundColor: index === metricIndex ? heroInk : heroTrack }]}
-              />
-            ))}
+                style={[styles.sceneLoading, { backgroundColor: mode === 'dark' ? 'rgba(255,255,255,0.025)' : 'rgba(15,23,42,0.025)' }]}
+                accessibilityRole="progressbar"
+                accessibilityLabel="Loading room layout"
+              >
+                <ActivityIndicator size="small" color={c.muted} />
+                <Text style={[styles.sceneLoadingText, { color: c.muted }]}>Loading room layout…</Text>
+              </View>
+            )}
+            <WeatherSky
+              sky={activeSky}
+              dark={mode === 'dark'}
+              isDay={solarClock?.isDay ?? liveWeatherReport?.isDay ?? true}
+              dayProgress={solarClock?.dayProgress ?? 0.85}
+              nightProgress={solarClock?.nightProgress ?? 0.15}
+              moonPhase={getMoonPhaseFraction(weatherClockMs)}
+              cloudCoverPct={liveWeatherReport?.cloudCoverPct ?? 0}
+              windSpeedKmh={
+                skyPreview === 'breezy'
+                  ? Math.max(liveWeatherReport?.windSpeedKmh ?? 0, 28)
+                  : (liveWeatherReport?.windSpeedKmh ?? 0)
+              }
+              rainChancePct={
+                skyPreview === 'rainy'
+                  ? Math.max(liveWeatherReport?.precipitationProbability ?? 0, 70)
+                  : (liveWeatherReport?.precipitationProbability ?? 60)
+              }
+              stormy={
+                activeSky === 'rainy' && (liveWeatherReport?.isThunderstorm ?? false)
+              }
+            />
+            <WeatherWidget
+              weather={weather}
+              c={c}
+              skyPreview={skyPreview}
+              onSkyPreviewChange={setSkyPreview}
+              currentTimeMs={weatherClockMs}
+            />
           </View>
         </View>
       </View>
 
-      <Card mode={mode} style={styles.forecastCard}>
+      <View style={styles.forecastCard}>
         <View style={styles.titleRow}>
-          <View>
-            <Text style={[styles.cardTitle, { color: c.text }]}>24h Generation Forecast</Text>
-            <Text style={[styles.cardSubtitle, { color: c.muted }]}>Predicted kinetic output by zone, Gate Pathway</Text>
+          <View style={{ flex: 1 }}>
+            <View style={styles.billTitleLine}>
+              <Text style={[styles.cardTitle, { color: c.text }]}>Bill Overview</Text>
+              <Pressable
+                onPress={() => setBillInfoOpen((open) => !open)}
+                style={[styles.billInfoButton, { backgroundColor: c.surface, borderColor: billInfoOpen ? c.orange : c.line }]}
+                accessibilityRole="button"
+                accessibilityLabel="How the bill is calculated"
+                accessibilityState={{ expanded: billInfoOpen }}
+              >
+                <Ionicons name="wallet-outline" size={scale(14)} color={c.orange} />
+              </Pressable>
+            </View>
+            <Text style={[styles.cardSubtitle, { color: analyticsError ? '#F97316' : c.muted }]}>
+              {analyticsError ?? (loading ? 'Loading live analytics...' : 'Battery and grid consumption · refreshed every 5 sec')}
+            </Text>
           </View>
-          <Text style={[styles.todayBadge, { color: mode === 'dark' ? '#FDBA74' : '#C17D17', backgroundColor: mode === 'dark' ? 'rgba(249,115,22,0.16)' : '#FFF1D8' }]}>Today Only</Text>
+          <Text style={[styles.todayBadge, { color: mode === 'dark' ? '#FDBA74' : '#C17D17', backgroundColor: mode === 'dark' ? 'rgba(249,115,22,0.16)' : '#FFF1D8' }]}>LIVE</Text>
         </View>
-        <View style={[styles.statusPill, { backgroundColor: mode === 'dark' ? 'rgba(37,99,235,0.16)' : '#E7E8F0' }]}>
-          <View style={styles.statusDot} />
-          <Text style={[styles.statusText, { color: mode === 'dark' ? '#93C5FD' : '#26385E' }]}>Forecast for Aug 30, 2026 &#183; updated 2 min ago</Text>
-        </View>
-        <ForecastChart c={c} mode={mode} />
-      </Card>
-
-      <View style={[styles.anomaly, { backgroundColor: mode === 'dark' ? '#17120D' : '#F1EEEA', borderColor: mode === 'dark' ? 'rgba(251,146,60,0.20)' : 'transparent' }]}>
-        <View style={styles.anomalyIcon}>
-          <Ionicons name="warning-outline" size={scale(17)} color="#FFA51A" />
-        </View>
-        <View style={{ flex: 1 }}>
-          <Text style={styles.anomalyTitle}>Anomaly Detected</Text>
-          <Text style={[styles.anomalyCopy, { color: c.muted }]}>Gate Pathway generation is 32% below the typical Tuesday average. Check for foot-traffic changes or a possible tile fault.</Text>
-          <Text style={[styles.historyLink, { color: c.text }]}>View Power-Source History &#8594;</Text>
+        {billInfoOpen ? (
+          <View style={[styles.billExplanation, { backgroundColor: mode === 'dark' ? '#171F28' : '#FFF8EF', borderColor: mode === 'dark' ? '#3A332B' : '#F3D9BB' }]}>
+            <View style={styles.billExplanationIcon}>
+              <Ionicons name="calculator-outline" size={scale(15)} color={c.orange} />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.billExplanationTitle, { color: c.text }]}>How your bill is calculated</Text>
+              <Text style={[styles.billExplanationCopy, { color: c.muted }]}>
+                Actual grid bill = grid consumption (kWh) × applicable tariff (₱/kWh). Bill saved = battery consumption × the same tariff. Baseline bill = actual grid bill + bill saved. The tariff comes from grid_rates at ingestion, with ₱12.50/kWh as the fallback.
+              </Text>
+            </View>
+          </View>
+        ) : null}
+        <View style={styles.kpiGrid}>
+          <BillKpi
+            kind="consumption"
+            label="Total Consumption"
+            value={formatEnergy(analytics?.total_consumption_kwh ?? 0, energyUnit)}
+            share={batteryShare}
+            meter={totalKwh > 0 ? 1 : 0}
+            c={c}
+            dark={mode === 'dark'}
+          />
+          <BillKpi
+            kind="offset"
+            label="Battery Offset"
+            value={`${offsetPct.toFixed(1)}%`}
+            level={offsetPct / 100}
+            meter={offsetPct / 100}
+            c={c}
+            dark={mode === 'dark'}
+          />
+          <BillKpi
+            kind="grid"
+            label="Grid Consumption"
+            value={formatEnergy(analytics?.grid_consumption_kwh ?? 0, energyUnit)}
+            meter={totalKwh > 0 ? gridKwh / totalKwh : 0}
+            c={c}
+            dark={mode === 'dark'}
+          />
+          <BillKpi
+            kind="bill"
+            label="Actual Grid Bill"
+            value={`\u20B1${(analytics?.actual_grid_bill_php ?? 0).toFixed(2)}`}
+            meter={billRatio(analytics?.actual_grid_bill_php ?? 0)}
+            c={c}
+            dark={mode === 'dark'}
+          />
+          <BillKpi
+            kind="saved"
+            label="Total Bill Saved"
+            value={`\u20B1${(analytics?.saved_bill_php ?? 0).toFixed(2)}`}
+            meter={billRatio(analytics?.saved_bill_php ?? 0)}
+            c={c}
+            dark={mode === 'dark'}
+            accent
+          />
+          <BillKpi
+            kind="baseline"
+            label="Baseline Bill"
+            value={`\u20B1${baselineBill.toFixed(2)}`}
+            meter={baselineBill > 0 ? 1 : 0}
+            c={c}
+            dark={mode === 'dark'}
+          />
         </View>
       </View>
 
       <Card mode={mode} style={styles.trendCard}>
-        <Text style={[styles.cardTitle, { color: c.text }]}>Generation Trend</Text>
-        <Text style={[styles.cardSubtitle, { color: c.muted }]}>Actual kWh harvested, last 7 days</Text>
-        <View style={[styles.trendChart, { backgroundColor: mode === 'dark' ? '#111820' : '#F7F9FC' }]}>
-          {TREND.map((value, index) => (
-            <View key={DAYS[index]} style={styles.trendColumn}>
-              <View style={[styles.trendBar, { height: `${value}%`, backgroundColor: index % 2 === 1 ? '#FB923C' : '#60A5FA', shadowColor: index % 2 === 1 ? '#FB923C' : '#60A5FA' }]} />
-              <Text style={[styles.dayLabel, { color: c.muted }]}>{DAYS[index]}</Text>
-            </View>
-          ))}
+        <Text style={[styles.cardTitle, { color: c.text }]}>Battery vs. Grid Consumption</Text>
+        <Text style={[styles.cardSubtitle, { color: c.muted }]}>Grouped by {range === 'year' ? 'month' : 'day'}</Text>
+        <View style={[styles.chartFrame, { backgroundColor: mode === 'dark' ? '#111923' : '#F8FAFC', borderColor: mode === 'dark' ? '#263341' : '#E8EDF3' }]}>
+          <View style={styles.trendChart}>
+            <ConsumptionChart
+              points={chartPoints}
+              unit={energyUnit}
+              gridColor={mode === 'dark' ? '#34404D' : '#DCE3EC'}
+              mutedColor={c.muted}
+              dark={mode === 'dark'}
+            />
+          </View>
+          <View style={styles.legend}>
+            <Legend color="#F97316" label="Battery" value={formatEnergyCompact(batteryKwh, energyUnit)} c={c} />
+            <Legend color="#60A5FA" label="Grid" value={formatEnergyCompact(gridKwh, energyUnit)} c={c} />
+          </View>
         </View>
       </Card>
 
       <Card mode={mode} style={styles.mixCard}>
         <Text style={[styles.cardTitle, { color: c.text }]}>Power Source Mix</Text>
-        <Text style={[styles.cardSubtitle, { color: c.muted }]}>Where today&apos;s power came from</Text>
-        <View style={styles.mixBar}>
-          <View style={[styles.mixSegment, { flex: 46, backgroundColor: '#F97316' }]} />
-          <View style={[styles.mixSegment, { flex: 32, backgroundColor: '#34D399' }]} />
-          <View style={[styles.mixSegment, { flex: 22, backgroundColor: '#60A5FA' }]} />
-        </View>
-        <View style={styles.legend}>
-          <Legend color="#F97316" label="Waste-to-Energy 46%" c={c} />
-          <Legend color="#34D399" label="Solar 32%" c={c} />
-          <Legend color="#60A5FA" label="Grid 22%" c={c} />
+        <Text style={[styles.cardSubtitle, { color: c.muted }]}>Aggregate source usage across all zones</Text>
+        <View style={styles.mixVisual}>
+          <PowerMixVisual
+            batteryKwh={batteryKwh}
+            gridKwh={gridKwh}
+            dark={mode === 'dark'}
+            inkColor={c.text}
+            mutedColor={c.muted}
+            formatValue={(kwh) => formatEnergyCompact(kwh, energyUnit)}
+          />
         </View>
       </Card>
     </ScreenShell>
   );
 }
 
-function ForecastChart({ c, mode }: { c: ThemeColors; mode: 'light' | 'dark' }) {
+function HeroDropdown({
+  prefix,
+  selected,
+  options,
+  onSelect,
+  dark,
+  ink,
+  inkSoft,
+  align = 'right',
+}: {
+  prefix?: string;
+  selected: string;
+  options: { key: string; label: string }[];
+  onSelect: (key: string) => void;
+  dark: boolean;
+  ink: string;
+  inkSoft: string;
+  align?: 'left' | 'right';
+}) {
+  const [open, setOpen] = useState(false);
+  const [anchor, setAnchor] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const holder = useRef<View>(null);
+  const { width: winW } = useWindowDimensions();
+  const border = dark ? 'rgba(255,255,255,0.22)' : 'rgba(43,18,5,0.18)';
+  const fill = dark ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.7)';
+  const current = options.find((o) => o.key === selected);
+  const buttonText = prefix ? selected : (current?.label ?? selected);
+
+  const openMenu = () => {
+    holder.current?.measureInWindow((x, y, w, h) => {
+      setAnchor({ x, y, w, h });
+      setOpen(true);
+    });
+  };
+
   return (
-    <View style={[styles.forecastChart, { backgroundColor: mode === 'dark' ? '#111820' : '#F7F9FC' }]}>
-      <View style={styles.yAxis}>
-        {['40W', '30W', '20W', '10W'].map((label) => (
-          <Text key={label} style={[styles.axisLabel, { color: c.muted }]}>{label}</Text>
-        ))}
+    <>
+      <View ref={holder} collapsable={false}>
+        <Pressable
+          onPress={openMenu}
+          style={[styles.ddButton, { borderColor: border, backgroundColor: fill }]}
+          accessibilityRole="button"
+          accessibilityLabel={`${prefix ?? 'Period'}: ${current?.label ?? selected}. Change`}
+          accessibilityState={{ expanded: open }}
+        >
+          {prefix ? <Text style={[styles.ddPrefix, { color: inkSoft }]}>{prefix}</Text> : null}
+          <Text style={[styles.ddText, { color: ink }]}>{buttonText}</Text>
+          <Ionicons name={open ? 'chevron-up' : 'chevron-down'} size={scale(11)} color={inkSoft} />
+        </Pressable>
       </View>
-      <View style={styles.forecastBars}>
-        {FORECAST.map((value, index) => (
-          <View key={index} style={styles.forecastColumn}>
-            <View style={[styles.forecastBar, { height: `${value * 1.65}%`, backgroundColor: index % 3 === 0 ? '#F97316' : '#60A5FA' }]} />
-            <Text style={[styles.axisLabel, { color: c.muted }]}>
-              {index === 1 ? '10AM' : index === 7 ? '2PM' : index === 11 ? '6PM' : index === 14 ? '9PM' : ''}
-            </Text>
-          </View>
-        ))}
+      <Modal visible={open} transparent animationType="fade" statusBarTranslucent onRequestClose={() => setOpen(false)}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={() => setOpen(false)}>
+          {anchor ? (
+            <View
+              style={[
+                styles.ddMenu,
+                {
+                  top: anchor.y + anchor.h + 4,
+                  backgroundColor: dark ? '#1B242D' : '#FFFFFF',
+                  borderColor: dark ? '#3A4753' : '#D8DEE8',
+                },
+                align === 'left' ? { left: anchor.x } : { right: Math.max(8, winW - (anchor.x + anchor.w)) },
+              ]}
+            >
+              {options.map((option) => {
+                const active = option.key === selected;
+                return (
+                  <Pressable
+                    key={option.key}
+                    onPress={() => {
+                      onSelect(option.key);
+                      setOpen(false);
+                    }}
+                    style={[styles.ddOption, active && { backgroundColor: dark ? 'rgba(96,165,250,0.22)' : '#DBEAFE' }]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                  >
+                    <Text style={[styles.ddOptionText, { color: active ? (dark ? '#BFDBFE' : '#1D4ED8') : dark ? '#FFFFFF' : '#0F172A' }]}>
+                      {option.label}
+                    </Text>
+                    {active ? <Ionicons name="checkmark" size={scale(12)} color={dark ? '#BFDBFE' : '#1D4ED8'} /> : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+        </Pressable>
+      </Modal>
+    </>
+  );
+}
+
+function BillKpi({
+  kind,
+  label,
+  value,
+  c,
+  dark,
+  meter,
+  level,
+  share,
+  accent = false,
+}: {
+  kind: KpiKind;
+  label: string;
+  value: string;
+  c: ThemeColors;
+  dark: boolean;
+  meter: number;
+  level?: number;
+  share?: number;
+  accent?: boolean;
+}) {
+  return (
+    <View style={[styles.kpiCard, { backgroundColor: dark ? 'rgba(255,255,255,0.025)' : '#FFFFFF' }, accent && styles.kpiCardAccent]}>
+      <View style={styles.kpiTop}>
+        <View style={styles.kpiText}>
+          <Text style={[styles.kpiLabel, { color: c.muted }]}>{label}</Text>
+          <Text style={[styles.kpiValue, { color: accent ? (dark ? '#4ADE80' : '#15803D') : c.text }]} numberOfLines={1} adjustsFontSizeToFit>
+            {value}
+          </Text>
+        </View>
+        <ReportKpiIcon kind={kind} level={level} share={share} size={scale(64)} />
+      </View>
+      <View style={styles.kpiMeter}>
+        <KpiMeter value={meter} kind={kind} dark={dark} />
       </View>
     </View>
   );
 }
 
-function Legend({ color, label, c }: { color: string; label: string; c: ThemeColors }) {
+function Legend({ color, label, value, c }: { color: string; label: string; value?: string; c: ThemeColors }) {
   return (
     <View style={styles.legendItem}>
       <View style={[styles.legendDot, { backgroundColor: color }]} />
       <Text style={[styles.legendText, { color: c.muted }]}>{label}</Text>
+      {value ? <Text style={[styles.legendValue, { color: c.text }]}>{value}</Text> : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  // Hero: glass top bar + billing impact on a shared orange glow (mirrors home)
+  // Report header: period controls followed by the dashboard simulation.
   hero: {
     marginHorizontal: -20,
     paddingHorizontal: 20,
@@ -242,34 +701,47 @@ const styles = StyleSheet.create({
     position: 'relative',
     zIndex: 10,
   },
-  heroBody: { zIndex: 1, marginTop: scale(6) },
-  heroCarousel: { flexDirection: 'row', alignItems: 'center', alignSelf: 'stretch' },
-  heroArrow: {
-    width: scale(38),
-    height: scale(38),
-    borderRadius: scale(19),
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
+  // No card chrome: the scene sits directly on the page.
+  simulationCard: {
+    marginTop: scale(8),
+    marginBottom: scale(4),
   },
-  heroCenter: { flex: 1, alignItems: 'center', paddingHorizontal: scale(4) },
-  heroLabelRow: { flexDirection: 'row', alignItems: 'center', gap: scale(6) },
-  heroLabel: { fontSize: scale(10.5), letterSpacing: 0.4, fontFamily: fonts.bold },
-  heroNumberRow: { flexDirection: 'row', alignItems: 'baseline', marginTop: scale(6), justifyContent: 'center' },
-  heroPrefix: { fontSize: scale(22), marginRight: scale(2), fontFamily: fonts.extrabold },
-  heroNumber: { fontSize: scale(56), lineHeight: scale(62), letterSpacing: -2, fontFamily: fonts.extrabold },
-  heroUnit: { fontSize: scale(20), marginLeft: scale(3), fontFamily: fonts.extrabold },
-  heroDesc: { fontSize: scale(9.5), textAlign: 'center', marginTop: scale(8), fontFamily: fonts.medium },
-  heroDots: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: scale(6), marginTop: scale(12) },
-  heroDot: { width: scale(6), height: scale(6), borderRadius: 99 },
-
-  heroPeriodRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: scale(12), marginBottom: scale(2), zIndex: 1 },
+  simulationHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: scale(4) },
+  simulationHeading: { flex: 1 },
+  simulationBadge: { borderRadius: scale(10), paddingHorizontal: scale(8), paddingVertical: scale(4) },
+  simulationBadgeText: { fontSize: scale(8), fontFamily: fonts.bold, letterSpacing: 0.4 },
+  sceneWrapper: { position: 'relative' },
+  initialLoading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  sceneLoading: { width: '100%', aspectRatio: 1, alignItems: 'center', justifyContent: 'center', gap: scale(8), borderRadius: scale(14) },
+  sceneLoadingText: { fontSize: scale(9), fontFamily: fonts.medium },
+  ddRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: scale(6), zIndex: 1 },
+  ddButton: { flexDirection: 'row', alignItems: 'center', gap: scale(5), borderWidth: 1, borderRadius: scale(8), paddingHorizontal: scale(8), paddingVertical: scale(4) },
+  ddPrefix: { fontSize: scale(8), fontFamily: fonts.medium },
+  ddText: { fontSize: scale(10), fontFamily: fonts.bold },
+  ddMenu: { position: 'absolute', minWidth: scale(128), borderWidth: 1, borderRadius: scale(10), padding: scale(3), shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: scale(8), shadowOffset: { width: 0, height: 4 }, elevation: 8 },
+  ddOption: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: scale(10), borderRadius: scale(7), paddingHorizontal: scale(9), paddingVertical: scale(7) },
+  ddOptionText: { fontSize: scale(10), fontFamily: fonts.bold },
+  dateNav: { flexDirection: 'row', alignItems: 'center', gap: scale(2) },
+  dateSep: { width: 1, height: scale(12), backgroundColor: 'rgba(148,163,184,0.45)', marginHorizontal: scale(4) },
+  filterArrow: { width: scale(24), height: scale(24), borderRadius: scale(12), alignItems: 'center', justifyContent: 'center' },
+  filterValue: { minWidth: scale(34), textAlign: 'center', fontSize: scale(10), fontFamily: fonts.bold },
   heroPeriodLabel: { fontSize: scale(10), letterSpacing: 1.1, fontFamily: fonts.extrabold },
-  rangeTabs: { flexDirection: 'row', gap: scale(6) },
-  rangeChip: { borderWidth: 1, borderColor: 'transparent', borderRadius: scale(6), paddingHorizontal: scale(8), paddingVertical: scale(5) },
-  rangeText: { fontSize: scale(12), fontFamily: fonts.bold },
 
-  forecastCard: { padding: scale(14), borderRadius: scale(18), marginBottom: scale(10) },
+  forecastCard: { marginBottom: scale(14) },
+  billTitleLine: { flexDirection: 'row', alignItems: 'center', gap: scale(6) },
+  billInfoButton: { width: scale(25), height: scale(25), borderRadius: scale(13), borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  billExplanation: { flexDirection: 'row', alignItems: 'flex-start', gap: scale(9), padding: scale(11), borderWidth: 1, borderRadius: scale(13), marginTop: scale(10) },
+  billExplanationIcon: { width: scale(27), height: scale(27), borderRadius: scale(14), alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(249,115,22,0.12)' },
+  billExplanationTitle: { fontSize: scale(9.5), fontFamily: fonts.bold },
+  billExplanationCopy: { fontSize: scale(8.5), lineHeight: scale(12), fontFamily: fonts.medium, marginTop: scale(3) },
+  kpiGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: scale(8), marginTop: scale(12) },
+  kpiCard: { width: '48.3%', borderRadius: scale(14), padding: scale(11), borderWidth: 1, borderColor: 'rgba(148,163,184,0.18)', overflow: 'hidden' },
+  kpiCardAccent: { borderColor: 'rgba(34,197,94,0.32)' },
+  kpiTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  kpiText: { flex: 1, paddingRight: scale(2) },
+  kpiMeter: { marginTop: scale(6) },
+  kpiLabel: { fontSize: scale(8.5), fontFamily: fonts.medium },
+  kpiValue: { fontSize: scale(15), marginTop: scale(4), fontFamily: fonts.extrabold },
   titleRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' },
   cardTitle: { fontSize: scale(12), fontFamily: fonts.bold },
   cardSubtitle: { fontSize: scale(9), fontFamily: fonts.medium, marginTop: scale(2) },
@@ -284,23 +756,15 @@ const styles = StyleSheet.create({
   forecastBar: { width: '100%', maxHeight: scale(86), minHeight: scale(8), borderRadius: scale(5), shadowColor: '#60A5FA', shadowOpacity: 0.28, shadowRadius: scale(5), elevation: 2 },
   axisLabel: { fontSize: scale(7), fontFamily: fonts.medium },
 
-  anomaly: { flexDirection: 'row', gap: scale(8), padding: scale(13), borderWidth: 1, borderRadius: scale(17), marginBottom: scale(10) },
-  anomalyIcon: { width: scale(23), height: scale(23), alignItems: 'center', justifyContent: 'center' },
-  anomalyTitle: { color: '#F97316', fontSize: scale(10), fontFamily: fonts.bold },
-  anomalyCopy: { fontSize: scale(9), lineHeight: scale(12), fontFamily: fonts.medium, marginTop: scale(2) },
-  historyLink: { fontSize: scale(9), fontFamily: fonts.bold, marginTop: scale(6) },
-
-  trendCard: { padding: scale(14), marginBottom: scale(17) },
-  trendChart: { height: scale(103), flexDirection: 'row', alignItems: 'flex-end', gap: scale(5), marginTop: scale(14), borderRadius: scale(12), padding: scale(9), paddingBottom: scale(7) },
-  trendColumn: { flex: 1, height: '100%', justifyContent: 'flex-end', alignItems: 'stretch' },
-  trendBar: { minHeight: scale(20), borderRadius: scale(4), marginBottom: scale(7), shadowOpacity: 0.3, shadowRadius: scale(4), elevation: 2 },
-  dayLabel: { textAlign: 'center', fontSize: scale(7), fontFamily: fonts.medium },
+  trendCard: { padding: scale(14), marginTop: scale(6), marginBottom: scale(22) },
+  chartFrame: { marginTop: scale(11), paddingHorizontal: scale(7), paddingTop: scale(7), paddingBottom: scale(10), borderWidth: 1, borderRadius: scale(15) },
+  trendChart: {},
 
   mixCard: { padding: scale(14), marginBottom: scale(20) },
-  mixBar: { flexDirection: 'row', height: scale(7), borderRadius: scale(5), overflow: 'hidden', marginTop: scale(15) },
-  mixSegment: { height: '100%' },
-  legend: { flexDirection: 'row', flexWrap: 'wrap', gap: scale(10), marginTop: scale(10) },
+  mixVisual: { marginTop: scale(10) },
+  legend: { flexDirection: 'row', flexWrap: 'wrap', gap: scale(18), marginTop: scale(8) },
   legendItem: { flexDirection: 'row', alignItems: 'center', gap: scale(4) },
   legendDot: { width: scale(7), height: scale(7), borderRadius: scale(4) },
   legendText: { fontSize: scale(8), fontFamily: fonts.medium },
+  legendValue: { fontSize: scale(9), fontFamily: fonts.extrabold, marginLeft: scale(2) },
 });

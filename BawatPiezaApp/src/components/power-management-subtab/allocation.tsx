@@ -22,7 +22,7 @@ import Svg, {
 } from "react-native-svg";
 import Paho from "paho-mqtt";
 import { scale } from "../glass-ui";
-import { type Mode, type ThemeColors } from "../../theme";
+import { fonts, type Mode, type ThemeColors } from "../../theme";
 import { styles } from "./styles";
 import {
   AllocationRecoveryModal,
@@ -43,7 +43,14 @@ import {
   getApplicationDate,
   type HardwareTestSettings,
 } from "../../lib/hardware-test-settings";
-import { notifySystemAllocationEnded } from "../../lib/push-notifications";
+import {
+  cancelScheduledSystemAllocationStartNotifications,
+  notifySystemAllocationBatteryInsufficientLocally,
+  notifySystemAllocationEnded,
+  notifySystemAllocationStartingLocally,
+  scheduleSystemAllocationStartNotification,
+  type ScheduledSystemAllocationStartNotification,
+} from "../../lib/push-notifications";
 import { describeApiFailure } from "../../lib/network";
 import {
   clearSystemAllocationStatus,
@@ -57,12 +64,18 @@ import {
 import {
   forceStopSystemAllocation,
   sendSystemAllocationStopCommands,
+  switchSystemAllocationPowerMode,
   trackSystemAllocationCommand,
 } from "../../lib/system-allocation-runtime";
 import { usePowerOverride } from "../../hooks/use-power-override";
-import { SystemAllocationScreen } from "../../features/system-allocation/system-allocation-screen";
+import {
+  SAFE_BATTERY_RESERVE_PERCENT,
+  SystemAllocationScreen,
+} from "../../features/system-allocation/system-allocation-screen";
+import { AdvancedWeeklyScheduleScreen } from "../../features/system-allocation/advanced-weekly-schedule-screen";
 import {
   isAllocationSummary,
+  getAdvancedWeeklyScheduleStatus,
   requestSystemAllocation,
 } from "../../features/system-allocation/allocation-api";
 import type { AllocationSummary } from "../../features/system-allocation/types";
@@ -74,13 +87,27 @@ type ConfiguredChannel = {
   watts: number;
   startDate: string;
   startTime: string;
+  endAt: string | null;
 };
+
+type AllocationStopTarget = Pick<ConfiguredChannel, "channel" | "roomName">;
 
 type ScheduledAllocationGroup = {
   at: number;
   applicationAt: number;
   channels: ConfiguredChannel[];
 };
+
+class AllocationBatteryInsufficientError extends Error {
+  constructor(
+    message: string,
+    readonly batteryPercent: number | null,
+    readonly roomNames: string[],
+  ) {
+    super(message);
+    this.name = "AllocationBatteryInsufficientError";
+  }
+}
 
 function AllocationBatteryIllustration({
   batteryPercent,
@@ -94,7 +121,14 @@ function AllocationBatteryIllustration({
   const usableFraction =
     batteryPercent === null
       ? 0
-      : Math.min(1, Math.max(0, (batteryPercent - 20) / 80));
+      : Math.min(
+          1,
+          Math.max(
+            0,
+            (batteryPercent - SAFE_BATTERY_RESERVE_PERCENT) /
+              (100 - SAFE_BATTERY_RESERVE_PERCENT),
+          ),
+        );
   const fillStart = 0.8 * (1 - usableFraction);
   const frontFillTopLeft = 55 + 84 * fillStart;
   const frontFillTopRight = 80 + 84 * fillStart;
@@ -264,6 +298,20 @@ function formatConfiguredSchedule(startDate: string, startTime: string) {
   }).format(scheduledAt);
 }
 
+function formatConfiguredEnd(endAt: string | null) {
+  if (!endAt || !Number.isFinite(Date.parse(endAt))) {
+    return "End date/time not calculated";
+  }
+  return new Intl.DateTimeFormat(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(new Date(endAt));
+}
+
 const RESERVED_POOL_PERCENTAGE = 20;
 const USABLE_POOL_PERCENTAGE = 100 - RESERVED_POOL_PERCENTAGE;
 const NOMINAL_BATTERY_WH = 12.8 * 60;
@@ -424,17 +472,25 @@ async function sendHubCommand(
 export function Allocation({
   c,
   mode,
+  showAllocationIntro = false,
+  initialDestination = "menu",
   batteryPct,
   batteryV,
   telemetryConnection,
+  systemAllocationActive,
+  onSystemAllocationStatusChange,
   allocationStarted,
   onAllocationStartedChange,
 }: {
   c: ThemeColors;
   mode: Mode;
+  showAllocationIntro?: boolean;
+  initialDestination?: "menu" | "system" | "schedule";
   batteryPct: number | null;
   batteryV: number | null;
   telemetryConnection: "connecting" | "live" | "offline";
+  systemAllocationActive: boolean | null;
+  onSystemAllocationStatusChange: (active: boolean | null, error?: string) => void;
   allocationStarted: boolean;
   onAllocationStartedChange: (started: boolean) => void;
 }) {
@@ -443,6 +499,14 @@ export function Allocation({
   const [activeChannel, setActiveChannel] = useState<number | null>(null);
   const [allocs, setAllocs] = useState<Record<number, number>>({});
   const [loadingChannels, setLoadingChannels] = useState(true);
+  const [allocationDestination, setAllocationDestination] = useState<
+    "menu" | "system" | "schedule"
+  >(initialDestination);
+  const [allocationIntroVisible, setAllocationIntroVisible] =
+    useState(showAllocationIntro);
+  const [scheduleAllocationStatus, setScheduleAllocationStatus] = useState<
+    "inactive" | "scheduled" | "active"
+  >("inactive");
   const [allocationSetupComplete, setAllocationSetupComplete] = useState(false);
   const [channelError, setChannelError] = useState("");
   const [allocationStatus, setAllocationStatus] = useState("");
@@ -459,6 +523,8 @@ export function Allocation({
     useState<AllocationSummary | null>(null);
   const [savedAllocationPlan, setSavedAllocationPlan] = useState<{
     calculatedAt: string;
+    adminTestMode: boolean;
+    testSettingsUpdatedAt: string;
     summary: AllocationSummary;
   } | null>(null);
   const [calculatingRuntime, setCalculatingRuntime] = useState(false);
@@ -471,6 +537,7 @@ export function Allocation({
     useState<HardwareTestSettings | null>(null);
   const [hardwareTestSettingsLoaded, setHardwareTestSettingsLoaded] =
     useState(false);
+
   const [hardwareTestSettingsError, setHardwareTestSettingsError] =
     useState("");
   const [systemAllocated, setSystemAllocated] = useState(false);
@@ -486,9 +553,13 @@ export function Allocation({
     new Map<number, ReturnType<typeof setTimeout>>(),
   );
   const pendingAutomaticStopsRef = useRef(0);
+  const gridAvailabilityForRunRef = useRef<boolean | null>(null);
   const allocationClientRef = useRef<Paho.Client | null>(null);
   const allocationCommandInFlightRef = useRef<Promise<unknown> | null>(null);
   const scheduledAllocationGroupsRef = useRef<ScheduledAllocationGroup[]>([]);
+  const scheduledStartAlertsRef = useRef<
+    ScheduledSystemAllocationStartNotification[]
+  >([]);
   const allocationRunIdRef = useRef(0);
   const allocationEndNotificationSentRef = useRef(false);
   const autoStartAfterSetupRef = useRef(false);
@@ -499,6 +570,17 @@ export function Allocation({
   const cancelScheduledAllocation = useCallback(() => {
     allocationRunIdRef.current += 1;
     scheduledAllocationGroupsRef.current = [];
+    const scheduledAlerts = scheduledStartAlertsRef.current.splice(0);
+    if (scheduledAlerts.length > 0) {
+      void cancelScheduledSystemAllocationStartNotifications(
+        scheduledAlerts,
+      ).catch((error) => {
+        console.warn(
+          "[power-management] Could not cancel scheduled allocation start notifications.",
+          error,
+        );
+      });
+    }
     if (allocationTimerRef.current) {
       clearTimeout(allocationTimerRef.current);
       allocationTimerRef.current = null;
@@ -506,6 +588,39 @@ export function Allocation({
     scheduledRelayStopTimersRef.current.forEach((timer) => clearTimeout(timer));
     scheduledRelayStopTimersRef.current.clear();
   }, []);
+
+  useEffect(() => {
+    if (allocationStarted || allocationDestination !== "menu") return;
+    let cancelled = false;
+    let refreshing = false;
+    const refreshScheduleStatus = async () => {
+      if (refreshing) return;
+      refreshing = true;
+      try {
+        const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+        if (!hubId) {
+          if (!cancelled) setScheduleAllocationStatus("inactive");
+          return;
+        }
+        const schedule = await getAdvancedWeeklyScheduleStatus(hubId);
+        if (!cancelled) {
+          setScheduleAllocationStatus(
+            schedule.activeNow ? "active" : schedule.enabled ? "scheduled" : "inactive",
+          );
+        }
+      } catch (error) {
+        console.warn("Could not check the Schedule Allocation status.", error);
+      } finally {
+        refreshing = false;
+      }
+    };
+    void refreshScheduleStatus();
+    const interval = setInterval(() => void refreshScheduleStatus(), 15_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [allocationDestination, allocationStarted]);
 
   useEffect(() => {
     const requestSubscription = DeviceEventEmitter.addListener(
@@ -591,6 +706,17 @@ export function Allocation({
 
   const cancelFutureAllocationStarts = () => {
     scheduledAllocationGroupsRef.current = [];
+    const scheduledAlerts = scheduledStartAlertsRef.current.splice(0);
+    if (scheduledAlerts.length > 0) {
+      void cancelScheduledSystemAllocationStartNotifications(
+        scheduledAlerts,
+      ).catch((error) => {
+        console.warn(
+          "[power-management] Could not cancel future allocation start notifications.",
+          error,
+        );
+      });
+    }
     if (allocationTimerRef.current) {
       clearTimeout(allocationTimerRef.current);
       allocationTimerRef.current = null;
@@ -660,6 +786,11 @@ export function Allocation({
           setAllocationStatus(
             "Scheduled allocation cancelled because test settings changed.",
           );
+          setSavedAllocationPlan(null);
+          setPendingAllocationSummary(null);
+          setRuntimeHoursByChannel({});
+          setRequiresNewPlan(true);
+          allocationConfirmationPendingRef.current = false;
         }
         hardwareTestSettingsUpdatedAtRef.current = settings.updated_at;
         setHardwareTestSettings(settings);
@@ -788,6 +919,7 @@ export function Allocation({
               rooms?: unknown;
               start_date?: unknown;
               start_time?: unknown;
+              end_at?: unknown;
               watts?: unknown;
             };
             if (
@@ -802,6 +934,17 @@ export function Allocation({
             const firstRoom = rooms[0];
             const priority =
               channelData.allocation_priority ?? channelData.priority_status;
+            if (
+              channelData.end_at !== undefined &&
+              channelData.end_at !== null &&
+              (typeof channelData.end_at !== "string" ||
+                !/^\d{4}-\d{2}-\d{2}T/.test(channelData.end_at) ||
+                !Number.isFinite(Date.parse(channelData.end_at)))
+            ) {
+              throw new Error(
+                `Room channel ${channelData.channel} has an invalid saved end date and time.`,
+              );
+            }
             const roomName =
               typeof firstRoom === "object" &&
               firstRoom !== null &&
@@ -827,6 +970,10 @@ export function Allocation({
                   typeof channelData.start_time === "string"
                     ? channelData.start_time
                     : "",
+                endAt:
+                  typeof channelData.end_at === "string"
+                    ? channelData.end_at
+                    : null,
               },
             ];
           },
@@ -844,13 +991,28 @@ export function Allocation({
             isRecord(settings) && isRecord(settings.last_calculation)
               ? settings.last_calculation
               : null;
+          const calculationContext =
+            lastCalculation && isRecord(lastCalculation.context)
+              ? lastCalculation.context
+              : null;
+          const testSettingsUpdatedAt =
+            typeof calculationContext?.test_settings_updated_at === "string" &&
+            Number.isFinite(
+              Date.parse(calculationContext.test_settings_updated_at),
+            )
+              ? calculationContext.test_settings_updated_at
+              : null;
           setSavedAllocationPlan(
             lastCalculation &&
               typeof lastCalculation.calculated_at === "string" &&
               Number.isFinite(Date.parse(lastCalculation.calculated_at)) &&
+              typeof calculationContext?.admin_test_mode === "boolean" &&
+              testSettingsUpdatedAt !== null &&
               isAllocationSummary(lastCalculation.summary)
               ? {
                   calculatedAt: lastCalculation.calculated_at,
+                  adminTestMode: calculationContext.admin_test_mode,
+                  testSettingsUpdatedAt,
                   summary: lastCalculation.summary,
                 }
               : null,
@@ -921,6 +1083,10 @@ export function Allocation({
   const savedPlanMatchesSetup =
     !requiresNewPlan &&
     savedAllocationPlan !== null &&
+    savedAllocationPlan.adminTestMode ===
+      (hardwareTestSettings?.enabled === true) &&
+    savedAllocationPlan.testSettingsUpdatedAt ===
+      hardwareTestSettings?.updated_at &&
     savedAllocationPlan.summary.rooms.length === channels.length &&
     Math.abs(
       savedAllocationPlan.summary.budgets.highWeightPercent -
@@ -940,7 +1106,8 @@ export function Allocation({
         room.watts === channel.watts &&
         room.priority === channel.priority &&
         room.startDate === channel.startDate &&
-        room.startTime === channel.startTime
+        room.startTime === channel.startTime &&
+        room.shutoffAt === channel.endAt
       );
     });
   const savedRuntimeHoursByChannel = savedPlanMatchesSetup
@@ -1025,12 +1192,12 @@ export function Allocation({
   const scheduledRoomSummary = channels
     .map(
       (channel) =>
-        `${channel.roomName}: ${formatConfiguredSchedule(
+        `${channel.roomName}: Starts ${formatConfiguredSchedule(
           channel.startDate,
           channel.startTime,
-        )}`,
+        )} · Ends ${formatConfiguredEnd(channel.endAt)}`,
     )
-    .join(" · ");
+    .join("\n");
 
   const setAssignedHours = (val: number) => {
     if (activeChannel === null) return;
@@ -1056,6 +1223,12 @@ export function Allocation({
     assertPowerControlsAvailable();
     const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
     if (!hubId) throw new Error("Paired hub is unavailable.");
+    const advancedSchedule = await getAdvancedWeeklyScheduleStatus(hubId);
+    if (advancedSchedule.enabled || advancedSchedule.stopping) {
+      throw new Error(
+        "Wait for the advanced weekly schedule to stop before starting a one-time allocation.",
+      );
+    }
     if (channelsToPower.length === 0) {
       throw new Error(
         "Calculated room runtimes are below the hub's one-minute command precision.",
@@ -1084,6 +1257,8 @@ export function Allocation({
       let batteryModeCommandSent = false;
       let batteryModeConfirmed = false;
       let latestBatterySoc: number | null = null;
+      let latestReportedPowerMode: string | null = null;
+      let batteryFailoverTimer: ReturnType<typeof setTimeout> | null = null;
       let hubTelemetryReceived = false;
       let startAllocationAfterTelemetrySubscription: (() => void) | null = null;
       let resolveBatteryModeWait: (() => void) | null = null;
@@ -1094,6 +1269,10 @@ export function Allocation({
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
+        if (batteryFailoverTimer !== null) {
+          clearTimeout(batteryFailoverTimer);
+          batteryFailoverTimer = null;
+        }
         allocationClientRef.current = null;
         if (client.isConnected()) client.disconnect();
         if (error) {
@@ -1114,30 +1293,45 @@ export function Allocation({
           finish();
         }
       };
-      const timeout = setTimeout(
-        () =>
+      const timeout = setTimeout(() => {
+        if (
+          !commandsSent &&
+          latestReportedPowerMode === "grid" &&
+          (batteryModeCommandSent || batteryModeConfirmed)
+        ) {
           finish(
-            new Error(
-              batteryModeConfirmed
-                ? latestBatterySoc === null
-                  ? "The hub confirmed battery mode but did not report its battery percentage. Room relays were not started."
-                    : (hardwareTestSettings?.enabled
-                        ? hardwareTestSettings.battery_percentage
-                        : latestBatterySoc) <= RESERVED_POOL_PERCENTAGE
-                      ? hardwareTestSettings?.enabled
-                        ? "The simulated battery is at or below the 20% safe reserve. Room relays were not started."
-                        : "The hub battery is at or below the 20% safe reserve. Room relays were not started."
-                    : `The hub confirmed battery mode but did not confirm these rooms on: ${channelsToPower
-                        .filter((channel) => !confirmedChannels.has(channel.channel))
-                        .map((channel) => channel.roomName)
-                        .join(", ")}.`
-                : hubTelemetryReceived
-                  ? "Timed out waiting for the hub to confirm battery mode. Room relays were not started."
-                  : "No live telemetry arrived from the hub. Battery mode and room relays were not confirmed.",
+            new AllocationBatteryInsufficientError(
+              "The hub stayed on grid power instead of confirming the battery mode required by this runtime plan.",
+              hardwareTestSettings?.enabled
+                ? hardwareTestSettings.battery_percentage
+                : latestBatterySoc,
+              channelsToPower.map((channel) => channel.roomName),
             ),
+          );
+          return;
+        }
+
+        finish(
+          new Error(
+            batteryModeConfirmed
+              ? latestBatterySoc === null
+                ? "The hub confirmed battery mode but did not report its battery percentage. Room relays were not started."
+                : (hardwareTestSettings?.enabled
+                    ? hardwareTestSettings.battery_percentage
+                    : latestBatterySoc) <= RESERVED_POOL_PERCENTAGE
+                  ? hardwareTestSettings?.enabled
+                    ? "The simulated battery is at or below the 20% safe reserve. Room relays were not started."
+                    : "The hub battery is at or below the 20% safe reserve. Room relays were not started."
+                  : `The hub confirmed battery mode but did not confirm these rooms on: ${channelsToPower
+                      .filter((channel) => !confirmedChannels.has(channel.channel))
+                      .map((channel) => channel.roomName)
+                      .join(", ")}.`
+              : hubTelemetryReceived
+                ? "Timed out waiting for the hub to confirm battery mode. Room relays were not started."
+                : "No live telemetry arrived from the hub. Battery mode and room relays were not confirmed.",
           ),
-        30_000,
-      );
+        );
+      }, 30_000);
 
       client.onConnectionLost = () => {
         finish(new Error("Allocation connection was lost before powering bulbs."));
@@ -1148,11 +1342,62 @@ export function Allocation({
           const payload: unknown = JSON.parse(message.payloadString);
           if (!isRecord(payload)) return;
           hubTelemetryReceived = true;
+          if (typeof payload.power_mode === "string") {
+            latestReportedPowerMode = payload.power_mode;
+          }
+          const reportedSoc = readNumber(payload.bat_pct);
+          if (reportedSoc !== null && reportedSoc >= 0 && reportedSoc <= 100) {
+            latestBatterySoc = reportedSoc;
+          }
+          if (
+            batteryModeCommandSent &&
+            !commandsSent &&
+            payload.power_mode === "grid"
+          ) {
+            const runtimeSocPercent = hardwareTestSettings?.enabled
+              ? hardwareTestSettings.battery_percentage
+              : latestBatterySoc;
+            if (
+              runtimeSocPercent !== null &&
+              runtimeSocPercent <= RESERVED_POOL_PERCENTAGE
+            ) {
+              finish(
+                new AllocationBatteryInsufficientError(
+                  "The hub remained on grid power instead of confirming battery mode, so the calculated runtime could not start.",
+                  runtimeSocPercent,
+                  channelsToPower.map((channel) => channel.roomName),
+                ),
+              );
+              return;
+            }
+            if (batteryFailoverTimer === null) {
+              batteryFailoverTimer = setTimeout(() => {
+                batteryFailoverTimer = null;
+                if (
+                  !settled &&
+                  !commandsSent &&
+                  latestReportedPowerMode === "grid"
+                ) {
+                  finish(
+                    new AllocationBatteryInsufficientError(
+                      "The hub stayed on grid power instead of confirming the battery mode required by this runtime plan.",
+                      hardwareTestSettings?.enabled
+                        ? hardwareTestSettings.battery_percentage
+                        : latestBatterySoc,
+                      channelsToPower.map((channel) => channel.roomName),
+                    ),
+                  );
+                }
+              }, 5_000);
+            }
+          }
           if (batteryModeCommandSent && payload.power_mode === "battery") {
+            if (batteryFailoverTimer !== null) {
+              clearTimeout(batteryFailoverTimer);
+              batteryFailoverTimer = null;
+            }
             batteryModeConfirmed = true;
-            const reportedSoc = readNumber(payload.bat_pct);
             if (reportedSoc !== null && reportedSoc >= 0 && reportedSoc <= 100) {
-              latestBatterySoc = reportedSoc;
               resolveBatteryModeWait?.();
               resolveBatteryModeWait = null;
               rejectBatteryModeWait = null;
@@ -1218,6 +1463,7 @@ export function Allocation({
               await sendHubCommand(hubId, token, {
                 command: "force_battery",
               });
+              if (settled) return;
               if (!batteryModeConfirmed) {
                 setAllocationStatus("Waiting for the hub to confirm battery mode...");
                 await new Promise<void>((resolveBattery, rejectBattery) => {
@@ -1230,6 +1476,7 @@ export function Allocation({
                   }
                 });
               }
+              if (settled) return;
               assertPowerControlsAvailable();
               if (!batteryModeConfirmed) {
                 throw new Error(
@@ -1245,10 +1492,10 @@ export function Allocation({
                 ? hardwareTestSettings.battery_percentage
                 : latestBatterySoc;
               if (runtimeSocPercent <= RESERVED_POOL_PERCENTAGE) {
-                throw new Error(
-                  hardwareTestSettings?.enabled
-                    ? "The simulated battery is at or below the 20% safe reserve. Room relays were not started."
-                    : "Battery is at or below the 20% safe reserve. Room relays were not started.",
+                throw new AllocationBatteryInsufficientError(
+                  "The protected 20% reserve is unavailable for the calculated runtime.",
+                  runtimeSocPercent,
+                  channelsToPower.map((channel) => channel.roomName),
                 );
               }
               if (Math.abs(runtimeSocPercent - runtimeBasisSocPercent) >= 0.1) {
@@ -1313,8 +1560,10 @@ export function Allocation({
                     runtimeHoursForRun[channel.channel] * 60,
                   );
                   if (durationMinutes < 1) {
-                    throw new Error(
-                      `${channel.roomName} runtime is below the hub's one-minute command precision.`,
+                    throw new AllocationBatteryInsufficientError(
+                      "Available battery cannot provide the hub's one-minute minimum runtime.",
+                      runtimeSocPercent,
+                      [channel.roomName],
                     );
                   }
                   const shutoffAtMs =
@@ -1363,13 +1612,13 @@ export function Allocation({
   const sendAllocationStopCommands = async (
     channelsToStop: ConfiguredChannel[] = channels,
     automatic = false,
-  ) => {
+  ): Promise<boolean | null> => {
     const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
     if (!hubId) throw new Error("Paired hub is unavailable.");
     if (channelsToStop.length === 0) {
       throw new Error("No configured room channels are available to stop.");
     }
-    await sendSystemAllocationStopCommands(
+    return sendSystemAllocationStopCommands(
       hubId,
       channelsToStop,
       () =>
@@ -1419,8 +1668,11 @@ export function Allocation({
         const stopPromise = sendAllocationStopCommands([channel], true);
         allocationCommandInFlightRef.current = stopPromise;
         void stopPromise
-          .then(() => {
+          .then((gridAvailable) => {
             stopConfirmed = true;
+            if (gridAvailable !== null) {
+              gridAvailabilityForRunRef.current = gridAvailable;
+            }
           })
           .catch((error: unknown) => {
             console.error(
@@ -1453,17 +1705,77 @@ export function Allocation({
               scheduledRelayStopTimersRef.current.size === 0 &&
               pendingAutomaticStopsRef.current === 0
             ) {
-              setSystemAllocated(false);
-              setForceStopAvailable(false);
-              clearDashboardAllocationStatus();
-              setAllocationProgress({
-                label: "Allocation complete. All room relays are confirmed off.",
-                percent: 100,
-              });
+              const endMode =
+                gridAvailabilityForRunRef.current === true ? "grid" : "shutdown";
               setAllocationStatus(
-                `${channel.roomName}'s runtime ended and the hub confirmed its relay is off. Allocation complete.`,
+                gridAvailabilityForRunRef.current === true
+                  ? "All scheduled rooms are off. Confirming the switch to Grid mode..."
+                  : gridAvailabilityForRunRef.current === false
+                    ? "All scheduled rooms are off and Grid is unavailable. Confirming shutdown..."
+                    : "All scheduled rooms are off. Grid availability is unknown, so confirming shutdown for safety...",
               );
-              notifyAllocationEnded("runtime_complete");
+              const modeChangePromise = (async () => {
+                try {
+                  assertPowerControlsAvailable();
+                  const hubId = await AsyncStorage.getItem(
+                    "bawatpieza_hub_id",
+                  );
+                  if (!hubId) throw new Error("Paired hub is unavailable.");
+                  await switchSystemAllocationPowerMode(hubId, endMode);
+                  if (runId !== allocationRunIdRef.current) return;
+                  setAllocationStatus(
+                    `All scheduled rooms are off. The hub confirmed ${endMode} mode.`,
+                  );
+                  setAllocationProgress({
+                    label: `Allocation complete. ${endMode === "grid" ? "Grid mode" : "Shutdown"} confirmed.`,
+                    percent: 100,
+                  });
+                } catch (error) {
+                  console.error(
+                    `[power-management] Could not confirm ${endMode} mode after allocation:`,
+                    error,
+                  );
+                  if (runId !== allocationRunIdRef.current) return;
+                  setAllocationStatus(
+                    `All scheduled rooms are off, but the automatic switch to ${endMode} mode failed: ${
+                      error instanceof Error
+                        ? error.message
+                        : "the hub did not confirm the requested power mode"
+                    }`,
+                  );
+                  setAllocationProgress({
+                    label: "Rooms are off; power mode change was not confirmed.",
+                    percent: 100,
+                  });
+                } finally {
+                  if (runId === allocationRunIdRef.current) {
+                    setSystemAllocated(false);
+                    setForceStopAvailable(false);
+                    clearDashboardAllocationStatus();
+                    notifyAllocationEnded("runtime_complete");
+                  }
+                }
+              })();
+              allocationCommandInFlightRef.current = modeChangePromise;
+              trackSystemAllocationCommand(modeChangePromise);
+              void modeChangePromise.then(
+                () => {
+                  if (
+                    allocationCommandInFlightRef.current ===
+                    modeChangePromise
+                  ) {
+                    allocationCommandInFlightRef.current = null;
+                  }
+                },
+                () => {
+                  if (
+                    allocationCommandInFlightRef.current ===
+                    modeChangePromise
+                  ) {
+                    allocationCommandInFlightRef.current = null;
+                  }
+                },
+              );
             } else if (stopConfirmed && runId === allocationRunIdRef.current) {
               setAllocationStatus(
                 `${channel.roomName}'s runtime ended and the hub confirmed its relay is off.`,
@@ -1476,7 +1788,10 @@ export function Allocation({
 
     scheduleTimer();
   };
-  const stopSystemAllocation = async () => {
+  const stopSystemAllocation = async (
+    requestedStopTargets?: AllocationStopTarget[],
+  ): Promise<boolean> => {
+    if (stoppingAllocation) return false;
     cancelScheduledAllocation();
     setAllocationProgress(null);
     setStoppingAllocation(true);
@@ -1485,22 +1800,28 @@ export function Allocation({
       await allocationCommandInFlightRef.current?.catch(() => undefined);
       const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
       if (!hubId) throw new Error("Paired hub is unavailable.");
-      const stopTargets = Array.isArray(channels)
-        ? channels.flatMap((entry: unknown) => {
-            if (!isRecord(entry)) return [];
-            const channel = readNumber(entry.channel);
-            if (
-              channel === null ||
-              !Number.isInteger(channel) ||
-              typeof entry.roomName !== "string" ||
-              !entry.roomName.trim()
-            ) {
-              return [];
-            }
-            return [{ channel, roomName: entry.roomName.trim() }];
-          })
-        : [];
-      if (stopTargets.length === 0 || stopTargets.length !== channels.length) {
+      const stopTargetSource = requestedStopTargets ?? channels;
+      const stopTargets = stopTargetSource.flatMap((entry: unknown) => {
+        if (!isRecord(entry)) return [];
+        const channel = readNumber(entry.channel);
+        if (
+          channel === null ||
+          !Number.isInteger(channel) ||
+          channel < 1 ||
+          channel > 8 ||
+          typeof entry.roomName !== "string" ||
+          !entry.roomName.trim()
+        ) {
+          return [];
+        }
+        return [{ channel, roomName: entry.roomName.trim() }];
+      });
+      if (
+        stopTargets.length === 0 ||
+        stopTargets.length !== stopTargetSource.length ||
+        new Set(stopTargets.map((target) => target.channel)).size !==
+          stopTargets.length
+      ) {
         setRecoveryModalReason("setup_required");
         setRecoveryModalVisible(true);
         throw new Error(
@@ -1524,13 +1845,17 @@ export function Allocation({
         "Allocation stopped. A new plan is required before starting again.",
       );
       allocationEndNotificationSentRef.current = true;
+      onSystemAllocationStatusChange(false);
+      return true;
     } catch (error) {
       console.error("[power-management] Allocation stop failed:", error);
-      setAllocationStatus(
+      const message =
         error instanceof Error
           ? error.message
-          : "Could not stop the room allocation.",
-      );
+          : "Could not stop the room allocation.";
+      setAllocationStatus(message);
+      onSystemAllocationStatusChange(systemAllocationActive, message);
+      return false;
     } finally {
       setStoppingAllocation(false);
     }
@@ -1539,6 +1864,14 @@ export function Allocation({
     pendingSummary?: AllocationSummary,
   ) => {
     if (stoppingAllocation || allocationConfirmationPendingRef.current) return;
+    if (systemAllocationActive !== false) {
+      setAllocationStatus(
+        systemAllocationActive === true
+          ? "Stop the active System Allocation before starting another run."
+          : "Waiting to verify System Allocation status before starting.",
+      );
+      return;
+    }
     if (
       systemAllocated ||
       scheduledAllocationGroupsRef.current.length > 0 ||
@@ -1580,6 +1913,19 @@ export function Allocation({
     }
     if (allocationBatteryPct === null) {
       setAllocationStatus("Waiting for a battery state-of-charge reading.");
+      return;
+    }
+    if (allocationBatteryPct <= SAFE_BATTERY_RESERVE_PERCENT) {
+      allocationConfirmationPendingRef.current = false;
+      setPendingAllocationSummary(null);
+      setSavedAllocationPlan(null);
+      setRequiresNewPlan(true);
+      setAllocationProgress(null);
+      setAllocationStatus(
+        allocationBatteryPct === 0
+          ? "Battery is at 0%. System Allocation is blocked until charge is above the protected 20% reserve."
+          : `Battery is at ${allocationBatteryPct.toFixed(1)}%. System Allocation is blocked until charge is above the protected 20% reserve.`,
+      );
       return;
     }
     setAllocationProgress({
@@ -1666,6 +2012,10 @@ export function Allocation({
         savedAllocationPlan !== null &&
         savedPlanAgeMs >= 0 &&
         savedPlanAgeMs <= 15 * 60 * 1000 &&
+        savedAllocationPlan.adminTestMode ===
+          (hardwareTestSettings?.enabled === true) &&
+        savedAllocationPlan.testSettingsUpdatedAt ===
+          hardwareTestSettings?.updated_at &&
         Math.abs(
           savedAllocationPlan.summary.battery.initialSocPercent -
             allocationBatteryPct,
@@ -1689,7 +2039,8 @@ export function Allocation({
             room.watts === channel.watts &&
             room.priority === channel.priority &&
             room.startDate === channel.startDate &&
-            room.startTime === channel.startTime
+            room.startTime === channel.startTime &&
+            room.shutoffAt === channel.endAt
           );
         });
       const reusableSavedSummary = savedSummaryMatchesSetup
@@ -1836,12 +2187,15 @@ export function Allocation({
       }
       scheduledAllocationGroupsRef.current = scheduledGroups;
       const scheduledRunId = ++allocationRunIdRef.current;
+      gridAvailabilityForRunRef.current = null;
+      const scheduledRunEventId = `${scheduledRunId}:${Date.now()}`;
       allocationEndNotificationSentRef.current = false;
       activeRunId = scheduledRunId;
       const scheduleNextGroup = () => {
         if (scheduledRunId !== allocationRunIdRef.current) return;
         const nextGroup = scheduledAllocationGroupsRef.current[0];
         if (!nextGroup) {
+          scheduledStartAlertsRef.current = [];
           setAllocationProgress({
             label: "All scheduled rooms are on. Automatic shutoff is active.",
             percent: 100,
@@ -1890,6 +2244,12 @@ export function Allocation({
             return;
           }
           scheduledAllocationGroupsRef.current.shift();
+          notifySystemAllocationStartingLocally(
+            hubId,
+            `${scheduledRunEventId}:${nextGroup.at}`,
+            roomNames,
+            nextGroup.at,
+          );
           setSystemAllocated(true);
           setAllocationStatus(
             `Preparing ${roomNames}: switching to battery mode before turning on the bulbs...`,
@@ -1927,6 +2287,20 @@ export function Allocation({
                 "[power-management] Allocation command failed:",
                 error,
               );
+              if (error instanceof AllocationBatteryInsufficientError) {
+                void notifySystemAllocationBatteryInsufficientLocally(
+                  hubId,
+                  `${scheduledRunEventId}:battery-insufficient:${nextGroup.at}`,
+                  error.batteryPercent,
+                  error.roomNames,
+                  error.message,
+                ).catch((notificationError: unknown) => {
+                  console.error(
+                    "[power-management] Could not notify about insufficient allocation battery.",
+                    notificationError,
+                  );
+                });
+              }
               cancelFutureAllocationStarts();
               setSystemAllocated(false);
               if (
@@ -1950,7 +2324,67 @@ export function Allocation({
         }, Math.min(delay, MAX_TIMEOUT_MS));
       };
       setForceStopAvailable(true);
-      setAllocationStatus(`Room allocations scheduled: ${runtimeDescription}.`);
+      let notificationSchedulingFailed = false;
+      const scheduledAlerts: ScheduledSystemAllocationStartNotification[] = [];
+      for (const group of scheduledGroups) {
+        if (scheduledRunId !== allocationRunIdRef.current) {
+          const scheduledAlerts =
+            scheduledStartAlertsRef.current.splice(0);
+          if (scheduledAlerts.length > 0) {
+            try {
+              await cancelScheduledSystemAllocationStartNotifications(
+                scheduledAlerts,
+              );
+            } catch (error) {
+              console.warn(
+                "[power-management] Could not cancel notifications for a superseded allocation.",
+                error,
+              );
+            }
+          }
+          return;
+        }
+        try {
+          const scheduledAlert =
+            await scheduleSystemAllocationStartNotification(
+              hubId,
+              `${scheduledRunEventId}:${group.at}`,
+              group.channels.map((channel) => channel.roomName).join(", "),
+              group.at,
+            );
+          scheduledAlerts.push(scheduledAlert);
+          scheduledStartAlertsRef.current = [...scheduledAlerts];
+          if (!scheduledAlert.notificationId) {
+            notificationSchedulingFailed = true;
+          }
+        } catch (error) {
+          notificationSchedulingFailed = true;
+          console.error(
+            "[power-management] Could not schedule a System Allocation start notification.",
+            error,
+          );
+        }
+      }
+      if (scheduledRunId !== allocationRunIdRef.current) {
+        const alertsToCancel =
+          scheduledStartAlertsRef.current.splice(0);
+        if (alertsToCancel.length > 0) {
+          try {
+            await cancelScheduledSystemAllocationStartNotifications(
+              alertsToCancel,
+            );
+          } catch (error) {
+            console.warn(
+              "[power-management] Could not cancel notifications for a stopped allocation.",
+              error,
+            );
+          }
+        }
+        return;
+      }
+      setAllocationStatus(
+        `Room allocations scheduled: ${runtimeDescription}.${notificationSchedulingFailed ? " One or more mobile start alerts could not be scheduled; the in-app alert will appear while the app is open or when you return to it." : ""}`,
+      );
       scheduleNextGroup();
     } catch (error) {
       if (calculationRunId !== allocationRunIdRef.current) return;
@@ -2047,11 +2481,325 @@ export function Allocation({
   const assignedHours =
     activeChannel === null ? 0 : (effectiveAllocs[activeChannel] ?? 0);
 
+  if (!allocationStarted && allocationDestination === "menu") {
+    return (
+      <>
+        <View style={{ gap: scale(12) }}>
+          <View style={{ gap: scale(5), marginBottom: scale(4) }}>
+            <Text style={[styles.title, { color: c.text, fontSize: scale(22) }]}>
+              Allocation
+            </Text>
+            <Text style={[styles.subtitle, { color: c.muted, lineHeight: scale(17) }]}>
+              Choose one allocation method. System Allocation and Schedule
+              Allocation cannot run at the same time.
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => setAllocationDestination("system")}
+            style={({ pressed }) => ({
+              borderWidth: 1,
+              borderColor: c.line,
+              borderRadius: scale(16),
+              backgroundColor: pressed ? c.surfaceMuted : c.surface,
+              padding: scale(15),
+              flexDirection: "row",
+              alignItems: "center",
+              gap: scale(12),
+            })}
+            accessibilityRole="button"
+            accessibilityLabel="Open System Allocation"
+          >
+            <View
+              style={{
+                width: scale(42),
+                height: scale(42),
+                borderRadius: scale(13),
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: c.accentSoft,
+              }}
+            >
+              <Ionicons name="battery-charging-outline" size={scale(20)} color={c.accent} />
+            </View>
+            <View style={{ flex: 1, gap: scale(3) }}>
+              <Text style={[styles.noticeTitle, { color: c.text }]}>
+                System Allocation
+              </Text>
+              <Text style={[styles.cardCopy, { color: c.muted }]}>
+                Create and start a one-time battery runtime plan.
+              </Text>
+            </View>
+            <Ionicons name="chevron-forward" size={scale(18)} color={c.muted} />
+          </Pressable>
+          <Pressable
+            onPress={() => setAllocationDestination("schedule")}
+            style={({ pressed }) => ({
+              borderWidth: 1,
+              borderColor: c.line,
+              borderRadius: scale(16),
+              backgroundColor: pressed ? c.surfaceMuted : c.surface,
+              padding: scale(15),
+              flexDirection: "row",
+              alignItems: "center",
+              gap: scale(12),
+            })}
+            accessibilityRole="button"
+            accessibilityLabel="Open Schedule Allocation"
+          >
+            <View
+              style={{
+                width: scale(42),
+                height: scale(42),
+                borderRadius: scale(13),
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: c.accentSoft,
+              }}
+            >
+              <Ionicons name="calendar-outline" size={scale(20)} color={c.accent} />
+            </View>
+            <View style={{ flex: 1, gap: scale(3) }}>
+              <Text style={[styles.noticeTitle, { color: c.text }]}>
+                Schedule Allocation
+              </Text>
+              <Text style={[styles.cardCopy, { color: c.muted }]}>
+                Set recurring room schedules by weekday and time.
+              </Text>
+              {scheduleAllocationStatus !== "inactive" ? (
+                <View
+                  style={{
+                    alignSelf: "flex-start",
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: scale(4),
+                    marginTop: scale(4),
+                  }}
+                >
+                  <Ionicons
+                    name={scheduleAllocationStatus === "active" ? "checkmark-circle" : "time-outline"}
+                    size={scale(13)}
+                    color={c.accent}
+                  />
+                  <Text style={{ color: c.accent, fontSize: scale(10), fontFamily: fonts.semibold }}>
+                    {scheduleAllocationStatus === "active" ? "Active now" : "Scheduled for its start time"}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            <Ionicons name="chevron-forward" size={scale(18)} color={c.muted} />
+          </Pressable>
+        </View>
+        <Modal
+          visible={allocationIntroVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => setAllocationIntroVisible(false)}
+        >
+          <View
+            style={{
+              flex: 1,
+              justifyContent: "center",
+              padding: scale(20),
+              backgroundColor: "rgba(0, 0, 0, 0.55)",
+            }}
+            accessibilityViewIsModal
+          >
+            <View
+              style={{
+                width: "100%",
+                maxWidth: scale(420),
+                alignSelf: "center",
+                padding: scale(20),
+                gap: scale(12),
+                borderWidth: 1,
+                borderColor: c.line,
+                borderRadius: scale(20),
+                backgroundColor: c.surface,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: scale(10),
+                }}
+              >
+                <View
+                  style={{
+                    width: scale(42),
+                    height: scale(42),
+                    borderRadius: scale(13),
+                    alignItems: "center",
+                    justifyContent: "center",
+                    backgroundColor: c.accentSoft,
+                  }}
+                >
+                  <Ionicons
+                    name="options-outline"
+                    size={scale(20)}
+                    color={c.accent}
+                  />
+                </View>
+                <Text
+                  style={{
+                    flex: 1,
+                    color: c.text,
+                    fontSize: scale(17),
+                    fontFamily: fonts.extrabold,
+                  }}
+                >
+                  Choose an Allocation Method
+                </Text>
+              </View>
+              <Text
+                style={{
+                  color: c.muted,
+                  fontSize: scale(12),
+                  lineHeight: scale(18),
+                  fontFamily: fonts.medium,
+                }}
+              >
+                Your hub is connected. Choose the approach that fits how you
+                want to manage its rooms:
+              </Text>
+              <View
+                style={{
+                  padding: scale(12),
+                  gap: scale(4),
+                  borderWidth: 1,
+                  borderColor: c.line,
+                  borderRadius: scale(13),
+                  backgroundColor: c.surfaceMuted,
+                }}
+              >
+                <Text
+                  style={{
+                    color: c.text,
+                    fontSize: scale(12),
+                    fontFamily: fonts.extrabold,
+                  }}
+                >
+                  System Allocation
+                </Text>
+                <Text
+                  style={{
+                    color: c.muted,
+                    fontSize: scale(11),
+                    lineHeight: scale(16),
+                    fontFamily: fonts.medium,
+                  }}
+                >
+                  Calculate a one-time room runtime plan using measured power
+                  and available battery.
+                </Text>
+              </View>
+              <View
+                style={{
+                  padding: scale(12),
+                  gap: scale(4),
+                  borderWidth: 1,
+                  borderColor: c.line,
+                  borderRadius: scale(13),
+                  backgroundColor: c.surfaceMuted,
+                }}
+              >
+                <Text
+                  style={{
+                    color: c.text,
+                    fontSize: scale(12),
+                    fontFamily: fonts.extrabold,
+                  }}
+                >
+                  Schedule Allocation
+                </Text>
+                <Text
+                  style={{
+                    color: c.muted,
+                    fontSize: scale(11),
+                    lineHeight: scale(16),
+                    fontFamily: fonts.medium,
+                  }}
+                >
+                  Set recurring room run times by weekday and time.
+                </Text>
+              </View>
+              <Text
+                style={{
+                  color: c.muted,
+                  fontSize: scale(10),
+                  textAlign: "center",
+                  fontFamily: fonts.medium,
+                }}
+              >
+                These methods cannot run at the same time.
+              </Text>
+              <Pressable
+                onPress={() => setAllocationIntroVisible(false)}
+                style={({ pressed }) => ({
+                  alignItems: "center",
+                  paddingVertical: scale(12),
+                  borderRadius: scale(12),
+                  backgroundColor: c.accent,
+                  opacity: pressed ? 0.85 : 1,
+                })}
+                accessibilityRole="button"
+                accessibilityLabel="Continue to allocation options"
+              >
+                <Text
+                  style={{
+                    color: c.onAccent,
+                    fontSize: scale(12),
+                    fontFamily: fonts.extrabold,
+                  }}
+                >
+                  Continue to Allocation Options
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal>
+        {recoveryModal}
+      </>
+    );
+  }
+
+  if (!allocationStarted && allocationDestination === "schedule") {
+    return (
+      <>
+        <AdvancedWeeklyScheduleScreen
+          onBack={() => setAllocationDestination("menu")}
+        />
+        {recoveryModal}
+      </>
+    );
+  }
+
   if (!allocationStarted) {
     return (
       <>
+        <Pressable
+          onPress={() => setAllocationDestination("menu")}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            alignSelf: "flex-start",
+            gap: scale(6),
+            paddingVertical: scale(6),
+            marginBottom: scale(8),
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Back to allocation options"
+        >
+          <Ionicons name="chevron-back" size={scale(19)} color={c.accent} />
+          <Text style={{ color: c.accent, fontFamily: fonts.semibold }}>
+            Allocation options
+          </Text>
+        </Pressable>
         <SystemAllocationScreen
           embedded
+          systemAllocationActive={systemAllocationActive}
+          onSystemAllocationStatusChange={onSystemAllocationStatusChange}
+          onForceStopActiveAllocation={stopSystemAllocation}
           showRequiresNewPlanModal={!recoveryNoticeAcknowledged}
           onRequiresNewPlanAcknowledged={() =>
             setRecoveryNoticeAcknowledged(true)
@@ -2557,6 +3305,21 @@ export function Allocation({
                   ? "Battery telemetry is offline"
                   : "Fetching live battery availability..."}
             </Text>
+            {hasBatteryReading &&
+            allocationBatteryPct !== null &&
+            allocationBatteryPct <= SAFE_BATTERY_RESERVE_PERCENT ? (
+              <Text
+                style={[
+                  styles.poolNote,
+                  { color: c.danger, marginTop: scale(4) },
+                ]}
+                accessibilityRole="alert"
+              >
+                {allocationBatteryPct === 0
+                  ? "Battery at 0%. Allocation is blocked until charge is above 20%."
+                  : `Battery at ${allocationBatteryPct.toFixed(1)}%. Allocation is blocked until charge is above 20%.`}
+              </Text>
+            ) : null}
             <Text style={[styles.poolNote, { color: c.muted }]}>
               {batteryV !== null
                 ? `${batteryV.toFixed(1)}V live voltage`
@@ -2656,11 +3419,16 @@ export function Allocation({
         {!systemAllocated && !forceStopAvailable ? (
           <ActionButton
             label={
-              calculatingRuntime
-                ? "Calculating Runtime Plan..."
-                : "Start Scheduled Allocation"
+              systemAllocationActive === true
+                ? "Stop active allocation first"
+                : systemAllocationActive === null
+                  ? "Checking allocation status..."
+                  : calculatingRuntime
+                    ? "Calculating Runtime Plan..."
+                    : "Start Scheduled Allocation"
             }
             disabled={
+              systemAllocationActive !== false ||
               calculatingRuntime ||
               stoppingAllocation ||
               !hasBatteryReading ||
@@ -2671,18 +3439,35 @@ export function Allocation({
           />
         ) : null}
 
-        {forceStopAvailable ? (
+        {forceStopAvailable || systemAllocationActive === true ? (
           <Pressable
-            onPress={stopSystemAllocation}
-            disabled={stoppingAllocation}
+            onPress={() => void stopSystemAllocation()}
+            disabled={
+              stoppingAllocation ||
+              loadingChannels ||
+              channels.length === 0
+            }
             style={({ pressed }) => [
               styles.actionButton,
-              stoppingAllocation && styles.actionButtonDisabled,
-              pressed && !stoppingAllocation ? { opacity: 0.82 } : null,
+              (stoppingAllocation ||
+                loadingChannels ||
+                channels.length === 0) &&
+                styles.actionButtonDisabled,
+              pressed &&
+              !stoppingAllocation &&
+              !loadingChannels &&
+              channels.length > 0
+                ? { opacity: 0.82 }
+                : null,
             ]}
             accessibilityRole="button"
             accessibilityLabel="Force stop allocation and turn off configured room relays"
-            accessibilityState={{ disabled: stoppingAllocation }}
+            accessibilityState={{
+              disabled:
+                stoppingAllocation ||
+                loadingChannels ||
+                channels.length === 0,
+            }}
           >
             <View
               style={[
@@ -2693,7 +3478,9 @@ export function Allocation({
               ]}
             />
             <Text style={styles.actionText}>
-              {stoppingAllocation ? "Stopping Allocation..." : "Force Stop Allocation"}
+              {stoppingAllocation
+                ? "Stopping Allocation..."
+                : "Force Stop Active Allocation"}
             </Text>
           </Pressable>
         ) : null}
@@ -2706,7 +3493,7 @@ export function Allocation({
             : allocationProgress
               ? "Allocation is processing or waiting for the saved schedule."
             : systemAllocated
-              ? "Scheduled allocation is active on the connected hub."
+              ? "System Allocation is active on the connected hub."
               : "Calculates each room's runtime from the saved System Allocation setup, then sends relay commands at the scheduled times."}
         </Text>
       </View>

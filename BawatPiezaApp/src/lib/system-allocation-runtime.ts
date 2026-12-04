@@ -73,11 +73,39 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
+function readGridAvailability(payload: Record<string, unknown>): boolean | null {
+  const available = payload.grid_ac_available;
+  if (
+    available === true ||
+    available === 1 ||
+    available === "1" ||
+    available === "true"
+  ) {
+    return true;
+  }
+  if (
+    available === false ||
+    available === 0 ||
+    available === "0" ||
+    available === "false"
+  ) {
+    return false;
+  }
+
+  const rawVoltage = payload.grid_in_v ?? payload.grid_v;
+  const voltage =
+    typeof rawVoltage === "number" ||
+    (typeof rawVoltage === "string" && rawVoltage.trim() !== "")
+      ? Number(rawVoltage)
+      : Number.NaN;
+  return Number.isFinite(voltage) && voltage >= 0 ? voltage >= 100 : null;
+}
+
 export async function sendSystemAllocationStopCommands(
   hubId: string,
   channels: StopTarget[],
   onCommandsSent?: () => void,
-): Promise<void> {
+): Promise<boolean | null> {
   const uniqueChannels = [
     ...new Map(channels.map((channel) => [channel.channel, channel])).values(),
   ];
@@ -93,7 +121,7 @@ export async function sendSystemAllocationStopCommands(
   const accessToken = sessionData.session?.access_token;
   if (!accessToken) throw new Error("Your session expired. Please sign in again.");
 
-  await new Promise<void>((resolve, reject) => {
+  return new Promise<boolean | null>((resolve, reject) => {
     const client = new Paho.Client(
       "broker.hivemq.com",
       8884,
@@ -102,6 +130,7 @@ export async function sendSystemAllocationStopCommands(
     let settled = false;
     let commandsSent = false;
     let telemetryReceivedAfterStop = false;
+    let gridAvailable: boolean | null = null;
     const confirmedOffChannels = new Set<number>();
     const telemetryTopic = `bawatpieza/devices/${hubId}/telemetry`;
     const timeout = setTimeout(() => {
@@ -123,7 +152,7 @@ export async function sendSystemAllocationStopCommands(
       clearTimeout(timeout);
       if (client.isConnected()) client.disconnect();
       if (error) reject(error);
-      else resolve();
+      else resolve(gridAvailable);
     };
     const maybeFinish = () => {
       if (
@@ -145,6 +174,10 @@ export async function sendSystemAllocationStopCommands(
         const payload: unknown = JSON.parse(message.payloadString);
         if (!isRecord(payload)) return;
         telemetryReceivedAfterStop = true;
+        const reportedGridAvailability = readGridAvailability(payload);
+        if (reportedGridAvailability !== null) {
+          gridAvailable = reportedGridAvailability;
+        }
         uniqueChannels.forEach((channel) => {
           if (payload[`ch${channel.channel}_on`] === false) {
             confirmedOffChannels.add(channel.channel);
@@ -201,18 +234,102 @@ export async function sendSystemAllocationStopCommands(
   });
 }
 
+export async function switchSystemAllocationPowerMode(
+  hubId: string,
+  mode: "grid" | "shutdown",
+): Promise<void> {
+  if (!hubId.trim()) throw new Error("Paired hub is unavailable.");
+  const { data: sessionData, error: sessionError } =
+    await supabase.auth.getSession();
+  if (sessionError) {
+    throw new Error(`Could not verify the signed-in session: ${sessionError.message}`);
+  }
+  const accessToken = sessionData.session?.access_token;
+  if (!accessToken) throw new Error("Your session expired. Please sign in again.");
+
+  await new Promise<void>((resolve, reject) => {
+    const client = new Paho.Client(
+      "broker.hivemq.com",
+      8884,
+      `app-alloc-mode-${Math.random().toString(16).substring(2, 8)}`,
+    );
+    let settled = false;
+    let commandSent = false;
+    const telemetryTopic = `bawatpieza/devices/${hubId}/telemetry`;
+    const timeout = setTimeout(() => {
+      finish(
+        new Error(
+          `The hub did not confirm the ${mode} power mode after allocation ended.`,
+        ),
+      );
+    }, 30_000);
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (client.isConnected()) client.disconnect();
+      if (error) reject(error);
+      else resolve();
+    };
+
+    client.onConnectionLost = () => {
+      finish(new Error("Hub connection was lost while changing the power mode."));
+    };
+    client.onMessageArrived = (message) => {
+      if (!commandSent || message.destinationName !== telemetryTopic) return;
+      try {
+        const payload: unknown = JSON.parse(message.payloadString);
+        if (isRecord(payload) && payload.power_mode === mode) finish();
+      } catch (error) {
+        console.warn(
+          "[system-allocation] Ignoring invalid power-mode confirmation:",
+          error,
+        );
+      }
+    };
+    client.connect({
+      useSSL: true,
+      keepAliveInterval: 20,
+      onSuccess: () => {
+        try {
+          client.subscribe(telemetryTopic);
+          void sendHubCommand(hubId, accessToken, {
+            command: `force_${mode}`,
+            ...(mode === "grid" ? { manual_override: true } : {}),
+          })
+            .then(() => {
+              commandSent = true;
+            })
+            .catch((error: unknown) => {
+              finish(
+                error instanceof Error
+                  ? error
+                  : new Error(`Could not request ${mode} power mode.`),
+              );
+            });
+        } catch (error) {
+          finish(
+            error instanceof Error
+              ? error
+              : new Error(`Could not request ${mode} power mode.`),
+          );
+        }
+      },
+      onFailure: () =>
+        finish(new Error("Could not connect to the hub to change power mode.")),
+    });
+  });
+}
+
 export async function forceStopSystemAllocation(
   hubId: string,
   channels: StopTarget[],
   onCommandsSent?: () => void,
 ): Promise<void> {
   DeviceEventEmitter.emit(SYSTEM_ALLOCATION_FORCE_STOP_REQUESTED, hubId);
-  await waitForInFlightAllocationCommands();
-  await sendSystemAllocationStopCommands(hubId, channels, onCommandsSent);
-  await markSystemAllocationRequiresNewPlan(hubId);
-  await clearSystemAllocationStatus(hubId);
-  DeviceEventEmitter.emit(SYSTEM_ALLOCATION_FORCE_STOPPED, hubId);
 
+  // Notify immediately (realtime) so the heads-up notification and modal
+  // appear without waiting for the slow relay stop-command sequence.
   void notifySystemAllocationEnded(
     hubId,
     `${Date.now()}-manual-force-stop`,
@@ -220,4 +337,10 @@ export async function forceStopSystemAllocation(
   ).catch((error: unknown) => {
     console.error("[system-allocation] Force-stop notification failed:", error);
   });
+
+  await waitForInFlightAllocationCommands();
+  await sendSystemAllocationStopCommands(hubId, channels, onCommandsSent);
+  await markSystemAllocationRequiresNewPlan(hubId);
+  await clearSystemAllocationStatus(hubId);
+  DeviceEventEmitter.emit(SYSTEM_ALLOCATION_FORCE_STOPPED, hubId);
 }

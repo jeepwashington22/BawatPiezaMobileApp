@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useAudioPlayer, useAudioPlayerStatus } from 'expo-audio';
 import { AppText as Text } from '../../components/app-text';
+import { useUiAlert } from '../../components/ui-alert';
 import { ScreenShell } from '../../components/screen-shell';
 import { supabase } from '../../lib/supabase';
 import {
@@ -31,6 +32,7 @@ const SOUND_PREVIEW_ASSETS: Record<NotificationSoundId, number | null> = {
 
 export default function NotificationSoundsScreen() {
   const { colors: c, fonts: f } = useTheme();
+  const showUiAlert = useUiAlert();
   const [preferences, setPreferences] = useState(DEFAULT_NOTIFICATION_SOUND_PREFERENCES);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState<keyof NotificationSoundPreferences | null>(null);
@@ -55,7 +57,7 @@ export default function NotificationSoundsScreen() {
     })()
       .catch((error: unknown) => {
         if (active) {
-          Alert.alert(
+          showUiAlert(
             'Sound preferences unavailable',
             error instanceof Error ? error.message : 'Could not load your sound preferences.',
           );
@@ -67,7 +69,7 @@ export default function NotificationSoundsScreen() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [showUiAlert]);
 
   const chooseSound = async (
     sound: NotificationSoundId,
@@ -89,7 +91,7 @@ export default function NotificationSoundsScreen() {
       await applyNotificationSoundPreferences(updated);
       setPreferences(updated);
     } catch (error) {
-      Alert.alert(
+      showUiAlert(
         'Could not save sound preference',
         error instanceof Error ? error.message : 'Please try again.',
       );
@@ -100,7 +102,7 @@ export default function NotificationSoundsScreen() {
 
   const togglePreview = async () => {
     if (preferences.default === 'system') {
-      Alert.alert('Preview unavailable', 'The system notification sound cannot be previewed in the app.');
+      showUiAlert('Preview unavailable', 'The system notification sound cannot be previewed in the app.');
       return;
     }
     try {
@@ -112,7 +114,7 @@ export default function NotificationSoundsScreen() {
       await player.seekTo(0);
       player.play();
     } catch (error) {
-      Alert.alert(
+      showUiAlert(
         'Could not play sound',
         error instanceof Error ? error.message : 'Please try again.',
       );

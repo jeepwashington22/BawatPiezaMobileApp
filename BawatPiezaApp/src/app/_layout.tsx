@@ -24,13 +24,22 @@ import { ShortCircuitEmergencyModal } from "../components/short-circuit-emergenc
 import { BatteryReserveModal } from "../components/battery-reserve-modal";
 import { AppTourOverlay } from "../components/app-tour-overlay";
 import { AppText as Text } from "../components/app-text";
+import { UiAlertProvider } from "../components/ui-alert";
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { supabase } from "../lib/supabase";
 import { apiFetch } from "../lib/api";
 import { isDeviceSetupPending } from "../lib/device-setup";
 import { DEVICE_ACCESS_CHANGED_EVENT } from "../components/device-status-banner";
-import { registerPushNotifications } from "../lib/push-notifications";
+import {
+  registerPushNotifications,
+  subscribeToScheduleAllocationEndedAlert,
+  subscribeToScheduleAllocationStartedAlert,
+  subscribeToSchedulePowerUnavailableAlert,
+  subscribeToSystemAllocationBatteryInsufficientAlert,
+  subscribeToSystemAllocationEndedAlert,
+  subscribeToSystemAllocationStartedAlert,
+} from "../lib/push-notifications";
 
 /** AsyncStorage key written once a hub is successfully paired (provisioning). */
 const DEVICE_STORAGE_KEY = "bawatpieza_hub_id";
@@ -53,15 +62,17 @@ export default function RootLayout() {
 
   return (
     <ThemeProvider>
-      <AuthProvider>
-        <PowerOverrideProvider>
-          <AppTourProvider>
-            <AuthGate>
-              <AuthedShell fontsLoaded={fontsLoaded} />
-            </AuthGate>
-          </AppTourProvider>
-        </PowerOverrideProvider>
-      </AuthProvider>
+      <UiAlertProvider>
+        <AuthProvider>
+          <PowerOverrideProvider>
+            <AppTourProvider>
+              <AuthGate>
+                <AuthedShell fontsLoaded={fontsLoaded} />
+              </AuthGate>
+            </AppTourProvider>
+          </PowerOverrideProvider>
+        </AuthProvider>
+      </UiAlertProvider>
     </ThemeProvider>
   );
 }
@@ -220,11 +231,18 @@ function AuthedShell({ fontsLoaded }: { fontsLoaded: boolean }) {
       </Stack>
       <GlobalOverridesSheet />
       <GlobalGridUnavailableConfirmation />
+      <GlobalHubOfflineWarning />
       <GlobalAllocationStopConfirmation />
       <GlobalShutdownConfirmation />
       <GlobalShortCircuitEmergency />
       <GlobalSmokeEmergency />
       <GlobalBatteryReserveWarning />
+      <GlobalSchedulePowerUnavailableAlert />
+      <GlobalSystemAllocationBatteryInsufficientAlert />
+      <GlobalSystemAllocationEndedAlert />
+      <GlobalScheduleAllocationStartedAlert />
+      <GlobalScheduleAllocationEndedAlert />
+      <GlobalSystemAllocationStartedAlert />
       {isLoggedIn && (currentRoute === "/home" || currentRoute === "/") && (
         <AppTourOverlay />
       )}
@@ -289,11 +307,63 @@ function GlobalGridUnavailableConfirmation() {
   );
 }
 
+function GlobalHubOfflineWarning() {
+  const { colors: c, fonts: f } = useTheme();
+  const { hubOfflineWarningOpen, closeHubOfflineWarning } = usePowerOverride();
+
+  return (
+    <Modal
+      visible={hubOfflineWarningOpen}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={closeHubOfflineWarning}
+    >
+      <View style={confirmationStyles.overlay}>
+        <View
+          style={[
+            confirmationStyles.card,
+            { backgroundColor: c.surface, borderColor: c.line },
+          ]}
+          accessibilityViewIsModal
+        >
+          <View style={[confirmationStyles.iconWrap, { backgroundColor: `${c.danger}18` }]}>
+            <Ionicons name="cloud-offline-outline" size={30} color={c.danger} />
+          </View>
+          <Text style={[confirmationStyles.title, { color: c.text, fontFamily: f.extrabold }]}>
+            Hub is offline
+          </Text>
+          <Text style={[confirmationStyles.message, { color: c.muted, fontFamily: f.regular }]}>
+            The hub is not sending recent telemetry. It may have lost power or network
+            connectivity, so power mode cannot be changed until the connection is restored.
+          </Text>
+          <View style={confirmationStyles.actions}>
+            <Pressable
+              onPress={closeHubOfflineWarning}
+              style={({ pressed }) => [
+                confirmationStyles.button,
+                { backgroundColor: c.orange },
+                pressed && confirmationStyles.pressed,
+              ]}
+              accessibilityRole="button"
+            >
+              <Text style={{ color: "#FFFFFF", fontFamily: f.bold }}>Okay, I get it</Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
 function GlobalShutdownConfirmation() {
   const { colors: c, fonts: f } = useTheme();
   const {
     shutdownConfirmationOpen,
     shutdownConfirmationPercentage,
+    shutdownScheduleEnabled,
+    shutdownScheduleActive,
+    shutdownScheduleCheckFailed,
     confirmShutdown,
     cancelShutdown,
   } = usePowerOverride();
@@ -324,10 +394,41 @@ function GlobalShutdownConfirmation() {
             Confirm force shutdown
           </Text>
           <Text style={[confirmationStyles.message, { color: c.muted, fontFamily: f.regular }]}>
-            {batteryLabel === null
-              ? "This will turn off both Grid and Battery outputs. The hub will stay shut down until you choose another power mode."
-              : `Battery is at ${batteryLabel}. This will turn off both Grid and Battery outputs. The hub will stay shut down until you choose another power mode.`}
+            {batteryLabel === null ? "" : `Battery is at ${batteryLabel}. `}
+            {shutdownScheduleEnabled || shutdownScheduleCheckFailed
+              ? "This will turn off both Grid and Battery outputs."
+              : "This will turn off both Grid and Battery outputs. The hub will stay shut down until you choose another power mode."}
           </Text>
+          {shutdownScheduleEnabled || shutdownScheduleCheckFailed ? (
+            <View
+              style={{
+                width: "100%",
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 8,
+                padding: 12,
+                borderRadius: 12,
+                backgroundColor: `${c.orange}18`,
+              }}
+            >
+              <Ionicons name="alert-circle-outline" size={18} color={c.orange} />
+              <Text
+                style={{
+                  flex: 1,
+                  color: c.text,
+                  fontSize: 12,
+                  lineHeight: 18,
+                  fontFamily: f.semibold,
+                }}
+              >
+                {shutdownScheduleCheckFailed
+                  ? "Could not verify Schedule Allocation. A saved schedule will still start at its configured room hours."
+                  : shutdownScheduleActive
+                    ? "A room's scheduled working hours are active now. Shutting down keeps the bulbs off for this working window."
+                    : "Schedule Allocation is scheduled, but no room is in its working hours now. Shutting down now will not cancel its next start; the hub will switch to available Grid or Battery then."}
+              </Text>
+            </View>
+          ) : null}
           {shutdownConfirmationPercentage !== null &&
             shutdownConfirmationPercentage <= 20 && (
               <Text style={[confirmationStyles.message, { color: c.danger, fontFamily: f.semibold }]}>
@@ -508,6 +609,438 @@ function GlobalBatteryReserveWarning() {
       percentage={batteryReservePercentage}
       onDismiss={dismissBatteryReserveWarning}
     />
+  );
+}
+
+function GlobalSchedulePowerUnavailableAlert() {
+  const { colors: c, fonts: f } = useTheme();
+  const [alert, setAlert] = useState<{ title: string; body: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    return subscribeToSchedulePowerUnavailableAlert(setAlert);
+  }, []);
+
+  return (
+    <Modal
+      visible={alert !== null}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={() => setAlert(null)}
+    >
+      <View style={confirmationStyles.overlay}>
+        <View
+          style={[
+            confirmationStyles.card,
+            { backgroundColor: c.surface, borderColor: c.line },
+          ]}
+          accessibilityViewIsModal
+        >
+          <View
+            style={[
+              confirmationStyles.iconWrap,
+              { backgroundColor: `${c.danger}18` },
+            ]}
+          >
+            <Ionicons name="flash-off" size={30} color={c.danger} />
+          </View>
+          <Text
+            style={[
+              confirmationStyles.title,
+              { color: c.text, fontFamily: f.extrabold },
+            ]}
+          >
+            {alert?.title ?? "Schedule Allocation has no available power"}
+          </Text>
+          <Text
+            style={[
+              confirmationStyles.message,
+              { color: c.muted, fontFamily: f.regular },
+            ]}
+          >
+            {alert?.body ??
+              "Grid power is unavailable and the battery is at or below its safe reserve. Scheduled rooms will stay off until safe power is available."}
+          </Text>
+          <View style={confirmationStyles.actions}>
+            <Pressable
+              onPress={() => setAlert(null)}
+              style={({ pressed }) => [
+                confirmationStyles.button,
+                { backgroundColor: c.danger },
+                pressed && confirmationStyles.pressed,
+              ]}
+              accessibilityRole="button"
+            >
+              <Text style={{ color: "#FFFFFF", fontFamily: f.bold }}>
+                Got it
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function GlobalSystemAllocationBatteryInsufficientAlert() {
+  const { colors: c, fonts: f } = useTheme();
+  const [alert, setAlert] = useState<{ title: string; body: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    return subscribeToSystemAllocationBatteryInsufficientAlert(setAlert);
+  }, []);
+
+  return (
+    <Modal
+      visible={alert !== null}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={() => setAlert(null)}
+    >
+      <View style={confirmationStyles.overlay}>
+        <View
+          style={[
+            confirmationStyles.card,
+            { backgroundColor: c.surface, borderColor: c.danger },
+          ]}
+          accessibilityViewIsModal
+        >
+          <View
+            style={[
+              confirmationStyles.iconWrap,
+              { backgroundColor: `${c.danger}18` },
+            ]}
+          >
+            <Ionicons name="battery-dead" size={30} color={c.danger} />
+          </View>
+          <Text
+            style={[
+              confirmationStyles.title,
+              { color: c.text, fontFamily: f.extrabold },
+            ]}
+          >
+            {alert?.title ?? "System Allocation runtime requirement not met"}
+          </Text>
+          <Text
+            style={[
+              confirmationStyles.message,
+              { color: c.muted, fontFamily: f.regular },
+            ]}
+          >
+            {alert?.body ??
+              "The battery does not meet the calculated runtime requirement. The affected rooms were not started, and the hub's existing grid failover behavior is unchanged."}
+          </Text>
+          <View style={confirmationStyles.actions}>
+            <Pressable
+              onPress={() => setAlert(null)}
+              style={({ pressed }) => [
+                confirmationStyles.button,
+                { backgroundColor: c.danger },
+                pressed && confirmationStyles.pressed,
+              ]}
+              accessibilityRole="button"
+            >
+              <Text style={{ color: "#FFFFFF", fontFamily: f.bold }}>
+                Got it
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function GlobalSystemAllocationEndedAlert() {
+  const { colors: c, fonts: f } = useTheme();
+  const [alert, setAlert] = useState<{ title: string; body: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    return subscribeToSystemAllocationEndedAlert(setAlert);
+  }, []);
+
+  return (
+    <Modal
+      visible={alert !== null}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={() => setAlert(null)}
+    >
+      <View style={confirmationStyles.overlay}>
+        <View
+          style={[
+            confirmationStyles.card,
+            { backgroundColor: c.surface, borderColor: c.line },
+          ]}
+          accessibilityViewIsModal
+        >
+          <View
+            style={[
+              confirmationStyles.iconWrap,
+              { backgroundColor: `${c.ok}18` },
+            ]}
+          >
+            <Ionicons name="checkmark-circle" size={30} color={c.ok} />
+          </View>
+          <Text
+            style={[
+              confirmationStyles.title,
+              { color: c.text, fontFamily: f.extrabold },
+            ]}
+          >
+            {alert?.title ?? "System Allocation complete"}
+          </Text>
+          <Text
+            style={[
+              confirmationStyles.message,
+              { color: c.muted, fontFamily: f.regular },
+            ]}
+          >
+            {alert?.body ??
+              "The calculated System Allocation runtime is complete. All scheduled room relays are confirmed off."}
+          </Text>
+          <View style={confirmationStyles.actions}>
+            <Pressable
+              onPress={() => setAlert(null)}
+              style={({ pressed }) => [
+                confirmationStyles.button,
+                { backgroundColor: c.ok },
+                pressed && confirmationStyles.pressed,
+              ]}
+              accessibilityRole="button"
+            >
+              <Text style={{ color: "#FFFFFF", fontFamily: f.bold }}>
+                Got it
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function GlobalScheduleAllocationStartedAlert() {
+  const { colors: c, fonts: f } = useTheme();
+  const [alert, setAlert] = useState<{ title: string; body: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    return subscribeToScheduleAllocationStartedAlert(setAlert);
+  }, []);
+
+  return (
+    <Modal
+      visible={alert !== null}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={() => setAlert(null)}
+    >
+      <View style={confirmationStyles.overlay}>
+        <View
+          style={[
+            confirmationStyles.card,
+            { backgroundColor: c.surface, borderColor: c.line },
+          ]}
+          accessibilityViewIsModal
+        >
+          <View
+            style={[
+              confirmationStyles.iconWrap,
+              { backgroundColor: `${c.ok}18` },
+            ]}
+          >
+            <Ionicons name="play-circle" size={30} color={c.ok} />
+          </View>
+          <Text
+            style={[
+              confirmationStyles.title,
+              { color: c.text, fontFamily: f.extrabold },
+            ]}
+          >
+            {alert?.title ?? "Schedule Allocation started"}
+          </Text>
+          <Text
+            style={[
+              confirmationStyles.message,
+              { color: c.muted, fontFamily: f.regular },
+            ]}
+          >
+            {alert?.body ??
+              "The scheduled rooms are now receiving power."}
+          </Text>
+          <View style={confirmationStyles.actions}>
+            <Pressable
+              onPress={() => setAlert(null)}
+              style={({ pressed }) => [
+                confirmationStyles.button,
+                { backgroundColor: c.ok },
+                pressed && confirmationStyles.pressed,
+              ]}
+              accessibilityRole="button"
+            >
+              <Text style={{ color: "#FFFFFF", fontFamily: f.bold }}>
+                Got it
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function GlobalScheduleAllocationEndedAlert() {
+  const { colors: c, fonts: f } = useTheme();
+  const [alert, setAlert] = useState<{ title: string; body: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    return subscribeToScheduleAllocationEndedAlert(setAlert);
+  }, []);
+
+  return (
+    <Modal
+      visible={alert !== null}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={() => setAlert(null)}
+    >
+      <View style={confirmationStyles.overlay}>
+        <View
+          style={[
+            confirmationStyles.card,
+            { backgroundColor: c.surface, borderColor: c.line },
+          ]}
+          accessibilityViewIsModal
+        >
+          <View
+            style={[
+              confirmationStyles.iconWrap,
+              { backgroundColor: `${c.ok}18` },
+            ]}
+          >
+            <Ionicons name="checkmark-circle" size={30} color={c.ok} />
+          </View>
+          <Text
+            style={[
+              confirmationStyles.title,
+              { color: c.text, fontFamily: f.extrabold },
+            ]}
+          >
+            {alert?.title ?? "Schedule Allocation complete"}
+          </Text>
+          <Text
+            style={[
+              confirmationStyles.message,
+              { color: c.muted, fontFamily: f.regular },
+            ]}
+          >
+            {alert?.body ??
+              "The scheduled run has ended. The hub confirmed the scheduled room relays are off."}
+          </Text>
+          <View style={confirmationStyles.actions}>
+            <Pressable
+              onPress={() => setAlert(null)}
+              style={({ pressed }) => [
+                confirmationStyles.button,
+                { backgroundColor: c.ok },
+                pressed && confirmationStyles.pressed,
+              ]}
+              accessibilityRole="button"
+            >
+              <Text style={{ color: "#FFFFFF", fontFamily: f.bold }}>
+                Got it
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+function GlobalSystemAllocationStartedAlert() {
+  const { colors: c, fonts: f } = useTheme();
+  const [alert, setAlert] = useState<{ title: string; body: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    return subscribeToSystemAllocationStartedAlert(setAlert);
+  }, []);
+
+  return (
+    <Modal
+      visible={alert !== null}
+      transparent
+      animationType="fade"
+      statusBarTranslucent
+      onRequestClose={() => setAlert(null)}
+    >
+      <View style={confirmationStyles.overlay}>
+        <View
+          style={[
+            confirmationStyles.card,
+            { backgroundColor: c.surface, borderColor: c.line },
+          ]}
+          accessibilityViewIsModal
+        >
+          <View
+            style={[
+              confirmationStyles.iconWrap,
+              { backgroundColor: `${c.orange}18` },
+            ]}
+          >
+            <Ionicons name="time-outline" size={30} color={c.orange} />
+          </View>
+          <Text
+            style={[
+              confirmationStyles.title,
+              { color: c.text, fontFamily: f.extrabold },
+            ]}
+          >
+            {alert?.title ?? "System Allocation is starting"}
+          </Text>
+          <Text
+            style={[
+              confirmationStyles.message,
+              { color: c.muted, fontFamily: f.regular },
+            ]}
+          >
+            {alert?.body ??
+              "The calculated start time has arrived. The app is preparing the room relays."}
+          </Text>
+          <View style={confirmationStyles.actions}>
+            <Pressable
+              onPress={() => setAlert(null)}
+              style={({ pressed }) => [
+                confirmationStyles.button,
+                { backgroundColor: c.orange },
+                pressed && confirmationStyles.pressed,
+              ]}
+              accessibilityRole="button"
+            >
+              <Text style={{ color: "#FFFFFF", fontFamily: f.bold }}>
+                Got it
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+    </Modal>
   );
 }
 

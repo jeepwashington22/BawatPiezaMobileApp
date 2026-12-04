@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { Pressable, View } from "react-native";
-import { useLocalSearchParams } from "expo-router";
+import { DeviceEventEmitter, Pressable, View } from "react-native";
+import { Ionicons } from "@expo/vector-icons";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Paho from "paho-mqtt";
 import { AppText as Text } from "../../../components/app-text";
@@ -12,30 +13,120 @@ import { Allocation } from "../../../components/power-management-subtab/allocati
 import { Override } from "../../../components/power-management-subtab/override";
 import { styles } from "../../../components/power-management-subtab/styles";
 import { useDeviceConnection } from "../../../components/device-status-banner";
+import {
+  isSystemAllocationActive,
+  loadSystemAllocationStatus,
+  SYSTEM_ALLOCATION_STATUS_CHANGED,
+} from "../../../lib/system-allocation-status";
 
 type PowerTab = "monitor" | "configure" | "allocation" | "override";
 type TelemetryConnection = "connecting" | "live" | "offline";
 
 export function PowerManagementScreen() {
+  const router = useRouter();
   const { colors: c, mode } = useTheme();
-  const { tab: requestedTab } = useLocalSearchParams<{
+  const {
+    tab: requestedTab,
+    allocationIntro: requestedAllocationIntro,
+    allocationDestination: requestedAllocationDestination,
+  } = useLocalSearchParams<{
     tab?: string | string[];
+    allocationIntro?: string | string[];
+    allocationDestination?: string | string[];
   }>();
-  const initialTab =
-    (Array.isArray(requestedTab) ? requestedTab[0] : requestedTab) ===
-    "allocation"
-      ? "allocation"
+  const requestedTabValue = Array.isArray(requestedTab)
+    ? requestedTab[0]
+    : requestedTab;
+  const initialTab: PowerTab =
+    requestedTabValue === "monitor" ||
+    requestedTabValue === "configure" ||
+    requestedTabValue === "allocation" ||
+    requestedTabValue === "override"
+      ? requestedTabValue
       : "monitor";
-  const [tab, setTab] = useState<PowerTab>(initialTab);
-  const [allocationTabMounted, setAllocationTabMounted] = useState(
+  const showAllocationIntro =
+      (Array.isArray(requestedAllocationIntro)
+        ? requestedAllocationIntro[0]
+        : requestedAllocationIntro) === "true";
+  const allocationDestination = Array.isArray(
+    requestedAllocationDestination,
+  )
+    ? requestedAllocationDestination[0]
+    : requestedAllocationDestination;
+  const initialAllocationDestination =
+    allocationDestination === "system" || allocationDestination === "schedule"
+      ? allocationDestination
+      : undefined;
+  const tab = initialTab;
+  const [hasMountedAllocationTab, setHasMountedAllocationTab] = useState(
     initialTab === "allocation",
   );
+  const allocationTabMounted =
+    hasMountedAllocationTab || initialTab === "allocation";
   const [allocationStarted, setAllocationStarted] = useState(false);
   const [batteryPct, setBatteryPct] = useState<number | null>(null);
   const [batteryV, setBatteryV] = useState<number | null>(null);
   const [telemetryConnection, setTelemetryConnection] =
     useState<TelemetryConnection>("connecting");
+  const [systemAllocationActive, setSystemAllocationActive] = useState<
+    boolean | null
+  >(null);
+  const [allocationStatusError, setAllocationStatusError] = useState("");
   const hasDevice = useDeviceConnection();
+
+  useEffect(() => {
+    let cancelled = false;
+    let refreshing = false;
+    let refreshRequested = false;
+    const refreshAllocationStatus = async () => {
+      if (refreshing) {
+        refreshRequested = true;
+        return;
+      }
+      refreshing = true;
+      try {
+        const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+        const allocationStatus = hubId
+          ? await loadSystemAllocationStatus(hubId)
+          : null;
+        if (cancelled) return;
+        setSystemAllocationActive(
+          isSystemAllocationActive(allocationStatus),
+        );
+        setAllocationStatusError("");
+      } catch (error) {
+        console.error(
+          "[power-management] Could not verify System Allocation status:",
+          error,
+        );
+        if (!cancelled) {
+          setSystemAllocationActive(null);
+          setAllocationStatusError(
+            error instanceof Error
+              ? error.message
+              : "Could not verify System Allocation status.",
+          );
+        }
+      } finally {
+        refreshing = false;
+        if (refreshRequested && !cancelled) {
+          refreshRequested = false;
+          void refreshAllocationStatus();
+        }
+      }
+    };
+    const subscription = DeviceEventEmitter.addListener(
+      SYSTEM_ALLOCATION_STATUS_CHANGED,
+      () => void refreshAllocationStatus(),
+    );
+    void refreshAllocationStatus();
+    const interval = setInterval(() => void refreshAllocationStatus(), 5_000);
+    return () => {
+      cancelled = true;
+      subscription.remove();
+      clearInterval(interval);
+    };
+  }, []);
 
   useEffect(() => {
     let activeClient: Paho.Client | null = null;
@@ -136,8 +227,11 @@ export function PowerManagementScreen() {
             <Pressable
               key={item}
               onPress={() => {
-                setTab(item);
-                if (item === "allocation") setAllocationTabMounted(true);
+                router.setParams({
+                  tab: item,
+                  allocationDestination: "menu",
+                });
+                if (item === "allocation") setHasMountedAllocationTab(true);
               }}
               style={[
                 styles.tab,
@@ -163,6 +257,52 @@ export function PowerManagementScreen() {
           );
         })}
       </View>
+      {systemAllocationActive === true ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            marginBottom: 12,
+            padding: 12,
+            borderWidth: 1,
+            borderColor: c.orange,
+            borderRadius: 12,
+            backgroundColor: c.accentSoft,
+          }}
+          accessibilityRole="alert"
+        >
+          <Ionicons name="flash" size={18} color={c.orange} />
+          <View style={{ flex: 1, gap: 2 }}>
+            <Text style={{ color: c.text, fontFamily: fonts.semibold }}>
+              System Allocation active
+            </Text>
+            <Text style={{ color: c.muted, fontSize: 12 }}>
+              Force stop the active allocation before setting up a new runtime
+              plan.
+            </Text>
+          </View>
+        </View>
+      ) : systemAllocationActive === null && allocationStatusError ? (
+        <View
+          style={{
+            marginBottom: 12,
+            padding: 12,
+            borderWidth: 1,
+            borderColor: c.danger,
+            borderRadius: 12,
+            backgroundColor: c.surfaceMuted,
+          }}
+          accessibilityRole="alert"
+        >
+          <Text style={{ color: c.danger, fontFamily: fonts.semibold }}>
+            Allocation status unavailable
+          </Text>
+          <Text style={{ color: c.muted, fontSize: 12 }}>
+            Runtime calculations stay blocked until allocation status can be verified.
+          </Text>
+        </View>
+      ) : null}
       {tab === "monitor" && <Monitor c={c} mode={mode} batteryPct={batteryPct} batteryV={batteryV} />}
       {tab === "configure" && <Configure c={c} mode={mode} />}
       {allocationTabMounted ? (
@@ -172,11 +312,19 @@ export function PowerManagementScreen() {
           }}
         >
           <Allocation
+            key={initialAllocationDestination ?? "menu"}
             c={c}
             mode={mode}
+            showAllocationIntro={showAllocationIntro}
+            initialDestination={initialAllocationDestination}
             batteryPct={batteryPct}
             batteryV={batteryV}
             telemetryConnection={telemetryConnection}
+            systemAllocationActive={systemAllocationActive}
+            onSystemAllocationStatusChange={(active, error) => {
+              setSystemAllocationActive(active);
+              setAllocationStatusError(error ?? "");
+            }}
             allocationStarted={allocationStarted}
             onAllocationStartedChange={setAllocationStarted}
           />

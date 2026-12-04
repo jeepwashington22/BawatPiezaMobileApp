@@ -20,6 +20,7 @@ export function CountUpText({
 }: CountUpTextProps) {
   const [animation] = useState(() => new Animated.Value(0));
   const [displayValue, setDisplayValue] = useState(0);
+  const targetValue = Number.isFinite(value) ? value : 0;
 
   useEffect(() => {
     const listenerId = animation.addListener(({ value: nextValue }) => {
@@ -30,7 +31,7 @@ export function CountUpText({
       animation.setValue(currentValue);
 
       Animated.timing(animation, {
-        toValue: value,
+        toValue: targetValue,
         duration,
         useNativeDriver: false,
       }).start();
@@ -40,7 +41,7 @@ export function CountUpText({
       animation.removeListener(listenerId);
       animation.stopAnimation();
     };
-  }, [animation, duration, value]);
+  }, [animation, duration, targetValue]);
 
   const formattedValue = displayValue.toLocaleString('en-US', {
     minimumFractionDigits: decimals,
