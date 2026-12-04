@@ -57,6 +57,7 @@ export default function EditProfileScreen() {
   const [savingPw, setSavingPw] = useState(false);
   const [pwMsg, setPwMsg] = useState<string | null>(null);
   const [pwOk, setPwOk] = useState(true);
+  const [passwordExpanded, setPasswordExpanded] = useState(false);
 
   const [uploading, setUploading] = useState(false);
 
@@ -66,7 +67,10 @@ export default function EditProfileScreen() {
         const { data: userData, error: userErr } = await supabase.auth.getUser();
         if (userErr) throw userErr;
         setEmail(userData.user?.email ?? null);
-        setAvatarUrl(userData.user?.user_metadata?.avatar_url ?? null);
+        const metadataAvatar = userData.user?.user_metadata?.avatar_url
+          || userData.user?.user_metadata?.picture
+          || null;
+        setAvatarUrl(metadataAvatar);
         setUserId(userData.user?.id ?? null);
         if (userData.user) {
           const { data: rows } = await supabase
@@ -207,6 +211,11 @@ export default function EditProfileScreen() {
 
       const { data: pub } = supabase.storage.from('avatars').getPublicUrl(path);
       const url = `${pub.publicUrl}?t=${Date.now()}`; // bust cache
+      const { error: profileAvatarError } = await supabase
+        .from('user_accounts')
+        .update({ avatar_url: url })
+        .eq('id', userId);
+      if (profileAvatarError) throw profileAvatarError;
       const { error: metaErr } = await supabase.auth.updateUser({
         data: { avatar_url: url },
       });
@@ -225,35 +234,36 @@ export default function EditProfileScreen() {
     }
   };
 
-  return (
-    <ScreenShell title="Edit Profile" showBack>
-      {loading ? (
+  if (loading) {
+    return (
+      <ScreenShell title="Edit Profile" showBack scroll={false}>
         <View style={styles.loaderWrap}>
           <TileLoader label="Loading account" size="md" />
         </View>
-      ) : null}
+      </ScreenShell>
+    );
+  }
+
+  return (
+    <ScreenShell title="Edit Profile" showBack>
       {/* Avatar + upload */}
-      <View style={styles.heroCard}>
-        <View style={styles.heroAccent} />
-        <View style={styles.hero}>
-          <TouchableOpacity onPress={pickAvatar} disabled={uploading} activeOpacity={0.8}>
-            {avatarUrl ? (
-              <Image source={{ uri: avatarUrl }} style={styles.avatarImage} />
-            ) : (
-              <View style={styles.avatar}>
-                <Text style={styles.avatarText}>{displayName.charAt(0).toUpperCase()}</Text>
-              </View>
-            )}
-            <View style={styles.camBadge}>
-              <Ionicons name={uploading ? 'hourglass-outline' : 'camera-outline'} size={12} color={PRUSSIAN} />
+      <View style={styles.hero}>
+        <TouchableOpacity onPress={pickAvatar} disabled={uploading} activeOpacity={0.8}>
+          {avatarUrl ? (
+            <Image source={{ uri: avatarUrl }} style={styles.avatarImage} />
+          ) : (
+            <View style={styles.avatar}>
+              <Text style={styles.avatarText}>{displayName.charAt(0).toUpperCase()}</Text>
             </View>
-          </TouchableOpacity>
-          <View style={styles.heroCopy}>
-            <Text style={styles.heroEyebrow}>ACCOUNT SETTINGS</Text>
-            <Text numberOfLines={1} style={styles.heroName}>{displayName}</Text>
-            <Text numberOfLines={1} style={styles.heroEmail}>{email ?? 'Manage your profile'}</Text>
-            <Text style={styles.tapHint}>{uploading ? 'Uploading…' : 'Tap photo to change'}</Text>
+          )}
+          <View style={styles.camBadge}>
+            <Ionicons name={uploading ? 'hourglass-outline' : 'camera-outline'} size={12} color={PRUSSIAN} />
           </View>
+        </TouchableOpacity>
+        <View style={styles.heroCopy}>
+          <Text numberOfLines={1} style={styles.heroName}>{displayName}</Text>
+          <Text numberOfLines={1} style={styles.heroEmail}>{email ?? 'Manage your profile'}</Text>
+          <Text style={styles.tapHint}>{uploading ? 'Uploading…' : 'Tap photo to change'}</Text>
         </View>
       </View>
 
@@ -282,54 +292,75 @@ export default function EditProfileScreen() {
       </ContentCard>
 
       {/* Change password */}
-      <ContentCard style={styles.sectionCard} eyebrow="Security" title="Change password">
-        <Text style={styles.securityIntro}>Verify your current password, then create a stronger one.</Text>
-        {pwMsg ? (
-          <Text style={pwOk ? styles.msgOk : styles.msgErr}>{pwMsg}</Text>
-        ) : null}
-        <Text style={styles.label}>Current password</Text>
-        <View style={styles.inputBox}>
-          <Ionicons name="key-outline" size={17} color={MUTED} style={styles.inputIcon} />
-          <TextInput style={styles.input} placeholder="Enter current password" placeholderTextColor={MUTED} secureTextEntry value={currentPassword} onChangeText={setCurrentPassword} />
-        </View>
-        <Text style={styles.label}>New password</Text>
-        <View style={styles.inputBox}>
-          <Ionicons name="lock-closed-outline" size={17} color={MUTED} style={styles.inputIcon} />
-          <TextInput style={styles.input} placeholder={`At least ${PASSWORD_MIN_LENGTH} characters`} placeholderTextColor={MUTED} secureTextEntry value={password} onChangeText={setPassword} />
-        </View>
-        <View style={styles.passwordChecklist}>
-          {[
-            [`At least ${PASSWORD_MIN_LENGTH} characters`, password.length >= PASSWORD_MIN_LENGTH],
-            ['Uppercase letter', /[A-Z]/.test(password)],
-            ['Lowercase letter', /[a-z]/.test(password)],
-            ['Number', /\d/.test(password)],
-            ['Special character', /[^A-Za-z0-9]/.test(password)],
-          ].map(([label, met]) => (
-            <View key={String(label)} style={styles.checkRow}>
-              <Ionicons name={met ? 'checkmark-circle' : 'ellipse-outline'} size={14} color={met ? OK : MUTED} />
-              <Text style={[styles.checkText, met && styles.checkTextMet]}>{String(label)}</Text>
-            </View>
-          ))}
-        </View>
-        <Text style={styles.label}>Confirm new password</Text>
-        <View style={styles.inputBox}>
-          <Ionicons name="lock-closed-outline" size={17} color={MUTED} style={styles.inputIcon} />
-          <TextInput style={styles.input} placeholder="Repeat new password" placeholderTextColor={MUTED} secureTextEntry value={confirm} onChangeText={setConfirm} />
-        </View>
-        {confirm.length > 0 && (
-          <Text style={password === confirm ? styles.matchOk : styles.matchErr}>
-            {password === confirm ? 'Passwords match' : 'Passwords do not match'}
-          </Text>
-        )}
+      <ContentCard style={styles.sectionCard}>
         <TouchableOpacity
-          style={[styles.saveBtn, !passwordReady && styles.saveBtnDisabled]}
-          onPress={changePassword}
-          disabled={savingPw || !passwordReady}
+          style={styles.passwordHeader}
+          onPress={() => setPasswordExpanded((expanded) => !expanded)}
           accessibilityRole="button"
-          accessibilityLabel="Update password"
+          accessibilityLabel="Change password"
+          accessibilityState={{ expanded: passwordExpanded }}
         >
-          <Text style={styles.saveText}>{savingPw ? 'Updating…' : 'Update password'}</Text>
+          <View style={styles.passwordHeaderTitle}>
+            <Ionicons name="shield-checkmark-outline" size={17} color={PRUSSIAN} />
+            <Text style={styles.passwordTitle}>Change password</Text>
+          </View>
+          <Ionicons
+            name={passwordExpanded ? 'chevron-up' : 'chevron-down'}
+            size={18}
+            color={MUTED}
+          />
         </TouchableOpacity>
+        {passwordExpanded ? (
+          <View style={styles.passwordContent}>
+            <Text style={styles.securityIntro}>Verify your current password, then create a stronger one.</Text>
+            {pwMsg ? (
+              <Text style={pwOk ? styles.msgOk : styles.msgErr}>{pwMsg}</Text>
+            ) : null}
+            <Text style={styles.label}>Current password</Text>
+            <View style={styles.inputBox}>
+              <Ionicons name="key-outline" size={17} color={MUTED} style={styles.inputIcon} />
+              <TextInput style={styles.input} placeholder="Enter current password" placeholderTextColor={MUTED} secureTextEntry value={currentPassword} onChangeText={setCurrentPassword} />
+            </View>
+            <Text style={styles.label}>New password</Text>
+            <View style={styles.inputBox}>
+              <Ionicons name="lock-closed-outline" size={17} color={MUTED} style={styles.inputIcon} />
+              <TextInput style={styles.input} placeholder={`At least ${PASSWORD_MIN_LENGTH} characters`} placeholderTextColor={MUTED} secureTextEntry value={password} onChangeText={setPassword} />
+            </View>
+            <View style={styles.passwordChecklist}>
+              {[
+                [`At least ${PASSWORD_MIN_LENGTH} characters`, password.length >= PASSWORD_MIN_LENGTH],
+                ['Uppercase letter', /[A-Z]/.test(password)],
+                ['Lowercase letter', /[a-z]/.test(password)],
+                ['Number', /\d/.test(password)],
+                ['Special character', /[^A-Za-z0-9]/.test(password)],
+              ].map(([label, met]) => (
+                <View key={String(label)} style={styles.checkRow}>
+                  <Ionicons name={met ? 'checkmark-circle' : 'ellipse-outline'} size={14} color={met ? OK : MUTED} />
+                  <Text style={[styles.checkText, met && styles.checkTextMet]}>{String(label)}</Text>
+                </View>
+              ))}
+            </View>
+            <Text style={styles.label}>Confirm new password</Text>
+            <View style={styles.inputBox}>
+              <Ionicons name="lock-closed-outline" size={17} color={MUTED} style={styles.inputIcon} />
+              <TextInput style={styles.input} placeholder="Repeat new password" placeholderTextColor={MUTED} secureTextEntry value={confirm} onChangeText={setConfirm} />
+            </View>
+            {confirm.length > 0 && (
+              <Text style={password === confirm ? styles.matchOk : styles.matchErr}>
+                {password === confirm ? 'Passwords match' : 'Passwords do not match'}
+              </Text>
+            )}
+            <TouchableOpacity
+              style={[styles.saveBtn, !passwordReady && styles.saveBtnDisabled]}
+              onPress={changePassword}
+              disabled={savingPw || !passwordReady}
+              accessibilityRole="button"
+              accessibilityLabel="Update password"
+            >
+              <Text style={styles.saveText}>{savingPw ? 'Updating…' : 'Update password'}</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
       </ContentCard>
     </ScreenShell>
   );
@@ -385,22 +416,10 @@ const makeStyles = (c: ThemeColors) => {
   return StyleSheet.create({
   loaderWrap: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   sectionCard: { borderRadius: 13, padding: 11, marginBottom: 9 },
-  heroCard: {
-    position: 'relative',
-    overflow: 'hidden',
-    borderRadius: 15,
-    backgroundColor: c.surface,
-    borderWidth: 1,
-    borderColor: LINE,
-    marginBottom: 10,
-  },
-  heroAccent: { height: 3, backgroundColor: PRUSSIAN },
   hero: {
-    flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 13,
+    paddingVertical: 14,
+    marginBottom: 8,
   },
   avatar: {
     width: 70,
@@ -425,11 +444,19 @@ const makeStyles = (c: ThemeColors) => {
     alignItems: 'center',
     justifyContent: 'center',
   },
-  heroCopy: { flex: 1, minWidth: 0 },
-  tapHint: { color: MUTED, fontSize: 9, marginTop: 4 },
-  heroEyebrow: { color: PRUSSIAN, fontSize: 8, letterSpacing: 1.4, fontFamily: fonts.extrabold },
-  heroName: { color: PRUSSIAN, fontSize: 17, fontFamily: fonts.extrabold, marginTop: 1 },
-  heroEmail: { color: MUTED, fontSize: 9, fontFamily: fonts.medium, marginTop: 1 },
+  heroCopy: { alignItems: 'center', width: '100%', marginTop: 9 },
+  tapHint: { color: MUTED, fontSize: 9, marginTop: 4, textAlign: 'center' },
+  heroName: { color: PRUSSIAN, fontSize: 17, fontFamily: fonts.extrabold, marginTop: 1, textAlign: 'center' },
+  heroEmail: { color: MUTED, fontSize: 10, fontFamily: fonts.medium, marginTop: 2, textAlign: 'center' },
+  passwordHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    minHeight: 34,
+  },
+  passwordHeaderTitle: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  passwordTitle: { color: PRUSSIAN, fontSize: 13, fontFamily: fonts.extrabold },
+  passwordContent: { marginTop: 9 },
   msgOk: { color: c.ok, fontSize: 10, fontWeight: '700', fontFamily: fonts.bold, marginBottom: 7 },
   msgErr: { color: c.danger, fontSize: 10, fontWeight: '700', fontFamily: fonts.bold, marginBottom: 7 },
   securityIntro: { color: MUTED, fontSize: 9, lineHeight: 13, fontFamily: fonts.medium, marginBottom: 8 },

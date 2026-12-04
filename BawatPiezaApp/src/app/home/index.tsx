@@ -28,6 +28,7 @@ import {
   loadConfiguredDashboardZones,
   loadInstalledDashboardTileCount,
 } from "../../components/home-dashboard/dashboard-scene-config";
+import { resolveSite } from "../../components/home-dashboard/room-kind";
 import { DashboardStats } from "../../components/home-dashboard/stats-and-battery";
 import {
   DashboardActions,
@@ -172,8 +173,13 @@ export default function HomeScreen() {
     useState<HardwareTestSettings | null>(null);
   const [clockNowMs, setClockNowMs] = useState(() => Date.now());
 
-  const { override, pendingMode, openOverrides, runWithAllocationInterlock } =
-    usePowerOverride();
+  const {
+    override,
+    pendingMode,
+    openOverrides,
+    runWithAllocationInterlock,
+    setVoiceRoomControl,
+  } = usePowerOverride();
   const [hubPowerMode, setHubPowerMode] = useState<
     "grid" | "battery" | "shutdown" | null
   >(null);
@@ -265,18 +271,18 @@ export default function HomeScreen() {
     cachedHubStatus !== null &&
     deviceStatusClockMs - cachedHubStatus.updatedAtMs <= DEVICE_TELEMETRY_TIMEOUT_MS;
   const deviceStatus =
-    mqttHubStatus === "offline"
-      ? "Offline"
-      : hasFreshTelemetry
-        ? "Online"
-        : mqttHubStatus === "online" && hasFreshMqttStatus
+    hasFreshTelemetry
+      ? "Online"
+      : hasFreshMqttStatus && mqttHubStatus === "offline"
+        ? "Offline"
+        : hasFreshMqttStatus && mqttHubStatus === "online"
           ? "Online"
-          : mqttStatus === "Offline"
-            ? "Offline"
-            : hasFreshCachedStatus
-              ? cachedHubStatus.status === "online"
-                ? "Online"
-                : "Offline"
+          : hasFreshCachedStatus
+            ? cachedHubStatus.status === "online"
+              ? "Online"
+              : "Offline"
+            : mqttStatus === "Offline"
+              ? "Offline"
               : mqttConnectedAtMs !== null &&
                   deviceStatusClockMs - mqttConnectedAtMs <= DEVICE_TELEMETRY_TIMEOUT_MS
                 ? "Connecting..."
@@ -954,6 +960,34 @@ export default function HomeScreen() {
     [runWithAllocationInterlock, smokeDetected, zones],
   );
 
+  useEffect(() => {
+    const configuredRooms = zones
+      .filter((zone) => zone.channel !== undefined)
+      .map((zone) => ({
+        id: zone.id,
+        name: zone.name,
+        channel: zone.channel,
+        placeType: resolveSite(zone.name, zone.site).kind,
+        isOn: zone.on,
+      }));
+
+    setVoiceRoomControl({
+      rooms: configuredRooms,
+      turnOnRoom: async (roomId) => {
+        const zone = zones.find((item) => item.id === roomId);
+        if (!zone) throw new Error("That configured room is no longer available.");
+        if (!zone.on) await onZoneToggle(roomId);
+      },
+      turnOffRoom: async (roomId) => {
+        const zone = zones.find((item) => item.id === roomId);
+        if (!zone) throw new Error("That configured room is no longer available.");
+        if (zone.on) await onZoneToggle(roomId);
+      },
+    });
+
+    return () => setVoiceRoomControl(null);
+  }, [onZoneToggle, setVoiceRoomControl, zones]);
+
   const [activeTile] = useState<number | null>(null);
   const [installedTileCount, setInstalledTileCount] = useState(0);
   const [hasLoadedInstalledTileCount, setHasLoadedInstalledTileCount] =
@@ -996,11 +1030,9 @@ export default function HomeScreen() {
   const displayedBatteryPct = hardwareTestSettings?.enabled
     ? hardwareTestSettings.battery_percentage
     : batteryPct;
-  const isCheckingDeviceStatus =
-    isActive && deviceStatus === "Connecting...";
   const isLoadingDashboardData =
     hasDevice === null ||
-    (isActive && (!hasLoadedGenerationSummary || isCheckingDeviceStatus));
+    (isActive && !hasLoadedGenerationSummary);
 
   const stats = [
     {
@@ -1164,14 +1196,7 @@ export default function HomeScreen() {
         }
       >
         {isLoadingDashboardData ? (
-          <LoadingScreen
-            label={
-              isCheckingDeviceStatus
-                ? "Checking device status..."
-                : "Loading dashboard..."
-            }
-            size="md"
-          />
+          <LoadingScreen label="Loading dashboard..." size="md" />
         ) : (
           <>
             <View

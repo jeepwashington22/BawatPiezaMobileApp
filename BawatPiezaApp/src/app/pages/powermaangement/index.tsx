@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { DeviceEventEmitter, Pressable, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { useLocalSearchParams } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Paho from "paho-mqtt";
 import { AppText as Text } from "../../../components/app-text";
@@ -23,27 +23,46 @@ type PowerTab = "monitor" | "configure" | "allocation" | "override";
 type TelemetryConnection = "connecting" | "live" | "offline";
 
 export function PowerManagementScreen() {
+  const router = useRouter();
   const { colors: c, mode } = useTheme();
   const {
     tab: requestedTab,
     allocationIntro: requestedAllocationIntro,
+    allocationDestination: requestedAllocationDestination,
   } = useLocalSearchParams<{
     tab?: string | string[];
     allocationIntro?: string | string[];
+    allocationDestination?: string | string[];
   }>();
-  const initialTab =
-    (Array.isArray(requestedTab) ? requestedTab[0] : requestedTab) ===
-    "allocation"
-      ? "allocation"
+  const requestedTabValue = Array.isArray(requestedTab)
+    ? requestedTab[0]
+    : requestedTab;
+  const initialTab: PowerTab =
+    requestedTabValue === "monitor" ||
+    requestedTabValue === "configure" ||
+    requestedTabValue === "allocation" ||
+    requestedTabValue === "override"
+      ? requestedTabValue
       : "monitor";
   const showAllocationIntro =
       (Array.isArray(requestedAllocationIntro)
         ? requestedAllocationIntro[0]
         : requestedAllocationIntro) === "true";
-  const [tab, setTab] = useState<PowerTab>(initialTab);
-  const [allocationTabMounted, setAllocationTabMounted] = useState(
+  const allocationDestination = Array.isArray(
+    requestedAllocationDestination,
+  )
+    ? requestedAllocationDestination[0]
+    : requestedAllocationDestination;
+  const initialAllocationDestination =
+    allocationDestination === "system" || allocationDestination === "schedule"
+      ? allocationDestination
+      : undefined;
+  const tab = initialTab;
+  const [hasMountedAllocationTab, setHasMountedAllocationTab] = useState(
     initialTab === "allocation",
   );
+  const allocationTabMounted =
+    hasMountedAllocationTab || initialTab === "allocation";
   const [allocationStarted, setAllocationStarted] = useState(false);
   const [batteryPct, setBatteryPct] = useState<number | null>(null);
   const [batteryV, setBatteryV] = useState<number | null>(null);
@@ -208,8 +227,11 @@ export function PowerManagementScreen() {
             <Pressable
               key={item}
               onPress={() => {
-                setTab(item);
-                if (item === "allocation") setAllocationTabMounted(true);
+                router.setParams({
+                  tab: item,
+                  allocationDestination: "menu",
+                });
+                if (item === "allocation") setHasMountedAllocationTab(true);
               }}
               style={[
                 styles.tab,
@@ -290,9 +312,11 @@ export function PowerManagementScreen() {
           }}
         >
           <Allocation
+            key={initialAllocationDestination ?? "menu"}
             c={c}
             mode={mode}
             showAllocationIntro={showAllocationIntro}
+            initialDestination={initialAllocationDestination}
             batteryPct={batteryPct}
             batteryV={batteryV}
             telemetryConnection={telemetryConnection}

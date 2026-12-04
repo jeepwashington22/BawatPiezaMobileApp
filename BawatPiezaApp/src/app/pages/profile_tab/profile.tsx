@@ -114,7 +114,10 @@ export default function ProfileScreen() {
         const { data: userData, error: userErr } = await supabase.auth.getUser();
         if (userErr) throw userErr;
         setEmail(userData.user?.email ?? null);
-        setAvatarUrl(userData.user?.user_metadata?.avatar_url ?? null);
+        const metadataAvatar = userData.user?.user_metadata?.avatar_url
+          || userData.user?.user_metadata?.picture
+          || null;
+        setAvatarUrl(metadataAvatar);
         setTwoFactorEnabled(userData.user?.user_metadata?.two_factor_enabled === true);
         setUserId(userData.user?.id ?? null);
         if (userData.user) {
@@ -240,6 +243,11 @@ export default function ProfileScreen() {
       if (upErr) throw upErr;
       const { data: pub } = supabase.storage.from('avatars').getPublicUrl(path);
       const url = `${pub.publicUrl}?t=${Date.now()}`; // bust cache
+      const { error: profileAvatarError } = await supabase
+        .from('user_accounts')
+        .update({ avatar_url: url })
+        .eq('id', userId);
+      if (profileAvatarError) throw profileAvatarError;
       const { error: metaErr } = await supabase.auth.updateUser({ data: { avatar_url: url } });
       if (metaErr) throw metaErr;
       setAvatarUrl(url);

@@ -22,6 +22,10 @@ import {
 } from "../lib/system-allocation-runtime";
 import { loadSystemAllocationStatus } from "../lib/system-allocation-status";
 import { getAdvancedWeeklyScheduleStatus } from "../features/system-allocation/allocation-api";
+import type {
+  VoicePowerSource,
+  VoiceRoomControl,
+} from "../utils/voiceCommandParser";
 
 /** Power source override chosen from Quick Overrides. `null` = Auto (no override). */
 export type PowerOverride = "grid" | "battery" | "shutdown" | null;
@@ -35,6 +39,9 @@ type PowerOverrideContextValue = {
    */
   pendingMode: Exclude<PowerOverride, null> | null;
   setOverride: (o: PowerOverride) => void;
+  setAvailablePowerFallback: (
+    excludedSources: readonly VoicePowerSource[],
+  ) => Promise<void>;
   clearOverride: () => void;
   /** True while the user forced grid — dashboard shows green "Using Grid" state. */
   usingGrid: boolean;
@@ -42,6 +49,9 @@ type PowerOverrideContextValue = {
   overridesOpen: boolean;
   openOverrides: () => void;
   closeOverrides: () => void;
+  voiceRoomControl: VoiceRoomControl | null;
+  setVoiceRoomControl: (control: VoiceRoomControl | null) => void;
+  sendRoomRelayCommand: (channel: number, state: boolean) => Promise<void>;
   smokeEmergencyActive: boolean;
   smokeEmergencyZone: string;
   shortCircuitActive: boolean;
@@ -138,6 +148,8 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
   const [pendingMode, setPendingMode] = useState<Exclude<PowerOverride, null> | null>(null);
   const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [overridesOpen, setOverridesOpen] = useState(false);
+  const [voiceRoomControl, setVoiceRoomControlState] =
+    useState<VoiceRoomControl | null>(null);
   const [allocationStopConfirmationOpen, setAllocationStopConfirmationOpen] =
     useState(false);
   const [allocationStopActionLabel, setAllocationStopActionLabel] = useState("");
@@ -173,6 +185,9 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
   const allocationStopConfirmedRef = useRef(false);
   const userSelectedModeRef = useRef(false);
   const liveBatteryPercentageRef = useRef<number | null>(null);
+  const batteryAvailabilityUpdatedAtRef = useRef<number | null>(null);
+  const gridAvailabilityRef = useRef<boolean | null>(null);
+  const gridAvailabilityUpdatedAtRef = useRef<number | null>(null);
   const testBatteryPercentageRef = useRef<number | null>(null);
   const schedulePowerAlertActiveRef = useRef<string | null>(null);
   const schedulePowerAlertCheckFailureLoggedRef = useRef(false);
@@ -308,6 +323,33 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const sendRoomRelayCommand = useCallback(
+    async (channel: number, state: boolean) => {
+      if (!Number.isSafeInteger(channel) || channel < 1) {
+        throw new Error("That room does not have a valid relay channel.");
+      }
+
+      if (smokeEmergencyActiveRef.current) {
+        throw new Error("Room controls are locked until the smoke alarm is reset at the hub.");
+      }
+      const hubId = hubIdRef.current;
+      const client = mqttClientRef.current;
+      if (!hubId || !client?.isConnected()) {
+        throw new Error("The hub connection is not ready for room control.");
+      }
+      if (blockIfHubOffline()) {
+        throw new Error("The hub is offline; the room command was not sent.");
+      }
+
+      const message = new Paho.Message(
+        JSON.stringify({ command: "room_relay", channel, state }),
+      );
+      message.destinationName = `${TELEMETRY_TOPIC_PREFIX}${hubId}/commands`;
+      client.send(message);
+    },
+    [blockIfHubOffline],
+  );
+
   const cancelAllocationForceStop = useCallback(() => {
     if (allocationStopInProgress) return;
     pendingAllocationActionRef.current = null;
@@ -427,6 +469,10 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
       nextClient.onConnectionLost = () => {
         if (mqttClientRef.current === nextClient) {
           mqttClientRef.current = null;
+          lastHubTelemetryAtRef.current = null;
+          gridAvailabilityRef.current = null;
+          gridAvailabilityUpdatedAtRef.current = null;
+          batteryAvailabilityUpdatedAtRef.current = null;
         }
       };
       nextClient.onMessageArrived = (message: Paho.Message) => {
@@ -435,6 +481,9 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
             const status = JSON.parse(message.payloadString) as { status?: unknown };
             if (status.status === "online" || status.status === "offline") {
               lastHubTelemetryAtRef.current = null;
+              gridAvailabilityRef.current = null;
+              gridAvailabilityUpdatedAtRef.current = null;
+              batteryAvailabilityUpdatedAtRef.current = null;
             }
           } catch (error) {
             console.warn("[power-override] failed to parse hub connection status", error);
@@ -470,6 +519,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
             batteryPercentage <= 100
           ) {
             liveBatteryPercentageRef.current = batteryPercentage;
+            batteryAvailabilityUpdatedAtRef.current = Date.now();
             setScheduleBatteryPercentage(
               testBatteryPercentageRef.current ?? batteryPercentage,
             );
@@ -507,6 +557,8 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
             gridAvailability === "1" ||
             gridAvailability === "true"
           ) {
+            gridAvailabilityRef.current = true;
+            gridAvailabilityUpdatedAtRef.current = Date.now();
             setGridAvailable(true);
             setGridUnavailableConfirmationOpen(false);
           } else if (
@@ -515,6 +567,8 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
             gridAvailability === "0" ||
             gridAvailability === "false"
           ) {
+            gridAvailabilityRef.current = false;
+            gridAvailabilityUpdatedAtRef.current = Date.now();
             setGridAvailable(false);
           } else {
             const rawGridInputVoltage = telemetry.grid_in_v;
@@ -526,6 +580,8 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
                 : Number.NaN;
             if (Number.isFinite(gridInputVoltage) && gridInputVoltage >= 0) {
               const isGridAvailable = gridInputVoltage >= 50;
+              gridAvailabilityRef.current = isGridAvailable;
+              gridAvailabilityUpdatedAtRef.current = Date.now();
               setGridAvailable(isGridAvailable);
               if (isGridAvailable) setGridUnavailableConfirmationOpen(false);
             }
@@ -722,6 +778,9 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
           testBatteryPercentageRef.current = settings.enabled
             ? settings.battery_percentage
             : null;
+          if (settings.enabled) {
+            batteryAvailabilityUpdatedAtRef.current = Date.now();
+          }
           setScheduleBatteryPercentage(
             testBatteryPercentageRef.current ??
               liveBatteryPercentageRef.current,
@@ -971,6 +1030,61 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
     runWithAllocationInterlock,
   ]);
 
+  const setAvailablePowerFallback = useCallback(async (
+    excludedSources: readonly VoicePowerSource[],
+  ) => {
+    if (blockIfHubOffline()) return;
+
+    const excluded = new Set(excludedSources);
+    if (excluded.has("grid") && excluded.has("battery")) {
+      await setOverride("shutdown");
+      return;
+    }
+
+    const now = Date.now();
+    if (!excluded.has("grid")) {
+      const gridUpdatedAt = gridAvailabilityUpdatedAtRef.current;
+      if (
+        gridUpdatedAt === null ||
+        now < gridUpdatedAt ||
+        now - gridUpdatedAt > HUB_TELEMETRY_STALE_MS ||
+        gridAvailabilityRef.current === null
+      ) {
+        throw new Error(
+          "Grid availability is unknown. Wait for fresh hub status and try again. / Hindi matukoy ang Grid. Hintaying mag-update ang hub bago subukan muli.",
+        );
+      }
+
+      if (gridAvailabilityRef.current) {
+        await setOverride("grid");
+        return;
+      }
+    }
+
+    if (!excluded.has("battery")) {
+      const batteryUpdatedAt = batteryAvailabilityUpdatedAtRef.current;
+      const testBatteryPercentage = testBatteryPercentageRef.current;
+      const batteryPercentage =
+        testBatteryPercentage ?? liveBatteryPercentageRef.current;
+      if (
+        (testBatteryPercentage === null &&
+          (batteryUpdatedAt === null ||
+            now < batteryUpdatedAt ||
+            now - batteryUpdatedAt > HUB_TELEMETRY_STALE_MS)) ||
+        batteryPercentage === null
+      ) {
+        throw new Error(
+          "Battery availability is unknown. Wait for fresh hub status and try again. / Hindi matukoy ang availability ng Baterya. Hintaying mag-update ang hub bago subukan muli.",
+        );
+      }
+
+      await setOverride(batteryPercentage > 20 ? "battery" : "shutdown");
+      return;
+    }
+
+    await setOverride("shutdown");
+  }, [blockIfHubOffline, setOverride]);
+
   const cancelGridUnavailable = useCallback(() => {
     setGridUnavailableConfirmationOpen(false);
   }, []);
@@ -990,17 +1104,25 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
 
   const openOverrides = useCallback(() => setOverridesOpen(true), []);
   const closeOverrides = useCallback(() => setOverridesOpen(false), []);
+  const setVoiceRoomControl = useCallback(
+    (control: VoiceRoomControl | null) => setVoiceRoomControlState(control),
+    [],
+  );
 
   const value = useMemo<PowerOverrideContextValue>(
     () => ({
       override,
       pendingMode,
       setOverride,
+      setAvailablePowerFallback,
       clearOverride,
       usingGrid: override === "grid" || override === null,
       overridesOpen,
       openOverrides,
       closeOverrides,
+      voiceRoomControl,
+      setVoiceRoomControl,
+      sendRoomRelayCommand,
       smokeEmergencyActive,
       smokeEmergencyZone,
       shortCircuitActive,
@@ -1032,10 +1154,14 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
       override,
       pendingMode,
       setOverride,
+      setAvailablePowerFallback,
       clearOverride,
       overridesOpen,
       openOverrides,
       closeOverrides,
+      voiceRoomControl,
+      setVoiceRoomControl,
+      sendRoomRelayCommand,
       smokeEmergencyActive,
       smokeEmergencyZone,
       shortCircuitActive,

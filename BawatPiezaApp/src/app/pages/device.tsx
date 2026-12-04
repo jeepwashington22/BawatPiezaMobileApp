@@ -694,17 +694,30 @@ export default function DeviceScreen() {
     deviceAccessState === "unpaired" ||
     unlinking;
 
+  if (deviceAccessState === "checking") {
+    return (
+      <ScreenShell
+        title="Device"
+        showBack
+        showNoDeviceNotice={false}
+        scroll={false}
+      >
+        <View style={styles.loaderScreen}>
+          <TileLoader label="Checking device connection..." size="md" />
+        </View>
+      </ScreenShell>
+    );
+  }
+
   return (
     <ScreenShell title="Device" showBack showNoDeviceNotice={false}>
       <ContentCard
         eyebrow={
-          deviceAccessState === "checking"
-            ? "Checking device pairing"
-            : deviceAccessState === "connected"
-              ? "Connected hardware"
-              : deviceAccessState === "error"
-                ? "Device status unavailable"
-                : "Device pairing"
+          deviceAccessState === "connected"
+            ? "Connected hardware"
+            : deviceAccessState === "error"
+              ? "Device status unavailable"
+              : "Device pairing"
         }
       >
         {showScene ? (
@@ -716,14 +729,7 @@ export default function DeviceScreen() {
             />
           </View>
         ) : null}
-        {deviceAccessState === "checking" ? (
-          <View style={[styles.row, { borderBottomWidth: 0 }]}>
-            <ActivityIndicator size="small" color={c.orange} />
-            <Text style={[styles.sub, { marginLeft: 12 }]}>
-              Checking whether a hub is paired...
-            </Text>
-          </View>
-        ) : deviceAccessState === "error" ? (
+        {deviceAccessState === "error" ? (
           <View style={[styles.row, { borderBottomWidth: 0 }]}>
             <View style={[styles.icon, { backgroundColor: c.surfaceMuted }]}>
               <Ionicons
@@ -1078,6 +1084,7 @@ const makeStyles = (c: ThemeColors) => {
   const MUTED = c.muted;
   const LINE = c.line;
   return StyleSheet.create({
+    loaderScreen: { flex: 1, justifyContent: "center" },
     actionGroup: {
       flexDirection: "row",
       alignItems: "center",

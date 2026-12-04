@@ -96,6 +96,8 @@ function mapNotifications(notifications: ApiNotification[]): Item[] {
 
 function toneForType(type: string): { icon: keyof typeof Ionicons.glyphMap; tone: Tone } {
   switch (type) {
+    case 'app_announcement':
+      return { icon: 'megaphone-outline', tone: 'notice' };
     case 'share_invite':
       return { icon: 'person-add-outline', tone: 'notice' };
     case 'share_accepted':

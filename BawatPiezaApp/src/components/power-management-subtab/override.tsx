@@ -166,6 +166,7 @@ export function Override({ c }: { c: ThemeColors }) {
                 : "Automatic power selection is active."}
         </Text>
       </View>
+
     </>
   );
 }

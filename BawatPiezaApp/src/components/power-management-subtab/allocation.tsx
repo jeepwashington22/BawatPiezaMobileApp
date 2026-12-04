@@ -473,6 +473,7 @@ export function Allocation({
   c,
   mode,
   showAllocationIntro = false,
+  initialDestination = "menu",
   batteryPct,
   batteryV,
   telemetryConnection,
@@ -484,6 +485,7 @@ export function Allocation({
   c: ThemeColors;
   mode: Mode;
   showAllocationIntro?: boolean;
+  initialDestination?: "menu" | "system" | "schedule";
   batteryPct: number | null;
   batteryV: number | null;
   telemetryConnection: "connecting" | "live" | "offline";
@@ -499,7 +501,7 @@ export function Allocation({
   const [loadingChannels, setLoadingChannels] = useState(true);
   const [allocationDestination, setAllocationDestination] = useState<
     "menu" | "system" | "schedule"
-  >("menu");
+  >(initialDestination);
   const [allocationIntroVisible, setAllocationIntroVisible] =
     useState(showAllocationIntro);
   const [scheduleAllocationStatus, setScheduleAllocationStatus] = useState<
@@ -535,6 +537,7 @@ export function Allocation({
     useState<HardwareTestSettings | null>(null);
   const [hardwareTestSettingsLoaded, setHardwareTestSettingsLoaded] =
     useState(false);
+
   const [hardwareTestSettingsError, setHardwareTestSettingsError] =
     useState("");
   const [systemAllocated, setSystemAllocated] = useState(false);
