@@ -80,6 +80,49 @@ const ACTIVE_STEP = 0;
 const fs = (v: number) => Math.max(scale(v), v * 0.9);
 const COLUMN_MAX = 560;
 
+type HubHardwareInfo = {
+  installedTileCount: number;
+  activeTileChannels: number[];
+  activeRoomChannels: number[];
+};
+
+function parseHubHardwareInfo(value: unknown): HubHardwareInfo | null {
+  if (!value || typeof value !== "object") return null;
+  const data = value as Record<string, unknown>;
+  const activeTileChannels = Array.isArray(data.active_tile_channels)
+    ? [...new Set(data.active_tile_channels.map(Number).filter(
+        (channel) => Number.isSafeInteger(channel) && channel >= 1 && channel <= 7,
+      ))]
+    : [];
+  const reportedCount = Number(data.installed_tile_count ?? data.installed_tiles);
+  const installedTileCount = Math.max(
+    activeTileChannels.length,
+    Number.isSafeInteger(reportedCount) && reportedCount >= 1 && reportedCount <= 7
+      ? reportedCount
+      : 0,
+  );
+  if (installedTileCount < 1 || installedTileCount > 7) return null;
+
+  const activeRoomChannels = Array.isArray(data.active_room_channels)
+    ? data.active_room_channels.map(Number).filter(Number.isSafeInteger)
+    : [];
+  return { installedTileCount, activeTileChannels, activeRoomChannels };
+}
+
+function isFetchCancellation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { name?: unknown; message?: unknown; code?: unknown };
+  if (candidate.name === "AbortError" || candidate.code === "ABORT_ERR") {
+    return true;
+  }
+  return (
+    typeof candidate.message === "string" &&
+    /fetch request has been canceled|request was canceled|request was cancelled|aborted/i.test(
+      candidate.message,
+    )
+  );
+}
+
 function themePalette(mode: Mode, c: ThemeColors) {
   const dark = mode === "dark";
   return {
@@ -255,6 +298,25 @@ export function ProvisioningScreen() {
     try {
       const requestBody = `ssid=${encodeURIComponent(ssid)}&pass=${encodeURIComponent(wifiPassword)}`;
 
+      let preflightHardware: HubHardwareInfo | null = null;
+      const infoController = new AbortController();
+      const infoTimeout = setTimeout(() => infoController.abort(), 4000);
+      try {
+        const infoResponse = await fetch("http://192.168.4.1/device-info", {
+          signal: infoController.signal,
+        });
+        if (infoResponse.ok) {
+          preflightHardware = parseHubHardwareInfo(await infoResponse.json());
+        }
+      } catch (infoError) {
+        console.warn(
+          "[provisioning] Could not read hub hardware before Wi-Fi setup:",
+          infoError,
+        );
+      } finally {
+        clearTimeout(infoTimeout);
+      }
+
       console.log(
         "[provisioning] Sending Wi-Fi credentials to ESP32 hub (192.168.4.1)...",
       );
@@ -268,48 +330,39 @@ export function ProvisioningScreen() {
       });
 
       if (response.ok) {
-        const data = await response.json();
+        const data = await response.json() as Record<string, unknown>;
         console.log("[provisioning] Hub response received:", data);
         if (data.status === "success" && data.hub_id) {
+          const hardware = parseHubHardwareInfo(data) ?? preflightHardware;
+          if (!hardware) {
+            clearTimeout(timeout);
+            setIsConnecting(false);
+            showModal(
+              "Tile Detection Unavailable",
+              "The hub did not report its detected tile count. Keep the phone connected to BawatPieza-Setup and try again after the firmware finishes scanning the multiplexer.",
+              "error",
+            );
+            return;
+          }
+
           const rawHubId = String(data.hub_id);
           const cleanHubId = rawHubId.replace(/:/g, "").toLowerCase();
-
-          // Fetch hardware specs locally from the hub while connected to its AP
-          try {
-            const infoController = new AbortController();
-            const infoTimeout = setTimeout(() => infoController.abort(), 4000);
-
-            const infoResponse = await fetch("http://192.168.4.1/device-info", {
-              signal: infoController.signal,
-            });
-            clearTimeout(infoTimeout);
-
-            if (infoResponse.ok) {
-              const infoData = await infoResponse.json();
-              console.log(
-                "[provisioning] Fetched hardware info locally:",
-                infoData,
-              );
-              await AsyncStorage.setItem(
-                "bawatpieza_temp_tiles",
-                String(infoData.installed_tile_count || 1),
-              );
-              await AsyncStorage.setItem(
-                "bawatpieza_temp_channels",
-                JSON.stringify(infoData.active_room_channels || [1, 2]),
-              );
-            }
-          } catch (infoError) {
-            console.warn(
-              "[provisioning] Could not fetch /device-info locally, using defaults.",
-              infoError,
-            );
-            await AsyncStorage.setItem("bawatpieza_temp_tiles", "1");
-            await AsyncStorage.setItem(
-              "bawatpieza_temp_channels",
-              JSON.stringify([1, 2]),
-            );
-          }
+          await AsyncStorage.setItem(
+            "bawatpieza_temp_tiles",
+            String(hardware.installedTileCount),
+          );
+          await AsyncStorage.setItem(
+            "bawatpieza_temp_tile_channels",
+            JSON.stringify(hardware.activeTileChannels),
+          );
+          await AsyncStorage.setItem(
+            "bawatpieza_temp_channels",
+            JSON.stringify(
+              hardware.activeRoomChannels.length > 0
+                ? hardware.activeRoomChannels
+                : [1, 2],
+            ),
+          );
 
           clearTimeout(timeout);
           setIsConnecting(false);
@@ -342,7 +395,9 @@ export function ProvisioningScreen() {
     } catch (error) {
       clearTimeout(timeout);
       setIsConnecting(false);
-      console.error("[provisioning] Connection to hub failed:", error);
+      if (!isFetchCancellation(error)) {
+        console.error("[provisioning] Connection to hub failed:", error);
+      }
       showModal(
         "Connection Failed",
         "Could not reach the hub. Your phone may have switched back to its saved Wi-Fi. Reconnect to 'BawatPieza-Setup', choose 'Stay connected' or 'Use without internet' if prompted, then try again.",
