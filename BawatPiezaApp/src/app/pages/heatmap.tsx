@@ -32,13 +32,22 @@ import {
 import { HeatmapTileScene } from "../../components/heatmap-tile-scene-adaptive";
 import { installedTileCountKey } from "../../lib/device-setup";
 import { fonts, useTheme } from "../../theme";
+import {
+  HeatmapTileMaintenanceOverlay,
+  type MaintenanceTile,
+} from "../../components/HeatmapTileMaintenanceOverlay";
 
 /* ------------------------------- reference data --------------------------- */
 
 type ViewMode = "view" | "diagnostic";
 type IconName = keyof typeof Ionicons.glyphMap;
 
-type TileDatum = { id: number; label: string; traffic: number };
+type TileDatum = {
+  id: number;
+  label: string;
+  traffic: number;
+  healthStatus?: MaintenanceTile["health_status"];
+};
 type KineticLog = {
   id: string;
   tile: string;
@@ -216,6 +225,7 @@ export default function HeatmapScreen() {
   const [kineticLogs, setKineticLogs] = useState<KineticLog[]>([]);
   const [installedTileCount, setInstalledTileCount] = useState(0);
   const [tileSetupLoaded, setTileSetupLoaded] = useState(false);
+  const [maintenanceTiles, setMaintenanceTiles] = useState<MaintenanceTile[]>([]);
   const [liveTelemetry, setLiveTelemetry] = useState<HubTelemetry | null>(null);
   const [selectedLog, setSelectedLog] = useState<KineticLog | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -230,9 +240,16 @@ export default function HeatmapScreen() {
     watchWindow: 60,
   });
 
+  const onTileHealthChange = useCallback((nextTiles: MaintenanceTile[]) => {
+    setMaintenanceTiles(nextTiles);
+  }, []);
   const tiles = useMemo(
-    () => createTiles(installedTileCount),
-    [installedTileCount],
+    () =>
+      createTiles(installedTileCount).map((tile, index) => ({
+        ...tile,
+        healthStatus: maintenanceTiles[index]?.health_status ?? "unknown",
+      })),
+    [installedTileCount, maintenanceTiles],
   );
   const flaggedCount = tiles.filter(
     (t) => t.traffic >= systemRules.floor,
@@ -674,6 +691,10 @@ export default function HeatmapScreen() {
                 />
               )}
             </View>
+            <HeatmapTileMaintenanceOverlay
+              configuredTiles={tiles}
+              onTileHealthChange={onTileHealthChange}
+            />
           </HeatSurface>
         </FadeIn>
 

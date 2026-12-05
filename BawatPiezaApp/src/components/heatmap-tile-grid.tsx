@@ -12,6 +12,7 @@ export type HeatmapTileDatum = {
   id: number;
   label: string;
   traffic: number;
+  healthStatus?: "healthy" | "degraded" | "offline" | "unknown";
 };
 
 type Props = {
@@ -30,6 +31,13 @@ type Props = {
 export function getHeatmapTileColor(traffic: number): string {
   const value = Math.min(1, Math.max(0, traffic));
   return TILE_COLORS[Math.floor(value * (TILE_COLORS.length - 1))];
+}
+
+function getTileHealthColor(status: NonNullable<HeatmapTileDatum["healthStatus"]>) {
+  if (status === "offline") return "#EF4444";
+  if (status === "degraded") return "#F59E0B";
+  if (status === "unknown") return "#94A3B8";
+  return "#22C55E";
 }
 
 export function HeatmapTileGrid({
@@ -112,6 +120,15 @@ export function HeatmapTileGrid({
                       {`${Math.round(tile.traffic * 100)}%`}
                     </Text>
                   )}
+                  {tile.healthStatus ? (
+                    <View
+                      pointerEvents="none"
+                      style={[
+                        styles.healthDot,
+                        { backgroundColor: getTileHealthColor(tile.healthStatus) },
+                      ]}
+                    />
+                  ) : null}
                   {viewMode === "diagnostic" && flagged && (
                     <View style={[styles.flag, compact && styles.flagCompact]}>
                       <Ionicons
@@ -206,6 +223,16 @@ const styles = StyleSheet.create({
     elevation: 3,
   },
   spacer: { flex: 1 },
+  healthDot: {
+    position: "absolute",
+    top: scale(5),
+    right: scale(5),
+    width: scale(8),
+    height: scale(8),
+    borderRadius: scale(4),
+    borderWidth: 1,
+    borderColor: "#FFFFFF",
+  },
   depth: {
     position: "absolute",
     left: scale(4),

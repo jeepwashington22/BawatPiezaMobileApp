@@ -38,7 +38,19 @@ const ORBIT_FRICTION = 0.94;
 const MAX_SPIN = 14;
 const ORANGE = "#F97316";
 
-export type HeatTile = { id: number; label: string; traffic: number };
+function tileHealthColor(status: NonNullable<HeatTile["healthStatus"]>) {
+  if (status === "offline") return "#EF4444";
+  if (status === "degraded") return "#F59E0B";
+  if (status === "unknown") return "#94A3B8";
+  return "#22C55E";
+}
+
+export type HeatTile = {
+  id: number;
+  label: string;
+  traffic: number;
+  healthStatus?: "healthy" | "degraded" | "offline" | "unknown";
+};
 
 export type HeatmapTileSceneProps = {
   tiles: HeatTile[];
@@ -670,13 +682,58 @@ function HeatmapTileSceneInner({
       const glow = diagnostic && t.traffic >= activeThreshold;
       const model = buildTile(half, detail);
       const origin: V3 = [MARGIN + col - X / 2, SLAB_H + (sel ? LIFT : 0), MARGIN + row - Z / 2];
-      const tileHeat = toHexColor(getHeatmapTileColor(t.traffic));
+      const tileHeat =
+        t.healthStatus === "offline"
+          ? "#EF4444"
+          : toHexColor(getHeatmapTileColor(t.traffic));
       const depth = dot3([origin[0] + model.centroid[0], origin[1], origin[2] + model.centroid[1]], cam.dir);
+      const healthPoint = proj(cam, [
+        origin[0] + model.centroid[0],
+        origin[1] + TILE_H + 0.06,
+        origin[2] + model.centroid[1],
+      ]);
+      const labelSide = t.id % 2 === 0 ? -1 : 1;
+      const healthLabelX = healthPoint[0] + labelSide * 17;
+      const healthLabelY = healthPoint[1] - 11;
+      const healthLabelColor = dark ? "#FFFFFF" : "#111827";
       return {
         depth,
         node: (
           <G key={`tile-${t.id}`} onPress={() => onSelect(k)}>
             {drawSolids(`t${t.id}`, model.solids, origin, 0, cam, tileHeat, sel ? "sel" : glow ? "glow" : "none")}
+            {t.healthStatus ? (
+              <G pointerEvents="none">
+                <Circle
+                  cx={healthPoint[0]}
+                  cy={healthPoint[1]}
+                  r={4}
+                  fill={tileHealthColor(t.healthStatus)}
+                  stroke="#FFFFFF"
+                  strokeWidth={1.3}
+                />
+                <Line
+                  x1={healthPoint[0]}
+                  y1={healthPoint[1]}
+                  x2={healthLabelX - labelSide * 2}
+                  y2={healthLabelY + 2}
+                  stroke={healthLabelColor}
+                  strokeWidth={1.4}
+                />
+                <SvgText
+                  x={healthLabelX}
+                  y={healthLabelY}
+                  fontSize={9}
+                  fontWeight="800"
+                  textAnchor={labelSide > 0 ? "start" : "end"}
+                  fill={healthLabelColor}
+                  stroke={dark ? "#111827" : "#FFFFFF"}
+                  strokeWidth={1.8}
+                  strokeLinejoin="round"
+                >
+                  {`Tile ${t.id}`}
+                </SvgText>
+              </G>
+            ) : null}
           </G>
         ),
       };
