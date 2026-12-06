@@ -647,18 +647,19 @@ export function AdvancedWeeklyScheduleScreen({
   const todayDateKey = formatDateKey(new Date());
 
   if (
-    !loading &&
-    !accessOwner &&
-    accessStatus !== "approved"
+    loading ||
+    (!accessOwner && accessStatus !== "approved")
   ) {
-    const checkingAccess = accessStatus === null;
+    const checkingAccess = loading;
     const accessMessage = checkingAccess
-      ? "Allocation access could not be verified. Check your connection and try again."
+      ? "Checking access to Schedule Allocation."
       : accessStatus === "pending"
         ? "Your request is waiting for the device owner to approve it. This page will open automatically when approved."
         : accessStatus === "rejected"
           ? "Your previous request was declined. You can request access again."
-          : "Request permission from the device owner to manage Schedule Allocation.";
+          : accessStatus === null
+            ? "Allocation access could not be verified. Check your connection and try again."
+            : "Request permission from the device owner to manage Schedule Allocation.";
     return (
       <View
         style={{
@@ -666,7 +667,7 @@ export function AdvancedWeeklyScheduleScreen({
             scale(420),
             Dimensions.get("window").height - scale(250),
           ),
-          justifyContent: "center",
+          justifyContent: "space-between",
           gap: scale(14),
         }}
       >
@@ -689,14 +690,12 @@ export function AdvancedWeeklyScheduleScreen({
         </Pressable>
         <View
           style={{
+            flex: 1,
+            minHeight: scale(280),
+            justifyContent: "center",
             alignItems: "center",
             gap: scale(10),
-            padding: scale(18),
-            borderWidth: 1,
-            borderColor: c.line,
-            borderRadius: scale(16),
-            backgroundColor: c.surface,
-            width: "100%",
+            paddingHorizontal: scale(18),
           }}
         >
           <Ionicons
@@ -741,12 +740,12 @@ export function AdvancedWeeklyScheduleScreen({
                 Checking approval automatically
               </Text>
             </View>
-          ) : accessStatus !== null ? (
+          ) : accessStatus !== null && !checkingAccess ? (
             <Pressable
               disabled={requestingAccess}
               onPress={() => void requestAllocationAccess()}
               style={{
-                width: "100%",
+                alignSelf: "stretch",
                 minHeight: scale(46),
                 alignItems: "center",
                 justifyContent: "center",
@@ -755,7 +754,10 @@ export function AdvancedWeeklyScheduleScreen({
                 opacity: requestingAccess ? 0.6 : 1,
               }}
               accessibilityRole="button"
-              accessibilityState={{ busy: requestingAccess, disabled: requestingAccess }}
+              accessibilityState={{
+                busy: requestingAccess,
+                disabled: requestingAccess,
+              }}
             >
               {requestingAccess ? (
                 <ActivityIndicator color={c.bg} />
@@ -767,12 +769,12 @@ export function AdvancedWeeklyScheduleScreen({
                 </Text>
               )}
             </Pressable>
-          ) : (
+          ) : !checkingAccess ? (
             <Pressable
               disabled={requestingAccess}
               onPress={() => void checkAllocationAccess()}
               style={{
-                width: "100%",
+                alignSelf: "stretch",
                 minHeight: scale(46),
                 alignItems: "center",
                 justifyContent: "center",
@@ -781,7 +783,10 @@ export function AdvancedWeeklyScheduleScreen({
                 opacity: requestingAccess ? 0.6 : 1,
               }}
               accessibilityRole="button"
-              accessibilityState={{ busy: requestingAccess, disabled: requestingAccess }}
+              accessibilityState={{
+                busy: requestingAccess,
+                disabled: requestingAccess,
+              }}
             >
               {requestingAccess ? (
                 <ActivityIndicator color={c.bg} />
@@ -791,7 +796,7 @@ export function AdvancedWeeklyScheduleScreen({
                 </Text>
               )}
             </Pressable>
-          )}
+          ) : null}
           {accessError ? (
             <Text
               style={{
