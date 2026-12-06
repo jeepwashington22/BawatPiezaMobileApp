@@ -9,6 +9,7 @@ import {
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Ionicons } from "@expo/vector-icons";
+import Paho from "paho-mqtt";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { AppText as Text } from "../../components/app-text";
 import { ScreenShell } from "../../components/screen-shell";
@@ -24,7 +25,11 @@ import {
   type RoomKind,
   type SiteSpec,
 } from "../../components/home-dashboard/room-kind";
-import { ZONES_STORAGE_KEY } from "../../components/zone-management-screen";
+import { ZONES_STORAGE_KEY } from "../../lib/zone-storage";
+import {
+  notifyDashboardSceneConfigurationChanged,
+  subscribeToLiveTileDetection,
+} from "../../components/home-dashboard/dashboard-scene-config";
 import { useAuth } from "../../hooks/use-auth";
 import {
   deviceSetupRequiredKey,
@@ -37,7 +42,6 @@ import {
 import { supabase } from "../../lib/supabase";
 import { apiFetch } from "../../lib/api";
 import { notifyDeviceAccessChanged } from "../../components/device-status-banner";
-import { notifyDashboardSceneConfigurationChanged } from "../../components/home-dashboard/dashboard-scene-config";
 import { fonts, useTheme } from "../../theme";
 
 const MAX_BULBS_PER_ROOM = 1;
@@ -61,6 +65,20 @@ type ActiveChannelSetup = {
   room: RoomSetup;
   priority: ChannelPriority;
 };
+
+function parseActiveTileChannels(value: unknown): number[] | null {
+  if (!Array.isArray(value)) return null;
+  const channels = value.map(Number);
+  if (
+    channels.some(
+      (channel) =>
+        !Number.isSafeInteger(channel) || channel < 1 || channel > 7,
+    )
+  ) {
+    return null;
+  }
+  return [...new Set(channels)].sort((first, second) => first - second);
+}
 
 type StoredZone = {
   id: string;
@@ -87,6 +105,8 @@ export default function DeviceSetupScreen() {
     [],
   );
   const [detectedTiles, setDetectedTiles] = useState<number>(0);
+  const [liveDetectedTiles, setLiveDetectedTiles] = useState<number>(0);
+  const [detectedTileChannels, setDetectedTileChannels] = useState<number[]>([]);
   const [loadingSetup, setLoadingSetup] = useState(true);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -152,17 +172,77 @@ export default function DeviceSetupScreen() {
         }
       }
 
-      setActiveHubId(targetHubId);
-
       const cachedTiles = await AsyncStorage.getItem("bawatpieza_temp_tiles");
       const cachedChannels = await AsyncStorage.getItem(
         "bawatpieza_temp_channels",
       );
+      const cachedTileChannels = await AsyncStorage.getItem(
+        "bawatpieza_temp_tile_channels",
+      );
 
-      const tilesCount = cachedTiles ? parseInt(cachedTiles, 10) : 1;
+      const tileChannels: number[] = cachedTileChannels
+        ? [...new Set(
+            (JSON.parse(cachedTileChannels) as unknown[])
+              .map(Number)
+              .filter((channel) =>
+                Number.isSafeInteger(channel) && channel >= 1 && channel <= 7,
+              ),
+          )]
+        : [];
+      const reportedTiles = cachedTiles ? Number(cachedTiles) : 0;
+      const tilesCount = Math.max(
+        tileChannels.length,
+        Number.isSafeInteger(reportedTiles) && reportedTiles >= 1 && reportedTiles <= 7
+          ? reportedTiles
+          : 0,
+      );
       const detectedChannels: number[] = cachedChannels
         ? JSON.parse(cachedChannels)
         : [1, 2];
+      let configuredTileCount = tilesCount;
+      let liveTileChannels = tileChannels;
+      let liveTileCount = cachedTileChannels === null
+        ? tilesCount
+        : tileChannels.length;
+      if (targetHubId) {
+        try {
+          const { data: savedSetup, error: setupError } = await supabase
+            .from("device_setups")
+            .select("installed_tile_count,detected_tile_count,setup_payload")
+            .eq("hub_id", targetHubId)
+            .maybeSingle();
+          if (setupError) throw setupError;
+          if (savedSetup) {
+            const savedInstalledCount = Number(savedSetup.installed_tile_count);
+            if (
+              Number.isSafeInteger(savedInstalledCount) &&
+              savedInstalledCount >= 0
+            ) {
+              configuredTileCount = Math.max(
+                configuredTileCount,
+                savedInstalledCount,
+              );
+            }
+            const savedDetectedCount = Number(savedSetup.detected_tile_count);
+            if (Number.isSafeInteger(savedDetectedCount) && savedDetectedCount >= 0) {
+              liveTileCount = savedDetectedCount;
+              configuredTileCount = Math.max(configuredTileCount, savedDetectedCount);
+            }
+            const savedChannels = savedSetup.setup_payload?.tile_channels;
+            if (Array.isArray(savedChannels)) {
+              liveTileChannels = [...new Set(
+                savedChannels
+                  .map(Number)
+                  .filter((channel) =>
+                    Number.isSafeInteger(channel) && channel >= 1 && channel <= 7,
+                  ),
+              )];
+            }
+          }
+        } catch (setupError) {
+          console.warn("[device-setup] Could not load live tile detection", setupError);
+        }
+      }
 
       const schoolNames = [
         "F1 Hallway",
@@ -197,7 +277,10 @@ export default function DeviceSetupScreen() {
       );
 
       setActiveChannels(mappedChannels);
-      setDetectedTiles(tilesCount);
+      setDetectedTiles(configuredTileCount);
+      setLiveDetectedTiles(liveTileCount);
+      setDetectedTileChannels(liveTileChannels);
+      setActiveHubId(targetHubId);
     } catch (err: any) {
       console.error("[device-setup] Local configuration load failed:", err);
       setError("Could not load local hardware configuration. Using defaults.");
@@ -213,11 +296,174 @@ export default function DeviceSetupScreen() {
           priority: "low",
         },
       ]);
-      setDetectedTiles(1);
+      setDetectedTiles(0);
+      setLiveDetectedTiles(0);
+      setDetectedTileChannels([]);
     } finally {
       setLoadingSetup(false);
     }
   };
+
+  useEffect(() => {
+    if (!activeHubId) return undefined;
+    let active = true;
+    let hasLoggedRefreshError = false;
+    let lastTelemetryAtMs = 0;
+    let connecting = false;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    const applyDetection = (detection: {
+      installedTileCount: number;
+      detectedTileCount: number;
+      activeTileChannels: number[];
+    }) => {
+      if (Date.now() - lastTelemetryAtMs < 10_000) return;
+      setDetectedTiles((current) =>
+        current === detection.installedTileCount
+          ? current
+          : detection.installedTileCount,
+      );
+      setLiveDetectedTiles((current) =>
+        current === detection.detectedTileCount
+          ? current
+          : detection.detectedTileCount,
+      );
+      setDetectedTileChannels((current) =>
+        current.join(",") === detection.activeTileChannels.join(",")
+          ? current
+          : detection.activeTileChannels,
+      );
+    };
+    const applyTelemetryDetection = (activeTileChannels: number[]) => {
+      setLiveDetectedTiles((current) =>
+        current === activeTileChannels.length
+          ? current
+          : activeTileChannels.length,
+      );
+      setDetectedTileChannels((current) =>
+        current.join(",") === activeTileChannels.join(",")
+          ? current
+          : activeTileChannels,
+      );
+      setDetectedTiles((current) =>
+        current >= activeTileChannels.length
+          ? current
+          : activeTileChannels.length,
+      );
+    };
+    const cleanHubId = activeHubId.replace(/:/g, "").toLowerCase();
+    const telemetryTopic = `bawatpieza/devices/${cleanHubId}/telemetry`;
+    const client = new Paho.Client(
+      "broker.hivemq.com",
+      8884,
+      "/mqtt",
+      `app-setup-${Math.random().toString(16).slice(2, 10)}`,
+    );
+    let connectMQTT = () => {};
+    const scheduleReconnect = () => {
+      if (!active || reconnectTimer) return;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectMQTT();
+      }, 3_000);
+    };
+    connectMQTT = () => {
+      if (!active || connecting || client.isConnected()) return;
+      connecting = true;
+      client.connect({
+        useSSL: true,
+        timeout: 5,
+        onSuccess: () => {
+          connecting = false;
+          if (!active) {
+            if (client.isConnected()) client.disconnect();
+            return;
+          }
+          try {
+            client.subscribe(telemetryTopic);
+          } catch (error) {
+            console.warn("[device-setup] MQTT telemetry subscription failed", error);
+            if (client.isConnected()) client.disconnect();
+            scheduleReconnect();
+          }
+        },
+        onFailure: (error: unknown) => {
+          connecting = false;
+          if (!active) return;
+          console.warn("[device-setup] MQTT telemetry connection failed", error);
+          scheduleReconnect();
+        },
+      });
+    };
+    client.onConnectionLost = () => {
+      connecting = false;
+      scheduleReconnect();
+    };
+    client.onMessageArrived = (message: Paho.Message) => {
+      if (!active || message.destinationName !== telemetryTopic) return;
+      try {
+        const telemetry = JSON.parse(message.payloadString) as {
+          active_tile_channels?: unknown;
+        };
+        const activeTileChannels = parseActiveTileChannels(
+          telemetry.active_tile_channels,
+        );
+        if (activeTileChannels === null) return;
+        lastTelemetryAtMs = Date.now();
+        applyTelemetryDetection(activeTileChannels);
+      } catch (error) {
+        console.warn("[device-setup] Could not parse live tile telemetry", error);
+      }
+    };
+    const refreshDetection = async () => {
+      try {
+        const { data, error } = await supabase
+          .from("device_setups")
+          .select("installed_tile_count,detected_tile_count,setup_payload")
+          .eq("hub_id", activeHubId)
+          .maybeSingle();
+        if (error) throw error;
+        if (!active || !data) return;
+
+        const detectedCount = Number(data.detected_tile_count);
+        const installedCount = Number(data.installed_tile_count);
+        const activeTileChannels = parseActiveTileChannels(
+          data.setup_payload?.tile_channels,
+        );
+        if (
+          !Number.isSafeInteger(installedCount) ||
+          installedCount < 0 ||
+          !Number.isSafeInteger(detectedCount) ||
+          detectedCount < 0 ||
+          activeTileChannels === null
+        ) {
+          return;
+        }
+        applyDetection({
+          installedTileCount: installedCount,
+          detectedTileCount: detectedCount,
+          activeTileChannels,
+        });
+        hasLoggedRefreshError = false;
+      } catch (error) {
+        if (!hasLoggedRefreshError) {
+          console.warn("[device-setup] Could not refresh live tile detection", error);
+          hasLoggedRefreshError = true;
+        }
+      }
+    };
+    const unsubscribe = subscribeToLiveTileDetection(activeHubId, applyDetection);
+    connectMQTT();
+    void refreshDetection();
+    const refreshInterval = setInterval(() => void refreshDetection(), 5_000);
+
+    return () => {
+      active = false;
+      clearInterval(refreshInterval);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (client.isConnected()) client.disconnect();
+      unsubscribe();
+    };
+  }, [activeHubId]);
 
   const updateChannelRoom = (index: number, updates: Partial<RoomSetup>) => {
     setActiveChannels((prev) =>
@@ -236,6 +482,11 @@ export default function DeviceSetupScreen() {
   const finishSetup = async () => {
     if (!user?.id) {
       setError("User session missing. Please sign in again.");
+      return;
+    }
+
+    if (!Number.isSafeInteger(detectedTiles) || detectedTiles < 1 || detectedTiles > 7) {
+      setError("No valid tile count was received from the hub. Reconnect to the hub and scan its multiplexer again.");
       return;
     }
 
@@ -341,6 +592,7 @@ export default function DeviceSetupScreen() {
       // 3. Insert/Upsert Device Setups Row (THROWS ERROR ON FAILURE)
       const setupPayload = {
         version: 1,
+        tile_channels: detectedTileChannels,
         channels: activeChannels.map((ch) => ({
           channel: ch.channelNumber,
           priority_status: ch.priority,
@@ -360,6 +612,7 @@ export default function DeviceSetupScreen() {
         {
           hub_id: hubId,
           installed_tile_count: detectedTiles,
+          detected_tile_count: liveDetectedTiles,
           channel_count: activeChannels.length,
           room_count: activeChannels.length,
           setup_payload: setupPayload,
@@ -488,7 +741,10 @@ export default function DeviceSetupScreen() {
                       DETECTED TILES
                     </Text>
                     <Text style={[styles.statusValue, { color: c.text }]}>
-                      {detectedTiles}
+                      {liveDetectedTiles}
+                    </Text>
+                    <Text style={[styles.statusLabel, { color: c.muted }]}>
+                      of {detectedTiles} configured
                     </Text>
                   </View>
                 </View>
