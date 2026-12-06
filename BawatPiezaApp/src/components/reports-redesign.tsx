@@ -29,6 +29,7 @@ import {
   ReportKpiIcon,
   type KpiKind,
 } from './report-visuals';
+import { ReportAIForecastSection } from './ReportAIForecastSection';
 
 
 type ReportRange = 'day' | 'month' | 'year';
@@ -547,6 +548,7 @@ export function ReportsRedesign() {
           />
         </View>
       </Card>
+      <ReportAIForecastSection />
     </ScreenShell>
   );
 }
