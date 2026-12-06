@@ -7,7 +7,8 @@ import { AppText as Text } from "../../components/app-text";
 import { ScreenShell } from "../../components/screen-shell";
 import { scale } from "../../components/glass-ui";
 import { fonts, useTheme } from "../../theme";
-import { ZONES_STORAGE_KEY } from "../../components/zone-management-screen";
+import { ZONES_STORAGE_KEY } from "../../lib/zone-storage";
+import { notifyDashboardSceneConfigurationChanged } from "../../components/home-dashboard/dashboard-scene-config";
 
 const ROOM_TYPES = ["Classroom", "Office", "Laboratory", "Common area"];
 const BUILDINGS = ["Main Building", "Science Building", "Admin Building", "Gymnasium"];
@@ -49,7 +50,8 @@ export default function AddZoneScreen() {
         schedule,
       });
       await AsyncStorage.setItem(ZONES_STORAGE_KEY, JSON.stringify(zones));
-      router.replace("/pages/zones");
+      notifyDashboardSceneConfigurationChanged();
+      router.replace("/home");
     } catch (saveError) {
       console.error("failed to save managed zone", saveError);
       setError("The zone could not be saved. Please try again.");

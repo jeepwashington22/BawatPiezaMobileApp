@@ -119,6 +119,7 @@ function AuthedShell({ fontsLoaded }: { fontsLoaded: boolean }) {
 
     let cancelled = false;
     let checking = false;
+    let hasLoggedAccessRefreshError = false;
     const refreshAccess = async () => {
       if (checking) return;
       checking = true;
@@ -143,6 +144,7 @@ function AuthedShell({ fontsLoaded }: { fontsLoaded: boolean }) {
         const res = await apiFetch("/accounts/device-access", {
           headers: { Authorization: `Bearer ${token}` },
           timeoutMs: 8_000,
+          silent: true,
         });
         if (!res.ok) {
           throw new Error(`Device access check failed (${res.status})`);
@@ -154,6 +156,7 @@ function AuthedShell({ fontsLoaded }: { fontsLoaded: boolean }) {
         };
         const apiHubId = json.hub_id ?? null;
         if (cancelled || accessVersion !== accessVersionRef.current) return;
+        hasLoggedAccessRefreshError = false;
         if (json.access_granted && apiHubId) {
           await AsyncStorage.setItem(DEVICE_STORAGE_KEY, apiHubId);
           if (json.can_unlink === false) {
@@ -173,7 +176,10 @@ function AuthedShell({ fontsLoaded }: { fontsLoaded: boolean }) {
           }
         }
       } catch (error) {
-        console.warn("[device-access] failed to refresh access", error);
+        if (!hasLoggedAccessRefreshError) {
+          console.warn("[device-access] failed to refresh access", error);
+          hasLoggedAccessRefreshError = true;
+        }
       } finally {
         if (!cancelled) setGateReady(true);
         checking = false;

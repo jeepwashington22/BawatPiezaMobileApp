@@ -26,7 +26,11 @@ import { supabase } from "../../lib/supabase";
 import {
   DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
   loadConfiguredDashboardZones,
+  loadDetectedDashboardTileCount,
   loadInstalledDashboardTileCount,
+  loadDashboardTileHealth,
+  subscribeToLiveDashboardTileHealth,
+  subscribeToLiveTileDetection,
 } from "../../components/home-dashboard/dashboard-scene-config";
 import { resolveSite } from "../../components/home-dashboard/room-kind";
 import { DashboardStats } from "../../components/home-dashboard/stats-and-battery";
@@ -63,12 +67,10 @@ type GenerationSummaryDay = {
   generated_kwh: number;
 };
 
-type KineticGenerationLog = {
-  id: string;
-  event_id: string | null;
-  hub_id: string;
-  created_at: string;
-  energy_j: number | string | null;
+type SystemEnergyGenerationDay = {
+  log_date: string;
+  daily_est_footsteps: number | string | null;
+  daily_total_piezo_wh: number | string | null;
 };
 
 type HubTelemetry = {
@@ -248,12 +250,30 @@ export default function HomeScreen() {
   const [deviceStatusClockMs, setDeviceStatusClockMs] = useState(() => Date.now());
   const statusHubIdRef = useRef<string | null>(null);
   useEffect(() => {
-    const interval = setInterval(
+    const statusTimestamps = [
+      lastTelemetryAtMs,
+      mqttHubStatusAtMs,
+      cachedHubStatus?.updatedAtMs ?? null,
+      mqttConnectedAtMs,
+    ].filter((timestamp): timestamp is number => timestamp !== null);
+    if (statusTimestamps.length === 0) return undefined;
+
+    const nextExpiryAt =
+      Math.max(...statusTimestamps) + DEVICE_TELEMETRY_TIMEOUT_MS + 1;
+    const delay = nextExpiryAt - Date.now();
+    if (delay <= 0) return undefined;
+
+    const timeout = setTimeout(
       () => setDeviceStatusClockMs(Date.now()),
-      5_000,
+      delay,
     );
-    return () => clearInterval(interval);
-  }, []);
+    return () => clearTimeout(timeout);
+  }, [
+    cachedHubStatus?.updatedAtMs,
+    lastTelemetryAtMs,
+    mqttConnectedAtMs,
+    mqttHubStatusAtMs,
+  ]);
   const [systemAllocationStatus, setSystemAllocationStatus] =
     useState<SystemAllocationStatus | null>(null);
   const [systemAllocationClockMs, setSystemAllocationClockMs] = useState(
@@ -332,6 +352,7 @@ export default function HomeScreen() {
   const [consumptionRange, setConsumptionRange] = useState<
     "today" | "7days" | "month"
   >("today");
+  const [energyUnit, setEnergyUnit] = useState<"Wh" | "kWh">("Wh");
   const [rangeMenuOpen, setRangeMenuOpen] = useState(false);
   const statsPop = useRef(new Animated.Value(0)).current;
   const graphProgress = useRef(new Animated.Value(0)).current;
@@ -392,6 +413,7 @@ export default function HomeScreen() {
     if (!ready || !isLoggedIn || hasDevice !== true) return;
 
     let active = true;
+    let hasLoggedSettingsError = false;
     const loadHardwareTestSettings = async () => {
       try {
         const { data: authData, error: sessionError } =
@@ -409,6 +431,7 @@ export default function HomeScreen() {
             headers: { Authorization: `Bearer ${token}` },
             cacheTtlMs: 0,
             timeoutMs: 8_000,
+            silent: true,
           },
         );
         if (!response.ok) {
@@ -422,6 +445,7 @@ export default function HomeScreen() {
           throw new Error("Hardware test settings response is invalid.");
         }
         if (!active) return;
+        hasLoggedSettingsError = false;
 
         const settings = body.settings;
         setHardwareTestSettings((current) => {
@@ -438,7 +462,10 @@ export default function HomeScreen() {
         });
         setClockNowMs(Date.now());
       } catch (error) {
-        console.error("[dashboard] failed to load hardware test settings", error);
+        if (!hasLoggedSettingsError) {
+          console.warn("[dashboard] failed to load hardware test settings", error);
+          hasLoggedSettingsError = true;
+        }
       }
     };
 
@@ -496,46 +523,23 @@ export default function HomeScreen() {
 
     const now = new Date();
     const summaryStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const pageSize = 1000;
-    const logs: KineticGenerationLog[] = [];
-    for (let offset = 0; ; offset += pageSize) {
-      const { data, error } = await supabase
-        .from("kinetic_logs")
-        .select("id, event_id, hub_id, created_at, energy_j")
-        .eq("hub_id", hubId)
-        .gte("created_at", summaryStart.toISOString())
-        .order("created_at", { ascending: true })
-        .range(offset, offset + pageSize - 1);
-      if (error) throw error;
+    const { data, error } = await supabase
+      .from("system_energy_logs")
+      .select("log_date,daily_est_footsteps,daily_total_piezo_wh")
+      .eq("hub_id", hubId)
+      .gte("log_date", getDateKey(summaryStart))
+      .lte("log_date", getDateKey(now))
+      .order("log_date", { ascending: true });
+    if (error) throw error;
 
-      const page = (data ?? []) as KineticGenerationLog[];
-      logs.push(...page);
-      if (page.length < pageSize) break;
-    }
-
-    const seenEvents = new Set<string>();
-    const dailyTotals = new Map<
-      string,
-      { footsteps: number; energyJ: number }
-    >();
-    for (const log of logs) {
-      const eventKey = log.event_id ? `${log.hub_id}:${log.event_id}` : log.id;
-      if (seenEvents.has(eventKey)) continue;
-      seenEvents.add(eventKey);
-      const day = getDateKey(new Date(log.created_at));
-      const total = dailyTotals.get(day) ?? { footsteps: 0, energyJ: 0 };
-      total.footsteps += 1;
-      total.energyJ += readTelemetryNumber(log.energy_j) ?? 0;
-      dailyTotals.set(day, total);
-    }
-
-    const rows: GenerationSummaryDay[] = [...dailyTotals.entries()].map(
-      ([log_day, total]) => ({
-        log_day,
-        footsteps: total.footsteps,
-        generated_kwh: total.energyJ / 3_600_000,
-      }),
-    );
+    const rows: GenerationSummaryDay[] = (
+      (data ?? []) as SystemEnergyGenerationDay[]
+    ).map((row) => ({
+      log_day: row.log_date,
+      footsteps: readTelemetryNumber(row.daily_est_footsteps) ?? 0,
+      generated_kwh:
+        (readTelemetryNumber(row.daily_total_piezo_wh) ?? 0) / 1000,
+    }));
     if ((await AsyncStorage.getItem("bawatpieza_hub_id")) !== hubId) return;
     setGenerationByDay(rows);
     const today = rows.find((row) => row.log_day === getDateKey(now));
@@ -990,14 +994,20 @@ export default function HomeScreen() {
 
   const [activeTile] = useState<number | null>(null);
   const [installedTileCount, setInstalledTileCount] = useState(0);
+  const [detectedTileCount, setDetectedTileCount] = useState(0);
+  const [offlineTileIndexes, setOfflineTileIndexes] = useState<number[]>([]);
   const [hasLoadedInstalledTileCount, setHasLoadedInstalledTileCount] =
     useState(false);
 
   useEffect(() => {
     let cancelled = false;
+    let unsubscribeFromTileDetection: (() => void) | null = null;
+    let unsubscribeFromTileHealth: (() => void) | null = null;
     if (hasDevice !== true) {
       if (hasDevice === false) {
         setInstalledTileCount(0);
+        setDetectedTileCount(0);
+        setOfflineTileIndexes([]);
         setHasLoadedInstalledTileCount(true);
       }
       return;
@@ -1008,13 +1018,53 @@ export default function HomeScreen() {
     const loadInstalledTileCount = async () => {
       try {
         const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
-        const tileCount = await loadInstalledDashboardTileCount(hubId);
+        const [tileCount, activeTileCount, tileHealth] = await Promise.all([
+          loadInstalledDashboardTileCount(hubId),
+          loadDetectedDashboardTileCount(hubId),
+          loadDashboardTileHealth(hubId),
+        ]);
         if (!cancelled) {
           setInstalledTileCount(tileCount);
+          setDetectedTileCount(activeTileCount);
+          setOfflineTileIndexes(
+            tileHealth.flatMap((tile, index) =>
+              tile.healthStatus === "offline" ? [index] : [],
+            ),
+          );
+          if (hubId) {
+            unsubscribeFromTileDetection = subscribeToLiveTileDetection(
+              hubId,
+              ({
+                installedTileCount: configuredCount,
+                detectedTileCount: nextCount,
+              }) => {
+                if (!cancelled) {
+                  setInstalledTileCount(configuredCount);
+                  setDetectedTileCount(nextCount);
+                }
+              },
+            );
+            unsubscribeFromTileHealth = subscribeToLiveDashboardTileHealth(
+              hubId,
+              (tiles) => {
+                if (!cancelled) {
+                  setOfflineTileIndexes(
+                    tiles.flatMap((tile, index) =>
+                      tile.healthStatus === "offline" ? [index] : [],
+                    ),
+                  );
+                }
+              },
+            );
+          }
         }
       } catch (error) {
         console.error("[dashboard] failed to read installed tile count", error);
-        if (!cancelled) setInstalledTileCount(0);
+        if (!cancelled) {
+          setInstalledTileCount(0);
+          setDetectedTileCount(0);
+          setOfflineTileIndexes([]);
+        }
       } finally {
         if (!cancelled) setHasLoadedInstalledTileCount(true);
       }
@@ -1023,6 +1073,8 @@ export default function HomeScreen() {
     void loadInstalledTileCount();
     return () => {
       cancelled = true;
+      unsubscribeFromTileDetection?.();
+      unsubscribeFromTileHealth?.();
     };
   }, [hasDevice]);
 
@@ -1345,12 +1397,16 @@ export default function HomeScreen() {
               consumptionData={generationData}
               selectedConsumption={selectedGeneration}
               generationTrend={generationTrend}
+              energyUnit={energyUnit}
+              setEnergyUnit={setEnergyUnit}
               setConsumptionRange={setConsumptionRange}
               rangeMenuOpen={rangeMenuOpen}
               setRangeMenuOpen={setRangeMenuOpen}
               stats={stats}
               openOverrides={openOverrides}
               installedTileCount={installedTileCount}
+              detectedTileCount={detectedTileCount}
+              offlineTileIndexes={offlineTileIndexes}
               footsteps={footsteps}
               activeTile={activeTile}
               onOpenHeatmap={() => router.push("/pages/heatmap")}

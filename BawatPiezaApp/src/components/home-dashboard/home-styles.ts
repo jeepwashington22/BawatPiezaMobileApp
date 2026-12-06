@@ -2,7 +2,6 @@ import { StyleSheet } from "react-native";
 import { fonts } from "../../theme";
 import { GOLD, scale } from "../glass-ui";
 
-const BRAND_ORANGE = "#F5A220";
 const BRAND_ORANGE_DARK = "#E6641F";
 
 export const st = StyleSheet.create({
@@ -641,15 +640,6 @@ export const st = StyleSheet.create({
     backgroundColor: "#22C55E",
   },
   zonesSubText: { fontSize: scale(8.5), fontFamily: fonts.medium },
-  manageButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: scale(4),
-    paddingHorizontal: scale(9),
-    paddingVertical: scale(6),
-    borderRadius: 99,
-  },
-  manageText: { fontSize: scale(9.5), fontFamily: fonts.bold },
   devicesList: { gap: scale(10) },
   zoneEmpty: {
     fontSize: scale(10),

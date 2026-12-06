@@ -231,7 +231,7 @@ export function DashboardActions({
           {[
             {
               label: "Allocation",
-              sub: "Manage schedule",
+              sub: "Room scheduling",
               icon: "flash-outline" as const,
               href: "/pages/power-management?tab=allocation" as Href,
             },
@@ -242,10 +242,10 @@ export function DashboardActions({
               href: "/pages/heatmap",
             },
             {
-              label: "My zones",
-              sub: "Connected rooms",
-              icon: "layers-outline" as const,
-              href: "/pages/zones",
+              label: "Add zone",
+              sub: "Create a room profile",
+              icon: "add-circle-outline" as const,
+              href: "/pages/add-zone",
             },
             {
               label: "Shared",
@@ -335,31 +335,6 @@ export function DashboardActions({
                   </Text>
                 </View>
               </View>
-              <Pressable
-                onPress={() => router.push("/pages/zones")}
-                style={[
-                  st.manageButton,
-                  {
-                    backgroundColor: c.accentSoft,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    st.manageText,
-                    {
-                      color: c.orange,
-                    },
-                  ]}
-                >
-                  Manage
-                </Text>
-                <Ionicons
-                  name="arrow-forward"
-                  size={scale(13)}
-                  color={c.orange}
-                />
-              </Pressable>
             </View>
             {zones.length === 0 && (
               <Text style={[st.zoneEmpty, { color: c.muted }]}>
@@ -401,21 +376,13 @@ export function DashboardActions({
                       style={st.zoneCardGlow}
                     />
 
-                    <Pressable
-                      onPress={() =>
-                        router.push(
-                          `/pages/zones/${z.id}?name=${encodeURIComponent(z.name)}&source=${encodeURIComponent(z.source)}&detail=${encodeURIComponent(z.detail)}&on=${z.on}` as Href,
-                        )
-                      }
-                      style={({ pressed }) => [
-                        {
-                          flex: 1,
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: scale(10),
-                        },
-                        pressed && { opacity: 0.6 },
-                      ]}
+                    <View
+                      style={{
+                        flex: 1,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: scale(10),
+                      }}
                     >
                       {live ? (
                         <LinearGradient
@@ -531,7 +498,7 @@ export function DashboardActions({
                           gridActive={gridActive}
                         />
                       </View>
-                    </Pressable>
+                    </View>
                   </View>
                 );
               })}

@@ -811,6 +811,7 @@ export const PowerModeIcon3D = React.memo(PowerModeIcon3DImpl, (a, b) => {
 
 type GenerationChartProps = {
   trend: number[];
+  unit?: "Wh" | "kWh";
   accent: string;
   grid: string;
   muted: string;
@@ -819,8 +820,13 @@ type GenerationChartProps = {
   uid?: string;
 };
 
-function fmtKwh(v: number) {
-  return v >= 10 ? v.toFixed(1) : v >= 1 ? v.toFixed(2) : v.toFixed(3);
+function fmtGeneration(vKwh: number, unit: "Wh" | "kWh") {
+  const value = unit === "Wh" ? vKwh * 1000 : vKwh;
+  const maximumFractionDigits =
+    unit === "Wh" ? (value >= 100 ? 0 : 2) : value >= 10 ? 1 : value >= 1 ? 2 : 6;
+  return `${new Intl.NumberFormat("en-US", {
+    maximumFractionDigits,
+  }).format(value)} ${unit}`;
 }
 
 function smoothPath(pts: P[], lo: number, hi: number) {
@@ -847,7 +853,7 @@ function smoothPath(pts: P[], lo: number, hi: number) {
 export const GENERATION_CHART_W = 320;
 export const GENERATION_CHART_H = 84;
 
-function GenerationChartImpl({ trend, accent, grid, muted, dark, progress, uid = "gen" }: GenerationChartProps) {
+function GenerationChartImpl({ trend, unit = "kWh", accent, grid, muted, dark, progress, uid = "gen" }: GenerationChartProps) {
   const W = GENERATION_CHART_W;
   const H = GENERATION_CHART_H;
   const x0 = 6;
@@ -903,7 +909,7 @@ function GenerationChartImpl({ trend, accent, grid, muted, dark, progress, uid =
         <G>
           <Circle cx={peak[0]} cy={peak[1]} r={2.4} fill={dotFill} stroke={accent} strokeWidth={1.4} />
           <SvgText x={peakX} y={peak[1] - 7} fill={muted} fontSize={7} fontWeight="600" textAnchor={peakAnchor}>
-            {`${fmtKwh(max)} kWh`}
+            {fmtGeneration(max, unit)}
           </SvgText>
         </G>
       )}

@@ -497,12 +497,16 @@ type Props = {
   consumptionData: Record<ConsumptionRange, ConsumptionEntry>;
   selectedConsumption: ConsumptionEntry;
   generationTrend: number[];
+  energyUnit: "Wh" | "kWh";
+  setEnergyUnit: (unit: "Wh" | "kWh") => void;
   setConsumptionRange: (range: ConsumptionRange) => void;
   rangeMenuOpen: boolean;
   setRangeMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
   stats: Stat[];
   openOverrides: () => void;
   installedTileCount?: number;
+  detectedTileCount?: number;
+  offlineTileIndexes?: number[];
   footsteps?: number;
   activeTile?: number | null;
   onOpenHeatmap?: () => void;
@@ -534,12 +538,16 @@ export function DashboardStats({
   consumptionData,
   selectedConsumption,
   generationTrend,
+  energyUnit,
+  setEnergyUnit,
   setConsumptionRange,
   rangeMenuOpen,
   setRangeMenuOpen,
   stats,
   openOverrides,
   installedTileCount = 0,
+  detectedTileCount = installedTileCount,
+  offlineTileIndexes = [],
   footsteps = 0,
   activeTile = null,
   onOpenHeatmap,
@@ -547,6 +555,11 @@ export function DashboardStats({
   onZoneToggle,
   smokeDetected = false,
 }: Props) {
+  const displayedGeneration =
+    energyUnit === "Wh"
+      ? selectedConsumption.kwh * 1000
+      : selectedConsumption.kwh;
+  const generationDecimals = energyUnit === "Wh" ? 2 : 6;
   const weather = useDashboardWeather();
   const [weatherClockMs, setWeatherClockMs] = React.useState(() => Date.now());
   React.useEffect(() => {
@@ -613,18 +626,6 @@ export function DashboardStats({
           <Animated.View
             style={[
               st.statsPop,
-              {
-                backgroundColor: c.surface,
-                borderColor: c.line,
-                borderWidth: 1,
-                borderRadius: scale(16),
-                padding: scale(12),
-                shadowColor: "#0A2A4A",
-                shadowOpacity: mode === "dark" ? 0.18 : 0.06,
-                shadowRadius: scale(10),
-                shadowOffset: { width: 0, height: 3 },
-                elevation: 2,
-              },
               {
                 opacity: statsPop,
                 transform: [
@@ -702,11 +703,31 @@ export function DashboardStats({
                 </View>
 
                 <View style={{ position: "relative" }}>
+                  <View
+                    pointerEvents="none"
+                    style={{
+                      position: "absolute",
+                      top: scale(8),
+                      right: scale(8),
+                      zIndex: 2,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: c.muted,
+                        fontSize: scale(8),
+                        fontFamily: fonts.semibold,
+                      }}
+                    >
+                      DETECTED {detectedTileCount} / {installedTileCount}
+                    </Text>
+                  </View>
                   <TileHeatScene
                     mode={mode}
                     isActive={isActive}
                     deviceStatus={deviceStatus}
                     installedTileCount={installedTileCount}
+                    offlineTileIndexes={offlineTileIndexes}
                     footsteps={footsteps}
                     batteryPct={batteryPct}
                     activeTile={activeTile}
@@ -758,10 +779,15 @@ export function DashboardStats({
                     <View style={st.hsKwhRow}>
                       <Text style={[st.hsKwh, { color: c.text }]}>
                         {isActive
-                          ? formatTelemetryValue(selectedConsumption.kwh, 4)
-                          : "0.0000"}
+                          ? formatTelemetryValue(
+                              displayedGeneration,
+                              generationDecimals,
+                            )
+                          : formatTelemetryValue(0, generationDecimals)}
                       </Text>
-                      <Text style={[st.hsKwhUnit, { color: c.text }]}>kWh</Text>
+                      <Text style={[st.hsKwhUnit, { color: c.text }]}>
+                        {energyUnit}
+                      </Text>
                     </View>
                   </View>
                   {isBatteryMode && (
@@ -1196,65 +1222,108 @@ export function DashboardStats({
                 Energy Generation
               </Text>
             </View>
-            <View style={st.statsFilterWrap}>
-              <Pressable
-                onPress={() => setRangeMenuOpen((open) => !open)}
-                style={[
-                  st.statsFilterButton,
-                  { backgroundColor: c.surface, borderColor: c.line },
-                ]}
-                accessibilityRole="button"
-                accessibilityLabel={`generation date range: ${selectedConsumption.label}`}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: scale(5) }}>
+              <View
+                accessibilityRole="radiogroup"
+                accessibilityLabel="Generation energy unit"
+                style={{
+                  flexDirection: "row",
+                  padding: scale(2),
+                  borderRadius: scale(8),
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: c.line,
+                  backgroundColor: c.surface,
+                }}
               >
-                <Ionicons
-                  name="calendar-outline"
-                  size={scale(11)}
-                  color={activeAccent}
-                />
-                <Text style={[st.statsFilterButtonText, { color: c.text }]}>
-                  {selectedConsumption.label}
-                </Text>
-                <Ionicons
-                  name={rangeMenuOpen ? "chevron-up" : "chevron-down"}
-                  size={scale(10)}
-                  color={c.muted}
-                />
-              </Pressable>
-              {rangeMenuOpen && (
-                <View
+                {(["Wh", "kWh"] as const).map((unit) => (
+                  <Pressable
+                    key={unit}
+                    onPress={() => setEnergyUnit(unit)}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected: energyUnit === unit }}
+                    accessibilityLabel={`Show generation in ${unit}`}
+                    style={{
+                      paddingHorizontal: scale(6),
+                      paddingVertical: scale(5),
+                      borderRadius: scale(6),
+                      backgroundColor:
+                        energyUnit === unit ? activeAccent : "transparent",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: energyUnit === unit ? "#FFFFFF" : c.muted,
+                        fontSize: scale(9),
+                        fontFamily: fonts.semibold,
+                      }}
+                    >
+                      {unit}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              <View style={st.statsFilterWrap}>
+                <Pressable
+                  onPress={() => setRangeMenuOpen((open) => !open)}
                   style={[
-                    st.statsFilterMenu,
+                    st.statsFilterButton,
                     { backgroundColor: c.surface, borderColor: c.line },
                   ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`generation date range: ${selectedConsumption.label}`}
                 >
-                  {(
-                    Object.keys(
-                      consumptionData,
-                    ) as (keyof typeof consumptionData)[]
-                  ).map((range) => (
-                    <Pressable
-                      key={range}
-                      onPress={() => {
-                        setConsumptionRange(range);
-                        setRangeMenuOpen(false);
-                      }}
-                      style={st.rangeOption}
-                    >
-                      <Text
-                        style={[
-                          st.rangeOptionText,
-                          {
-                            color:
-                              range === consumptionRange ? activeAccent : c.muted,
-                          },
-                        ]}
+                  <Ionicons
+                    name="calendar-outline"
+                    size={scale(11)}
+                    color={activeAccent}
+                  />
+                  <Text style={[st.statsFilterButtonText, { color: c.text }]}>
+                    {selectedConsumption.label}
+                  </Text>
+                  <Ionicons
+                    name={rangeMenuOpen ? "chevron-up" : "chevron-down"}
+                    size={scale(10)}
+                    color={c.muted}
+                  />
+                </Pressable>
+                {rangeMenuOpen && (
+                  <View
+                    style={[
+                      st.statsFilterMenu,
+                      { backgroundColor: c.surface, borderColor: c.line },
+                    ]}
+                  >
+                    {(
+                      Object.keys(
+                        consumptionData,
+                      ) as (keyof typeof consumptionData)[]
+                    ).map((range) => (
+                      <Pressable
+                        key={range}
+                        onPress={() => {
+                          setConsumptionRange(range);
+                          setRangeMenuOpen(false);
+                        }}
+                        style={st.rangeOption}
                       >
-                        {consumptionData[range].label}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </View>
-              )}
+                        <Text
+                          style={[
+                            st.rangeOptionText,
+                            {
+                              color:
+                                range === consumptionRange
+                                  ? activeAccent
+                                  : c.muted,
+                            },
+                          ]}
+                        >
+                          {consumptionData[range].label}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </View>
             </View>
           </View>
           <Card
@@ -1299,12 +1368,12 @@ export function DashboardStats({
                 <View>
                   <View style={st.balanceChartValueRow}>
                     <CountUpText
-                      value={selectedConsumption.kwh}
-                      decimals={4}
+                      value={displayedGeneration}
+                      decimals={generationDecimals}
                       style={[st.balanceChartValue, { color: c.text }]}
                     />
                     <Text style={[st.balanceChartValue, { color: c.text }]}>
-                      kWh
+                      {energyUnit}
                     </Text>
                   </View>
                   <Text style={[st.balanceChartPeriod, { color: c.muted }]}>
@@ -1347,6 +1416,7 @@ export function DashboardStats({
             >
               <GenerationChart
                 trend={generationTrend}
+                unit={energyUnit}
                 accent={activeAccent}
                 grid={c.line}
                 muted={c.muted}
