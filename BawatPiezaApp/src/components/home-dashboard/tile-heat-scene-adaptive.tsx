@@ -38,6 +38,7 @@ function scenePropsEqual(prev: SceneProps, next: SceneProps) {
     prev.deviceStatus === next.deviceStatus &&
     prev.visualizationOnly === next.visualizationOnly &&
     prev.installedTileCount === next.installedTileCount &&
+    sameList(prev.offlineTileIndexes, next.offlineTileIndexes) &&
     prev.footsteps === next.footsteps &&
     prev.activeTile === next.activeTile &&
     prev.powerMode === next.powerMode &&

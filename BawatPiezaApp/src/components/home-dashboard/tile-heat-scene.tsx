@@ -50,7 +50,6 @@ const TILE_H = 0.07;
 const MARGIN = 0.16;
 // a cell is ONE triangular tile; 2 triangles = 1 box tile
 const MAX_CELLS = 24;
-const PLACEHOLDER_CELLS = 12;
 const MAX_ROOMS = 8;
 const ROOM_W = 1.8;
 const ROOM_D = 1.5;
@@ -447,6 +446,7 @@ type Props = {
   deviceStatus: "Connecting..." | "Online" | "Offline";
   visualizationOnly?: boolean;
   installedTileCount: number;
+  offlineTileIndexes?: number[];
   footsteps: number;
   batteryPct: number | null;
   activeTile: number | null;
@@ -472,6 +472,7 @@ export function TileHeatScene({
   deviceStatus,
   visualizationOnly = false,
   installedTileCount,
+  offlineTileIndexes = [],
   footsteps,
   batteryPct,
   activeTile,
@@ -490,7 +491,8 @@ export function TileHeatScene({
     [installedTileCount, isActive],
   );
   const n = traffic.length;
-  const cells = n > 0 ? Math.min(MAX_CELLS, n) : PLACEHOLDER_CELLS;
+  const cells = Math.min(MAX_CELLS, Math.max(0, installedTileCount));
+  const layoutCells = Math.max(cells, 1);
 
   const cellTraffic = useMemo(
     () =>
@@ -509,8 +511,8 @@ export function TileHeatScene({
     .slice(0, MAX_ROOMS)
     .map((b) => isHubOnline && b && powerMode !== "shutdown");
   const world = useMemo(
-    () => buildWorld(cells, roomList.length),
-    [cells, roomList.length],
+    () => buildWorld(layoutCells, roomList.length),
+    [layoutCells, roomList.length],
   );
   const worldRef = useRef<World>(world);
   const trafficRef = useRef<number[]>(cellTraffic);
@@ -781,7 +783,9 @@ export function TileHeatScene({
     const pressed = pressedCell === k;
     const z = SLAB_H - (pressed ? 0.05 : 0);
     const zt = z + TILE_H;
-    const color = getHeatmapTileColor(cellTraffic[k]);
+    const color = offlineTileIndexes.includes(k)
+      ? SHUTDOWN_RED
+      : getHeatmapTileColor(cellTraffic[k]);
     const faces: Face[] = [];
 
     for (let i = 0; i < 3 && (!interacting || pressed); i += 1) {
