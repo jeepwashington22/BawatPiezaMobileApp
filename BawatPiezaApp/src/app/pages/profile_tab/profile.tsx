@@ -1,16 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Image, Pressable, StyleSheet, Switch, View, Modal } from 'react-native';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, DeviceEventEmitter, Image, Pressable, StyleSheet, Switch, View, Modal } from 'react-native';
 import { AppText as Text } from '../../../components/app-text';
 import { useUiAlert } from '../../../components/ui-alert';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import { useRouter, usePathname, type Href } from 'expo-router';
+import { useRouter, usePathname, useFocusEffect, type Href } from 'expo-router';
 import { ScreenShell } from '../../../components/screen-shell';
 import { TileLoader } from '../../../components/tile-loader';
 import { supabase, signOut } from '../../../lib/supabase';
 import { apiFetch } from '../../../lib/api';
 import { useTheme, fonts, type ThemeColors } from '../../../theme';
 import { useAppTour } from '../../../hooks/use-app-tour';
+import { UTILITY_PROVIDER_CHANGED_EVENT } from '../../../lib/utility-providers';
 
 const MUTED = 'rgba(10, 42, 74, 0.62)';
 const LINE = 'rgba(10, 42, 74, 0.1)';
@@ -47,8 +48,7 @@ const SECTIONS: HubSection[] = [
   {
     title: 'UTILITY & RATES',
     items: [
-      { icon: 'wifi-outline', label: 'Meralco', sub: 'Current Provider', href: '/pages/preferences' },
-      { icon: 'flash-outline', label: 'Electricity Rate', sub: 'Auto-synced from database', href: '/pages/energy' },
+      { icon: 'business-outline', label: 'Utility Provider', sub: 'Choose your local DU or cooperative', href: '/pages/profile_tab/utility-provider' },
     ],
   },
   {
@@ -80,6 +80,7 @@ export default function ProfileScreen() {
   const [email, setEmail] = useState<string | null>(null);
   const [fullName, setFullName] = useState<string | null>(null);
   const [role, setRole] = useState<string | null>(null);
+  const [activeUtilityRate, setActiveUtilityRate] = useState<string | null>(null);
   const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   // Photo picked in the image picker, waiting for the user to confirm in the
@@ -89,6 +90,7 @@ export default function ProfileScreen() {
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
   const [updatingTwoFactor, setUpdatingTwoFactor] = useState(false);
   const [accessSummary, setAccessSummary] = useState<AccessSummary | null>(null);
+  const [publicHubId, setPublicHubId] = useState<string | null>(null);
   const { restartTour } = useAppTour();
   const pathname = usePathname();
   // Guards the replay action while we hop back to the dashboard, so a double
@@ -151,7 +153,7 @@ export default function ProfileScreen() {
           }
           const { data: rows, error: profErr } = await supabase
             .from('user_accounts')
-            .select('firstname, lastname, role')
+            .select('firstname, lastname, role, utility_provider_code')
             .eq('id', userData.user.id)
             .maybeSingle();
           if (!profErr && rows) {
@@ -159,6 +161,15 @@ export default function ProfileScreen() {
               [rows.firstname, rows.lastname].filter(Boolean).join(' ') || null,
             );
             setRole(rows.role ?? null);
+            const { data: provider, error: providerError } = await supabase
+              .from('utility_providers')
+              .select('rate_per_kwh')
+              .eq('code', rows.utility_provider_code ?? 'MERALCO')
+              .maybeSingle();
+            if (providerError) {
+              console.warn('[profile] failed to load active utility rate', providerError);
+            }
+            if (provider) setActiveUtilityRate(`₱${Number(provider.rate_per_kwh).toFixed(2)} / kWh`);
           }
         }
       } catch {
@@ -167,6 +178,59 @@ export default function ProfileScreen() {
         setLoading(false);
       }
     })();
+  }, []);
+
+  useFocusEffect(useCallback(() => {
+    if (!userId) return;
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+        if (sessionError) throw sessionError;
+        const token = sessionData.session?.access_token;
+        if (!token) return;
+
+        const response = await apiFetch('/accounts/device-access', {
+          headers: { Authorization: `Bearer ${token}` },
+          timeoutMs: 6_000,
+        });
+        if (!response.ok) {
+          throw new Error(`Device access lookup failed (${response.status}).`);
+        }
+        const access = (await response.json()) as {
+          access_granted?: boolean;
+          hub_id?: string | null;
+          can_unlink?: boolean;
+        };
+        if (cancelled) return;
+
+        if (!access.access_granted || !access.hub_id || access.can_unlink !== true) {
+          setPublicHubId(null);
+          return;
+        }
+
+        setPublicHubId(access.hub_id);
+      } catch (error) {
+        console.warn('[profile] failed to load public hub access', error);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [userId]));
+
+  useEffect(() => {
+    const subscription = DeviceEventEmitter.addListener(
+      UTILITY_PROVIDER_CHANGED_EVENT,
+      (provider: { rate_per_kwh?: number }) => {
+        if (typeof provider.rate_per_kwh === 'number') {
+          setActiveUtilityRate(`₱${provider.rate_per_kwh.toFixed(2)} / kWh`);
+        }
+      },
+    );
+    return () => subscription.remove();
   }, []);
 
   const sections = SECTIONS.map((section) => ({
@@ -347,13 +411,34 @@ export default function ProfileScreen() {
               </View>
               {b.label === 'Connection' ? (
                 <View style={styles.onlineState}><View style={styles.onlineDot} /><Text style={styles.onlineText}>Online</Text></View>
-              ) : b.label === 'Electricity Rate' ? (
-                <View style={styles.rateState}><Text style={styles.rateValue}>₱9.25 / kWh</Text><Text style={styles.rateActive}>ACTIVE</Text></View>
+              ) : b.label === 'Utility Provider' ? (
+                <View style={styles.rateState}><Text style={styles.rateValue}>{activeUtilityRate ?? '—'}</Text><Text style={styles.rateActive}>ACTIVE</Text></View>
               ) : <Ionicons name="chevron-forward" size={17} color={MUTED} />}
             </Pressable>
           ))}
         </View>
       ))}
+
+      {publicHubId ? (
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>PUBLIC TRANSPARENCY</Text>
+          <Pressable
+            onPress={() => router.push('/pages/profile_tab/public-transparency')}
+            style={({ pressed }) => [styles.hubBtn, pressed && { opacity: 0.7 }]}
+            accessibilityRole="button"
+            accessibilityLabel="Manage public transparency link"
+          >
+            <View style={styles.hubIcon}>
+              <Ionicons name="link-outline" size={18} color={c.text} />
+            </View>
+            <View style={styles.hubText}>
+              <Text style={styles.hubLabel}>Public transparency link</Text>
+              <Text style={styles.hubSub}>Generate or revoke your hub&apos;s public page</Text>
+            </View>
+            <Ionicons name="chevron-forward" size={17} color={MUTED} />
+          </Pressable>
+        </View>
+      ) : null}
 
       {/* Quick tour replay — the same five-step walkthrough shown on first run. */}
       <View style={styles.section}>

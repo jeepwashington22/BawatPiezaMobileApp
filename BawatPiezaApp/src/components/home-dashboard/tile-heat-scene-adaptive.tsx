@@ -43,6 +43,7 @@ function scenePropsEqual(prev: SceneProps, next: SceneProps) {
     prev.activeTile === next.activeTile &&
     prev.powerMode === next.powerMode &&
     prev.roomSwitchDisabled === next.roomSwitchDisabled &&
+    prev.holiday === next.holiday &&
     sameCallouts(prev.callouts, next.callouts) &&
     roundOrNull(prev.batteryPct) === roundOrNull(next.batteryPct) &&
     roundOrNull(prev.gridVoltage) === roundOrNull(next.gridVoltage) &&

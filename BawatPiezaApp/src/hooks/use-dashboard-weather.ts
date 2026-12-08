@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AppState } from "react-native";
 import * as Location from "expo-location";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
@@ -6,8 +7,12 @@ import {
   type DashboardWeatherReport,
 } from "../lib/weather";
 
-const WEATHER_CACHE_KEY = "bawatpieza_dashboard_weather:v2";
-const WEATHER_CACHE_TTL_MS = 15 * 60 * 1000;
+const WEATHER_CACHE_KEY = "bawatpieza_dashboard_weather:v3";
+/** Rain changes fast, so a forecast is only "fresh" for 10 minutes... */
+const WEATHER_CACHE_TTL_MS = 10 * 60 * 1000;
+/** ...and is not shown at all once it is older than an hour. */
+const WEATHER_CACHE_MAX_AGE_MS = 60 * 60 * 1000;
+const WEATHER_AUTO_REFRESH_MS = 10 * 60 * 1000;
 
 export type LocatedDashboardWeatherReport = DashboardWeatherReport & {
   locationLabel: string;
@@ -39,12 +44,19 @@ function isLocatedWeatherReport(
     "windSpeedKmh",
     "maximumWindKmh",
     "cloudCoverPct",
+    "rainRateMmH",
+    "precipitationNowPct",
+    "humidityPct",
+    "feelsLikeC",
+    "windGustKmh",
   ];
   const stringFields = [
     "date",
     "currentCondition",
     "forecastCondition",
     "locationLabel",
+    "rainIntensity",
+    "windLevel",
   ];
   return (
     stringFields.every((field) => typeof value[field] === "string") &&
@@ -56,6 +68,7 @@ function isLocatedWeatherReport(
     typeof value.isRainy === "boolean" &&
     typeof value.isDay === "boolean" &&
     typeof value.isThunderstorm === "boolean" &&
+    typeof value.rainStartingSoon === "boolean" &&
     (value.timeZone === null || typeof value.timeZone === "string") &&
     (value.sunriseTime === null || typeof value.sunriseTime === "string") &&
     (value.sunsetTime === null || typeof value.sunsetTime === "string") &&
@@ -101,6 +114,8 @@ export function useDashboardWeather() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const requestId = useRef(0);
   const refreshInProgress = useRef(false);
+  const hasReport = useRef(false);
+  hasReport.current = state.status === "ready";
 
   const refresh = useCallback(async () => {
     if (refreshInProgress.current) return;
@@ -124,9 +139,22 @@ export function useDashboardWeather() {
         );
       }
 
-      const location = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.High,
-      });
+      // Weather does not need GPS-grade accuracy; Balanced (~100 m) is much
+      // faster and works indoors. Fall back to the last known fix if needed.
+      let location: Location.LocationObject | null = null;
+      try {
+        location = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        });
+      } catch (error) {
+        console.warn("[dashboard weather] Live position failed", error);
+        location = await Location.getLastKnownPositionAsync({
+          maxAge: 30 * 60 * 1000,
+        });
+      }
+      if (!location) {
+        throw new Error("Could not determine your location. Try again.");
+      }
       let locationLabel = formatCoordinates(
         location.coords.latitude,
         location.coords.longitude,
@@ -192,7 +220,7 @@ export function useDashboardWeather() {
           const parsed: unknown = JSON.parse(cachedValue);
           if (isCachedWeatherReport(parsed)) {
             const cacheAgeMs = Date.now() - parsed.cachedAtMs;
-            if (cacheAgeMs >= 0) {
+            if (cacheAgeMs >= 0 && cacheAgeMs < WEATHER_CACHE_MAX_AGE_MS) {
               if (active) {
                 setState({ status: "ready", report: parsed.report });
               }
@@ -214,6 +242,23 @@ export function useDashboardWeather() {
     return () => {
       active = false;
       requestId.current += 1;
+    };
+  }, [refresh]);
+
+  // Keep the sky honest while the screen stays open: refresh every 10 minutes
+  // and whenever the app comes back to the foreground.
+  useEffect(() => {
+    // Only auto-refresh once a report exists, so a denied location
+    // permission never re-prompts in the background.
+    const timer = setInterval(() => {
+      if (hasReport.current) void refresh();
+    }, WEATHER_AUTO_REFRESH_MS);
+    const subscription = AppState.addEventListener("change", (next) => {
+      if (next === "active" && hasReport.current) void refresh();
+    });
+    return () => {
+      clearInterval(timer);
+      subscription.remove();
     };
   }, [refresh]);
 

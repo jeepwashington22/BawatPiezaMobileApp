@@ -3,6 +3,7 @@ import {
   useState,
   useEffect,
   useCallback,
+  useRef,
   type ReactNode,
 } from "react";
 import {
@@ -25,7 +26,6 @@ import { ScreenShell } from "../../components/screen-shell";
 import {
   brandAccent,
   Card,
-  LiveDot,
   SectionHead,
   scale,
 } from "../../components/glass-ui";
@@ -36,6 +36,7 @@ import {
   HeatmapTileMaintenanceOverlay,
   type MaintenanceTile,
 } from "../../components/HeatmapTileMaintenanceOverlay";
+import { TileLoader } from "../../components/tile-loader";
 
 /* ------------------------------- reference data --------------------------- */
 
@@ -76,7 +77,6 @@ function createTiles(count: number): TileDatum[] {
   });
 }
 
-const TILE_ORANGE = "#F97316";
 const PREDICTIVE = [
   {
     tile: "Tile 2",
@@ -193,29 +193,6 @@ function Segmented({
   );
 }
 
-/* ------------------------------ tile rendering ------------------------------ */
-
-function HeatSurface({ children }: { children: ReactNode }) {
-  const { colors: c, mode } = useTheme();
-
-  return (
-    <View
-      style={[
-        styles.heatSurface,
-        { backgroundColor: c.surface, borderColor: c.line },
-      ]}
-    >
-      <View
-        style={[
-          styles.heatSurfaceAccent,
-          { backgroundColor: brandAccent(mode) },
-        ]}
-      />
-      <View style={styles.heatGridContent}>{children}</View>
-    </View>
-  );
-}
-
 /* --------------------------------- screen ---------------------------------- */
 
 export default function HeatmapScreen() {
@@ -225,13 +202,16 @@ export default function HeatmapScreen() {
   const [kineticLogs, setKineticLogs] = useState<KineticLog[]>([]);
   const [installedTileCount, setInstalledTileCount] = useState(0);
   const [tileSetupLoaded, setTileSetupLoaded] = useState(false);
+  const [systemDataLoaded, setSystemDataLoaded] = useState(false);
   const [maintenanceTiles, setMaintenanceTiles] = useState<MaintenanceTile[]>([]);
   const [liveTelemetry, setLiveTelemetry] = useState<HubTelemetry | null>(null);
   const [selectedLog, setSelectedLog] = useState<KineticLog | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [mqttStatus, setMqttStatus] = useState<
-    "Connecting..." | "Live" | "Offline"
-  >("Connecting...");
+  const [mqttCheckComplete, setMqttCheckComplete] = useState(false);
+  const connectMQTTRef =
+    useRef<(() => Promise<Paho.Client | null>) | null>(null);
+  const hubHeartbeatTimerRef =
+    useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // NEW: State to store the active diagnostic rules loaded from DB
   const [systemRules, setSystemRules] = useState({
@@ -251,13 +231,10 @@ export default function HeatmapScreen() {
       })),
     [installedTileCount, maintenanceTiles],
   );
-  const flaggedCount = tiles.filter(
-    (t) => t.traffic >= systemRules.floor,
-  ).length;
-
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
+      setTileSetupLoaded(false);
 
       const loadInstalledTileCount = async () => {
         let count = 0;
@@ -396,6 +373,8 @@ export default function HeatmapScreen() {
         }
       } catch (error) {
         console.error("Failed to load system data", error);
+      } finally {
+        if (!cancelled) setSystemDataLoaded(true);
       }
     };
 
@@ -428,25 +407,44 @@ export default function HeatmapScreen() {
 
   // === MQTT CONNECTION ENGINE (WITH AUTO-RECONNECT) ===
   const connectMQTT = useCallback(async () => {
-    setMqttStatus("Connecting...");
     let client: Paho.Client | null = null;
+
+    const stopHubHeartbeat = () => {
+      if (hubHeartbeatTimerRef.current) {
+        clearTimeout(hubHeartbeatTimerRef.current);
+      }
+      hubHeartbeatTimerRef.current = null;
+    };
+
+    const startHubHeartbeat = () => {
+      stopHubHeartbeat();
+      hubHeartbeatTimerRef.current = setTimeout(() => {
+        hubHeartbeatTimerRef.current = null;
+        setMqttCheckComplete(true);
+        setRefreshing(false);
+      }, 5000);
+    };
 
     try {
       const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
       if (!hubId) {
-        setMqttStatus("Offline");
+        setMqttCheckComplete(true);
         setRefreshing(false);
-        return;
+        return null;
       }
 
+      const cleanHubId = hubId.replace(/:/g, "").toLowerCase();
+      const telemetryTopic = `bawatpieza/devices/${cleanHubId}/telemetry`;
+      const statusTopic = `bawatpieza/devices/${cleanHubId}/status`;
       const clientId = `app-client-${Math.random().toString(16).substring(2, 8)}`;
       client = new Paho.Client("broker.hivemq.com", 8884, clientId);
 
       client.onConnectionLost = (responseObject: { errorCode?: number }) => {
-        setMqttStatus("Offline");
+        stopHubHeartbeat();
+        setMqttCheckComplete(true);
         if (responseObject.errorCode !== 0) {
           setTimeout(() => {
-            connectMQTT();
+            if (connectMQTTRef.current) void connectMQTTRef.current();
           }, 4000);
         }
       };
@@ -454,6 +452,24 @@ export default function HeatmapScreen() {
       client.onMessageArrived = (message: Paho.Message) => {
         try {
           const data = JSON.parse(message.payloadString);
+
+          if (message.destinationName === statusTopic) {
+            if (data.status === "offline") {
+              stopHubHeartbeat();
+              setMqttCheckComplete(true);
+              setRefreshing(false);
+            } else if (data.status === "online") {
+              setMqttCheckComplete(true);
+              setRefreshing(false);
+              startHubHeartbeat();
+            }
+            return;
+          }
+
+          if (message.destinationName !== telemetryTopic) return;
+          setMqttCheckComplete(true);
+          setRefreshing(false);
+          startHubHeartbeat();
 
           // FOOTSTEP EVENT PAYLOAD
           if (data.event === "footstep") {
@@ -503,22 +519,30 @@ export default function HeatmapScreen() {
               batPct: data.bat_pct ?? 0,
             });
           }
-        } catch (error) {
+        } catch {
           // Ignore malformed JSON
         }
       };
 
       client.connect({
         onSuccess: () => {
-          setMqttStatus("Live");
           setRefreshing(false);
-          client?.subscribe(`bawatpieza/devices/${hubId}/telemetry`);
+          try {
+            client?.subscribe(statusTopic);
+            client?.subscribe(telemetryTopic);
+            startHubHeartbeat();
+          } catch (error) {
+            console.error("[heatmap] failed to subscribe to hub topics", error);
+            stopHubHeartbeat();
+            setMqttCheckComplete(true);
+          }
         },
         onFailure: () => {
-          setMqttStatus("Offline");
+          stopHubHeartbeat();
+          setMqttCheckComplete(true);
           setRefreshing(false);
           setTimeout(() => {
-            connectMQTT();
+            if (connectMQTTRef.current) void connectMQTTRef.current();
           }, 4000);
         },
         useSSL: true,
@@ -526,7 +550,9 @@ export default function HeatmapScreen() {
         timeout: 10,
       });
     } catch (error) {
-      setMqttStatus("Offline");
+      console.warn("[heatmap] MQTT connection failed", error);
+      stopHubHeartbeat();
+      setMqttCheckComplete(true);
       setRefreshing(false);
     }
 
@@ -541,11 +567,17 @@ export default function HeatmapScreen() {
   useEffect(() => {
     let activeClient: Paho.Client | null = null;
 
-    connectMQTT().then((client) => {
+    connectMQTTRef.current = connectMQTT;
+    void Promise.resolve().then(connectMQTT).then((client) => {
       if (client) activeClient = client;
     });
 
     return () => {
+      connectMQTTRef.current = null;
+      if (hubHeartbeatTimerRef.current) {
+        clearTimeout(hubHeartbeatTimerRef.current);
+        hubHeartbeatTimerRef.current = null;
+      }
       if (activeClient && activeClient.isConnected()) {
         activeClient.disconnect();
       }
@@ -566,6 +598,28 @@ export default function HeatmapScreen() {
       microJoules,
     };
   }, [selectedLog]);
+
+  if (
+    !tileSetupLoaded ||
+    !systemDataLoaded ||
+    !mqttCheckComplete
+  ) {
+    return (
+      <ScreenShell
+        title="Heatmap"
+        showBack
+        showNoDeviceNotice
+        scroll={false}
+      >
+        <View style={styles.pageLoading}>
+          <TileLoader
+            label="Loading heatmap data..."
+            size="md"
+          />
+        </View>
+      </ScreenShell>
+    );
+  }
 
   return (
     <ScreenShell title="Heatmap" showBack showNoDeviceNotice>
@@ -608,16 +662,6 @@ export default function HeatmapScreen() {
             </View>
             <Text
               style={{
-                color: c.text,
-                fontSize: scale(18),
-                fontFamily: fonts.extrabold,
-                letterSpacing: -0.3,
-              }}
-            >
-              Gate Pathway
-            </Text>
-            <Text
-              style={{
                 color:
                   mode === "dark"
                     ? "rgba(237,242,250,0.55)"
@@ -633,18 +677,9 @@ export default function HeatmapScreen() {
         </FadeIn>
 
         <FadeIn delay={160}>
-          <HeatSurface>
+          <View style={styles.heatGridContent}>
             <View style={styles.grid}>
-              {!tileSetupLoaded ? (
-                <Text
-                  style={[
-                    styles.tileSetupMessage,
-                    { color: c.textSoft },
-                  ]}
-                >
-                  Loading installed tile setup...
-                </Text>
-              ) : tiles.length === 0 ? (
+              {tiles.length === 0 ? (
                 <View style={{ alignItems: "center" }}>
                   <Text
                     style={[
@@ -695,7 +730,7 @@ export default function HeatmapScreen() {
               configuredTiles={tiles}
               onTileHealthChange={onTileHealthChange}
             />
-          </HeatSurface>
+          </View>
         </FadeIn>
 
         {/* ==================== VIEW ONLY MODE ==================== */}
@@ -779,10 +814,6 @@ export default function HeatmapScreen() {
                         : "No triangular tile setup found. Complete Device Setup to configure the heatmap."}
                     </Text>
                   </View>
-                  <View style={styles.statusBadge}>
-                    <LiveDot color="#22C55E" />
-                    <Text style={styles.statusBadgeText}>Optimal</Text>
-                  </View>
                 </View>
               </Card>
             </View>
@@ -792,25 +823,6 @@ export default function HeatmapScreen() {
         {/* ==================== DIAGNOSTIC MODE ==================== */}
         {viewMode === "diagnostic" && (
           <FadeIn delay={240}>
-            <View style={styles.diagSummary}>
-              <LiveDot
-                color={mqttStatus === "Live" ? "#22C55E" : TILE_ORANGE}
-              />
-              <Text
-                style={{
-                  color: c.textSoft,
-                  fontSize: scale(10),
-                  fontFamily: fonts.semibold,
-                }}
-              >
-                {mqttStatus === "Live"
-                  ? liveTelemetry
-                    ? `Live Hub: ${liveTelemetry.dynV}V | ${liveTelemetry.dynA}A (${liveTelemetry.dynW}W)`
-                    : `Receiving telemetry from ${flaggedCount} active tiles`
-                  : `MQTT Status: ${mqttStatus}`}
-              </Text>
-            </View>
-
             <View style={{ marginTop: scale(16) }}>
               {/* Header Row with Archive Action Button */}
               <View style={styles.feedHeaderRow}>
@@ -1258,6 +1270,11 @@ export default function HeatmapScreen() {
 }
 
 const styles = StyleSheet.create({
+  pageLoading: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   segWrap: {
     flexDirection: "row",
     padding: scale(3),
@@ -1322,25 +1339,6 @@ const styles = StyleSheet.create({
     fontSize: scale(10),
     fontFamily: fonts.extrabold,
   },
-  heatSurface: {
-    position: "relative",
-    overflow: "hidden",
-    borderRadius: scale(15),
-    paddingHorizontal: scale(8),
-    paddingVertical: scale(8),
-    borderWidth: 1,
-    shadowColor: "#0A2A4A",
-    shadowOpacity: 0.08,
-    shadowRadius: scale(8),
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 2,
-  },
-  heatSurfaceAccent: {
-    height: scale(3),
-    marginHorizontal: scale(-8),
-    marginTop: scale(-8),
-    marginBottom: scale(7),
-  },
   heatGridContent: {
     position: "relative",
     width: "88%",
@@ -1377,26 +1375,6 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-  },
-  statusBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: scale(4),
-    backgroundColor: "rgba(34,197,94,0.15)",
-    paddingHorizontal: scale(8),
-    paddingVertical: scale(4),
-    borderRadius: scale(10),
-  },
-  statusBadgeText: {
-    fontSize: scale(9),
-    fontFamily: fonts.bold,
-    color: "#22C55E",
-  },
-  diagSummary: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: scale(8),
-    marginTop: scale(10),
   },
   feedHeaderRow: {
     flexDirection: "row",

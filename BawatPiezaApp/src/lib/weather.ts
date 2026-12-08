@@ -1,5 +1,13 @@
 export type SkyKind = "sunny" | "rainy" | "breezy";
 
+/**
+ * How hard it is raining right now (mm of rain per hour):
+ * light < 2.5, moderate 2.5-7.6, heavy 7.6-20, intense >= 20.
+ */
+export type RainIntensity = "none" | "light" | "moderate" | "heavy" | "intense";
+
+export type WindLevel = "calm" | "breezy" | "windy" | "strong";
+
 export type DashboardWeatherReport = {
   date: string;
   currentCondition: string;
@@ -9,8 +17,19 @@ export type DashboardWeatherReport = {
   maximumTemperatureC: number;
   precipitationProbability: number;
   isRainy: boolean;
+  /** Rain falling right now, estimated in mm/h from the 15-minute nowcast. */
+  rainRateMmH: number;
+  rainIntensity: RainIntensity;
+  /** Rain is forecast within the next 30 minutes but is not falling yet. */
+  rainStartingSoon: boolean;
+  /** Probability of rain for the current hour (not the whole day). */
+  precipitationNowPct: number;
+  humidityPct: number;
+  feelsLikeC: number;
   /** Current wind speed at 10 m, km/h. */
   windSpeedKmh: number;
+  windGustKmh: number;
+  windLevel: WindLevel;
   /** Strongest wind forecast for today, km/h. */
   maximumWindKmh: number;
   /** 0-100. Drives how much cloud the sky scene draws. */
@@ -30,10 +49,12 @@ export type SolarClockState = {
   nightProgress: number;
 };
 
-/** Breezy when it is blowing now, or when today's peak wind is clearly strong. */
+/** Breezy only when it is blowing NOW (sustained wind or gusts). */
 const BREEZY_NOW_KMH = 20;
-const BREEZY_PEAK_KMH = 30;
-const RAIN_SCENE_PROBABILITY_THRESHOLD = 50;
+const BREEZY_GUST_KMH = 35;
+/** Below this the "rain" is a trace, not worth drawing. */
+const WET_THRESHOLD_MMH = 0.1;
+const API_TIMEOUT_MS = 12_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
@@ -170,15 +191,68 @@ function isRainCode(code: number): boolean {
   );
 }
 
-function pickSky(
-  isRainy: boolean,
-  windSpeedKmh: number,
-  maximumWindKmh: number,
-): SkyKind {
-  if (isRainy) return "rainy";
-  if (windSpeedKmh >= BREEZY_NOW_KMH || maximumWindKmh >= BREEZY_PEAK_KMH) {
-    return "breezy";
+/** Lowest believable intensity for a WMO code, so a "Heavy rain" code never draws as a drizzle. */
+function intensityFloorForCode(code: number): RainIntensity {
+  if (code === 51 || code === 56 || code === 61 || code === 66 || code === 80) {
+    return "light";
   }
+  if (code === 53 || code === 63 || code === 81) return "moderate";
+  if (code === 55 || code === 57 || code === 65 || code === 67) return "heavy";
+  if (code === 82) return "intense";
+  if (code === 95) return "moderate";
+  if (code === 96 || code === 99) return "heavy";
+  return "none";
+}
+
+const INTENSITY_ORDER: RainIntensity[] = [
+  "none",
+  "light",
+  "moderate",
+  "heavy",
+  "intense",
+];
+
+export function rainIntensityFromRate(mmPerHour: number): RainIntensity {
+  if (mmPerHour < WET_THRESHOLD_MMH) return "none";
+  if (mmPerHour < 2.5) return "light";
+  if (mmPerHour < 7.6) return "moderate";
+  if (mmPerHour < 20) return "heavy";
+  return "intense";
+}
+
+function maxIntensity(a: RainIntensity, b: RainIntensity): RainIntensity {
+  return INTENSITY_ORDER.indexOf(a) >= INTENSITY_ORDER.indexOf(b) ? a : b;
+}
+
+/** 0-1 value the sky scene uses to scale how many drops it draws. */
+export function rainIntensityScale(intensity: RainIntensity): number {
+  if (intensity === "light") return 0.3;
+  if (intensity === "moderate") return 0.55;
+  if (intensity === "heavy") return 0.8;
+  if (intensity === "intense") return 1;
+  return 0;
+}
+
+export function rainIntensityLabel(intensity: RainIntensity): string {
+  if (intensity === "light") return "Light rain";
+  if (intensity === "moderate") return "Moderate rain";
+  if (intensity === "heavy") return "Heavy rain";
+  if (intensity === "intense") return "Intense rain";
+  return "No rain";
+}
+
+export function windLevelFromSpeed(windKmh: number, gustKmh: number): WindLevel {
+  const effective = Math.max(windKmh, gustKmh * 0.7);
+  if (effective >= 50) return "strong";
+  if (effective >= 32) return "windy";
+  if (effective >= BREEZY_NOW_KMH || gustKmh >= BREEZY_GUST_KMH) return "breezy";
+  return "calm";
+}
+
+/** Rain beats wind beats sun, and only what is happening NOW counts. */
+function pickSky(isWetNow: boolean, windLevel: WindLevel): SkyKind {
+  if (isWetNow) return "rainy";
+  if (windLevel !== "calm") return "breezy";
   return "sunny";
 }
 
@@ -188,19 +262,74 @@ export function skyLabel(sky: SkyKind): string {
   return "Sunny";
 }
 
+async function fetchJson(url: string, attempts = 2): Promise<unknown> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { "Cache-Control": "no-cache" },
+      });
+      if (!response.ok) {
+        throw new Error(
+          `Weather forecast request failed (HTTP ${response.status}).`,
+        );
+      }
+      return await response.json();
+    } catch (error) {
+      lastError = error;
+      if (attempt + 1 < attempts) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Could not reach the weather service.");
+}
+
+function numberAt(list: unknown, index: number): number | null {
+  return Array.isArray(list) && index >= 0 && index < list.length
+    ? readNumber(list[index])
+    : null;
+}
+
 export async function fetchDashboardWeather(
   latitude: number,
   longitude: number,
 ): Promise<DashboardWeatherReport> {
   const url = new URL("https://api.open-meteo.com/v1/forecast");
-  url.searchParams.set("latitude", String(latitude));
-  url.searchParams.set("longitude", String(longitude));
+  url.searchParams.set("latitude", latitude.toFixed(4));
+  url.searchParams.set("longitude", longitude.toFixed(4));
   url.searchParams.set("temperature_unit", "celsius");
   url.searchParams.set("wind_speed_unit", "kmh");
+  url.searchParams.set("precipitation_unit", "mm");
   url.searchParams.set(
     "current",
-    "temperature_2m,weather_code,wind_speed_10m,cloud_cover,is_day",
+    [
+      "temperature_2m",
+      "apparent_temperature",
+      "relative_humidity_2m",
+      "is_day",
+      "precipitation",
+      "rain",
+      "showers",
+      "weather_code",
+      "cloud_cover",
+      "wind_speed_10m",
+      "wind_gusts_10m",
+    ].join(","),
   );
+  // 15-minute nowcast: the closest thing to "is it raining right now".
+  url.searchParams.set("minutely_15", "precipitation");
+  url.searchParams.set("past_minutely_15", "2");
+  url.searchParams.set("forecast_minutely_15", "4");
+  url.searchParams.set("hourly", "precipitation_probability,precipitation");
+  url.searchParams.set("forecast_hours", "2");
   url.searchParams.set(
     "daily",
     "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max,sunrise,sunset",
@@ -208,40 +337,26 @@ export async function fetchDashboardWeather(
   url.searchParams.set("timezone", "auto");
   url.searchParams.set("forecast_days", "1");
 
-  const response = await fetch(url.toString());
-  if (!response.ok) {
-    throw new Error(`Weather forecast request failed (HTTP ${response.status}).`);
-  }
-
-  const payload: unknown = await response.json();
+  const payload = await fetchJson(url.toString());
   if (!isRecord(payload) || !isRecord(payload.current) || !isRecord(payload.daily)) {
     throw new Error("The weather service returned an invalid forecast.");
   }
+  const current = payload.current;
 
-  const currentTemperatureC = readNumber(payload.current.temperature_2m);
-  const currentWeatherCode = readNumber(payload.current.weather_code);
+  const currentTemperatureC = readNumber(current.temperature_2m);
+  const currentWeatherCode = readNumber(current.weather_code);
   const dates = payload.daily.time;
-  const codes = payload.daily.weather_code;
-  const maximums = payload.daily.temperature_2m_max;
-  const minimums = payload.daily.temperature_2m_min;
-  const probabilities = payload.daily.precipitation_probability_max;
-  const peakWinds = payload.daily.wind_speed_10m_max;
-  const sunrises = payload.daily.sunrise;
-  const sunsets = payload.daily.sunset;
   const timeZone =
     typeof payload.timezone === "string" ? payload.timezone : null;
   const date =
     Array.isArray(dates) && typeof dates[0] === "string" ? dates[0] : null;
-  const code = Array.isArray(codes) ? readNumber(codes[0]) : null;
-  const maximumTemperatureC = Array.isArray(maximums)
-    ? readNumber(maximums[0])
-    : null;
-  const minimumTemperatureC = Array.isArray(minimums)
-    ? readNumber(minimums[0])
-    : null;
-  const precipitationProbability = Array.isArray(probabilities)
-    ? readNumber(probabilities[0])
-    : null;
+  const code = numberAt(payload.daily.weather_code, 0);
+  const maximumTemperatureC = numberAt(payload.daily.temperature_2m_max, 0);
+  const minimumTemperatureC = numberAt(payload.daily.temperature_2m_min, 0);
+  const precipitationProbability = numberAt(
+    payload.daily.precipitation_probability_max,
+    0,
+  );
 
   if (
     currentTemperatureC === null ||
@@ -257,35 +372,108 @@ export async function fetchDashboardWeather(
 
   // Wind, cloud and day/night only shape the visuals, so a missing value
   // falls back to calm / clear / daytime instead of failing the whole report.
-  const windSpeedKmh = readNumber(payload.current.wind_speed_10m) ?? 0;
-  const maximumWindKmh = Array.isArray(peakWinds)
-    ? (readNumber(peakWinds[0]) ?? windSpeedKmh)
-    : windSpeedKmh;
-  const cloudCoverPct = readNumber(payload.current.cloud_cover) ?? 0;
-  const isDay = (readNumber(payload.current.is_day) ?? 1) === 1;
-  const isRainy = isRainCode(currentWeatherCode);
-  const forecastIsRainy =
-    isRainCode(code) ||
-    precipitationProbability >= RAIN_SCENE_PROBABILITY_THRESHOLD;
+  const windSpeedKmh = readNumber(current.wind_speed_10m) ?? 0;
+  const windGustKmh = Math.max(
+    readNumber(current.wind_gusts_10m) ?? windSpeedKmh,
+    windSpeedKmh,
+  );
+  const maximumWindKmh =
+    numberAt(payload.daily.wind_speed_10m_max, 0) ?? windSpeedKmh;
+  const cloudCoverPct = readNumber(current.cloud_cover) ?? 0;
+  const isDay = (readNumber(current.is_day) ?? 1) === 1;
+  const humidityPct = readNumber(current.relative_humidity_2m) ?? 0;
+  const feelsLikeC =
+    readNumber(current.apparent_temperature) ?? currentTemperatureC;
+
+  // ---- rain right now -------------------------------------------------
+  // Find the 15-minute slot that contains "now" (ISO local strings sort
+  // lexically), then look at that slot and the next two (30 minutes ahead).
+  const minutely = isRecord(payload.minutely_15) ? payload.minutely_15 : null;
+  const minutelyTimes =
+    minutely && Array.isArray(minutely.time) ? minutely.time : [];
+  const currentTime = typeof current.time === "string" ? current.time : "";
+  let slot = -1;
+  for (let i = 0; i < minutelyTimes.length; i += 1) {
+    const t = minutelyTimes[i];
+    if (typeof t === "string" && t <= currentTime) slot = i;
+  }
+  const slotMm = minutely ? numberAt(minutely.precipitation, slot) : null;
+  const nextSlotsMm = minutely
+    ? [1, 2].map((offset) => numberAt(minutely.precipitation, slot + offset) ?? 0)
+    : [0, 0];
+  const nowcastRateMmH = slotMm === null ? 0 : slotMm * 4; // 15 min -> per hour
+
+  const hourly = isRecord(payload.hourly) ? payload.hourly : null;
+  const hourlyMm = hourly ? (numberAt(hourly.precipitation, 0) ?? 0) : 0;
+  const precipitationNowPct = hourly
+    ? (numberAt(hourly.precipitation_probability, 0) ?? precipitationProbability)
+    : precipitationProbability;
+
+  const measuredMm = Math.max(
+    readNumber(current.rain) ?? 0,
+    (readNumber(current.rain) ?? 0) + (readNumber(current.showers) ?? 0),
+    readNumber(current.precipitation) ?? 0,
+  );
+  const isSnowCode =
+    (currentWeatherCode >= 71 && currentWeatherCode <= 77) ||
+    currentWeatherCode === 85 ||
+    currentWeatherCode === 86;
+  const rainRateMmH = Math.max(nowcastRateMmH, hourlyMm, measuredMm);
+
+  // Wet if ANY signal says so. This is what catches night rain that the
+  // weather code alone reports as "Overcast".
+  const isWetNow =
+    !isSnowCode &&
+    (isRainCode(currentWeatherCode) ||
+      rainRateMmH >= WET_THRESHOLD_MMH ||
+      measuredMm > 0);
+
+  let rainIntensity: RainIntensity = "none";
+  if (isWetNow) {
+    rainIntensity = maxIntensity(
+      maxIntensity(
+        rainIntensityFromRate(rainRateMmH),
+        intensityFloorForCode(currentWeatherCode),
+      ),
+      "light",
+    );
+  }
+  const rainStartingSoon =
+    !isWetNow && nextSlotsMm.some((mm) => mm * 4 >= 0.3);
+
+  const windLevel = windLevelFromSpeed(windSpeedKmh, windGustKmh);
 
   return {
     date,
-    currentCondition: weatherDescription(currentWeatherCode),
+    currentCondition: isWetNow && !isRainCode(currentWeatherCode)
+      ? rainIntensityLabel(rainIntensity)
+      : weatherDescription(currentWeatherCode),
     forecastCondition: weatherDescription(code),
     currentTemperatureC,
     minimumTemperatureC,
     maximumTemperatureC,
     precipitationProbability,
-    isRainy,
+    isRainy: isWetNow,
+    rainRateMmH,
+    rainIntensity,
+    rainStartingSoon,
+    precipitationNowPct,
+    humidityPct,
+    feelsLikeC,
     windSpeedKmh,
+    windGustKmh,
+    windLevel,
     maximumWindKmh,
     cloudCoverPct,
     isDay,
     timeZone,
-    sunriseTime: Array.isArray(sunrises) ? readTime(sunrises[0]) : null,
-    sunsetTime: Array.isArray(sunsets) ? readTime(sunsets[0]) : null,
-    isThunderstorm:
-      currentWeatherCode >= 95 && currentWeatherCode <= 99,
-    sky: pickSky(isRainy || forecastIsRainy, windSpeedKmh, maximumWindKmh),
+    sunriseTime: readTime(
+      Array.isArray(payload.daily.sunrise) ? payload.daily.sunrise[0] : null,
+    ),
+    sunsetTime: readTime(
+      Array.isArray(payload.daily.sunset) ? payload.daily.sunset[0] : null,
+    ),
+    isThunderstorm: currentWeatherCode >= 95 && currentWeatherCode <= 99,
+    sky: pickSky(isWetNow, windLevel),
   };
 }

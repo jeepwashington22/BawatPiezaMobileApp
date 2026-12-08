@@ -10,6 +10,7 @@ import { AppText as Text } from "../app-text";
 import { getHeatmapTileColor } from "../heatmap-tile-grid";
 import { scale } from "../glass-ui";
 import type { Mode } from "../../theme";
+import type { HolidayKind } from "../../lib/holidays";
 import {
   FLOOR_PALETTE,
   ROOM_PALETTE,
@@ -202,9 +203,41 @@ type Part = {
   faces: Face[];
   lines?: LineItem[];
   sprites?: Sprite[];
+  shapes?: Shape[];
 };
 type Group = { id: string; center: V3; layer: number; parts: Part[] };
 type Tree = { x: number; y: number; s: number };
+/** Flat artwork pinned to a 3D point. `d` is in local units (1 unit = 1 world unit, y up is negative). */
+type Shape = { p: V3; s: number; d: string; fill: string; opacity?: number };
+
+const dotPath = (cx: number, cy: number, r: number) =>
+  `M${cx - r} ${cy} a${r} ${r} 0 1 0 ${2 * r} 0 a${r} ${r} 0 1 0 ${-2 * r} 0Z`;
+
+/** A decorated Christmas tree standing at `p` (ground point) at scale `s`. */
+function xmasTreeShapes(p: V3, s: number, dark: boolean): Shape[] {
+  const mk = (d: string, fill: string, opacity?: number): Shape => ({ p, s, d, fill, opacity });
+  const star = Array.from({ length: 10 }, (_, i) => {
+    const r = i % 2 === 0 ? 0.1 : 0.045;
+    const a = (Math.PI / 5) * i - Math.PI / 2;
+    return `${i ? "L" : "M"}${(Math.cos(a) * r).toFixed(3)} ${(-1.2 + Math.sin(a) * r).toFixed(3)}`;
+  }).join(" ") + "Z";
+  return [
+    mk("M-0.4 -0.26 L0 -0.76 L0.4 -0.26 Q0 -0.18 -0.4 -0.26Z", "#16603A"),
+    mk("M-0.31 -0.52 L0 -0.98 L0.31 -0.52 Q0 -0.45 -0.31 -0.52Z", "#1F7A4A"),
+    mk("M-0.22 -0.78 L0 -1.14 L0.22 -0.78 Q0 -0.72 -0.22 -0.78Z", "#2A9158"),
+    mk("M0 -1.14 L0.07 -1.02 Q0 -0.99 -0.07 -1.02Z", "#FFFFFF", 0.9),
+    mk("M-0.33 -0.5 Q0 -0.4 0.33 -0.5", "none"),
+    mk(dotPath(-0.16, -0.36, 0.034), "#FF4D5A"),
+    mk(dotPath(0.14, -0.31, 0.034), "#FFD23F"),
+    mk(dotPath(0.0, -0.46, 0.03), "#4DA3FF"),
+    mk(dotPath(-0.08, -0.66, 0.03), "#FFD23F"),
+    mk(dotPath(0.1, -0.62, 0.03), "#FF4D5A"),
+    mk(dotPath(0.0, -0.9, 0.026), "#FF4D5A"),
+    mk(dotPath(-0.07, -0.86, 0.02), dark ? "#8CFFB0" : "#FFD23F"),
+    mk(star, "#FFD23F"),
+    mk(dotPath(0, -1.2, 0.17), "#FFE27A", 0.28),
+  ].filter((x) => x.fill !== "none");
+}
 
 function boxFaces(
   id: string,
@@ -464,6 +497,8 @@ type Props = {
   roomSwitchDisabled?: boolean;
   /** reference-style data callouts (leader lines + readouts) around the scene */
   callouts?: SceneCallouts;
+  /** active holiday: "christmas" turns the scenery trees into Christmas trees */
+  holiday?: HolidayKind | null;
 };
 
 export function TileHeatScene({
@@ -485,6 +520,7 @@ export function TileHeatScene({
   onToggleRoom,
   roomSwitchDisabled = false,
   callouts,
+  holiday = null,
 }: Props) {
   const traffic = useMemo(
     () => buildHeatTraffic(installedTileCount, isActive),
@@ -1305,7 +1341,8 @@ export function TileHeatScene({
           id: `room${i}-tree-crown`,
           center: [ix0 + 0.27, iy0 + 0.37, FLOOR_T + 0.54],
           faces: [],
-          sprites: [
+          shapes: holiday === "christmas" ? xmasTreeShapes([ix0 + 0.27, iy0 + 0.37, FLOOR_T + 0.2], 0.62, dark) : undefined,
+          sprites: holiday === "christmas" ? [] : [
             { p: [ix0 + 0.27, iy0 + 0.37, FLOOR_T + 0.56], r: 0.24, minPx: 3, fill: "#3DAA62" },
             { p: [ix0 + 0.23, iy0 + 0.34, FLOOR_T + 0.69], r: 0.16, minPx: 2, fill: "#5CC47A" },
           ],
@@ -1520,6 +1557,7 @@ export function TileHeatScene({
   });
 
   /* trees outside the ground pads (scenery) */
+  const xmas = holiday === "christmas";
   world.trees.forEach((t, ti) => {
     const k = t.s;
     const tw = 0.09 * k;
@@ -1544,7 +1582,8 @@ export function TileHeatScene({
               nv[2] > 0 ? "#9A6B43" : "#7A5030",
             ),
           ],
-          sprites: [
+          shapes: xmas ? xmasTreeShapes([t.x, t.y, 0.1 * k], k, dark) : undefined,
+          sprites: xmas ? [] : [
             { p: [t.x + 0.03 * k, t.y + 0.03 * k, 0.52 * k], r: 0.3 * k, minPx: 3, fill: "#2F8F55" },
             { p: [t.x, t.y, 0.7 * k], r: 0.27 * k, minPx: 3, fill: "#3DAA62" },
             { p: [t.x - 0.04 * k, t.y - 0.04 * k, 0.88 * k], r: 0.19 * k, minPx: 2, fill: "#5CC47A" },
@@ -1615,6 +1654,18 @@ export function TileHeatScene({
             strokeWidth={l.w}
             strokeOpacity={l.opacity}
             strokeLinecap="round"
+          />
+        );
+      })}
+      {p.shapes?.map((sh, i) => {
+        const [sx, sy] = pr(sh.p);
+        return (
+          <Path
+            key={`${p.id}-sh${i}`}
+            d={sh.d}
+            fill={sh.fill}
+            fillOpacity={sh.opacity ?? 1}
+            transform={`translate(${sx.toFixed(1)} ${sy.toFixed(1)}) scale(${(sh.s * U).toFixed(2)} ${(sh.s * U * 0.92).toFixed(2)})`}
           />
         );
       })}

@@ -229,6 +229,9 @@ export default function HomeScreen() {
   const [generationByDay, setGenerationByDay] = useState<
     GenerationSummaryDay[]
   >([]);
+  const [generationByHour, setGenerationByHour] = useState<number[]>(
+    () => Array(24).fill(0),
+  );
   const [hasLoadedGenerationSummary, setHasLoadedGenerationSummary] =
     useState(false);
   const [mqttStatus, setMqttStatus] = useState<
@@ -517,20 +520,37 @@ export default function HomeScreen() {
     const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
     if (!hubId) {
       setGenerationByDay([]);
+      setGenerationByHour(Array(24).fill(0));
       setFootsteps(0);
       return;
     }
 
     const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
     const summaryStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const { data, error } = await supabase
-      .from("system_energy_logs")
-      .select("log_date,daily_est_footsteps,daily_total_piezo_wh")
-      .eq("hub_id", hubId)
-      .gte("log_date", getDateKey(summaryStart))
-      .lte("log_date", getDateKey(now))
-      .order("log_date", { ascending: true });
+    const [
+      { data, error },
+      { data: todayLogs, error: todayLogsError },
+    ] = await Promise.all([
+      supabase
+        .from("system_energy_logs")
+        .select("log_date,daily_est_footsteps,daily_total_piezo_wh")
+        .eq("hub_id", hubId)
+        .gte("log_date", getDateKey(summaryStart))
+        .lte("log_date", getDateKey(now))
+        .order("log_date", { ascending: true }),
+      supabase
+        .from("kinetic_logs")
+        .select("id,event_id,created_at,energy_j")
+        .eq("hub_id", hubId)
+        .gte("created_at", todayStart.toISOString())
+        .lt("created_at", tomorrow.toISOString())
+        .order("created_at", { ascending: true })
+        .limit(5000),
+    ]);
     if (error) throw error;
+    if (todayLogsError) throw todayLogsError;
 
     const rows: GenerationSummaryDay[] = (
       (data ?? []) as SystemEnergyGenerationDay[]
@@ -540,8 +560,29 @@ export default function HomeScreen() {
       generated_kwh:
         (readTelemetryNumber(row.daily_total_piezo_wh) ?? 0) / 1000,
     }));
+    const hourlyGeneration = Array(24).fill(0) as number[];
+    const seenEvents = new Set<string>();
+    for (const log of todayLogs ?? []) {
+      const eventKey = log.event_id
+        ? `${hubId}:${log.event_id}`
+        : String(log.id);
+      if (seenEvents.has(eventKey)) continue;
+      seenEvents.add(eventKey);
+
+      const timestamp = new Date(log.created_at).getTime();
+      const energyJ = readTelemetryNumber(log.energy_j);
+      if (
+        !Number.isFinite(timestamp) ||
+        energyJ === null ||
+        energyJ <= 0
+      ) {
+        continue;
+      }
+      hourlyGeneration[new Date(timestamp).getHours()] += energyJ / 3_600_000;
+    }
     if ((await AsyncStorage.getItem("bawatpieza_hub_id")) !== hubId) return;
     setGenerationByDay(rows);
+    setGenerationByHour(hourlyGeneration);
     const today = rows.find((row) => row.log_day === getDateKey(now));
     setFootsteps(Number(today?.footsteps ?? 0));
   }, []);
@@ -1198,11 +1239,30 @@ export default function HomeScreen() {
   };
 
   const selectedGeneration = generationData[consumptionRange];
-  const generationTrend = Array.from({ length: 7 }, (_, index) => {
-    const day = new Date(todayStart);
-    day.setDate(day.getDate() - 6 + index);
-    return generationTotalsByDay.get(getDateKey(day))?.kwh ?? 0;
-  });
+  const generationTrendStart =
+    consumptionRange === "today"
+      ? todayStart
+      : consumptionRange === "7days"
+        ? sevenDaysStart
+        : currentMonthStart;
+  const generationTrendDays =
+    consumptionRange === "today"
+      ? 1
+      : Math.max(
+          1,
+          Math.ceil(
+            (tomorrow.getTime() - generationTrendStart.getTime()) /
+              (24 * 60 * 60 * 1000),
+          ),
+        );
+  const generationTrend =
+    consumptionRange === "today"
+      ? generationByHour
+      : Array.from({ length: generationTrendDays }, (_, index) => {
+          const day = new Date(generationTrendStart);
+          day.setDate(day.getDate() + index);
+          return generationTotalsByDay.get(getDateKey(day))?.kwh ?? 0;
+        });
   const runningAllocationRooms =
     systemAllocationStatus?.rooms.filter(
       (room) =>

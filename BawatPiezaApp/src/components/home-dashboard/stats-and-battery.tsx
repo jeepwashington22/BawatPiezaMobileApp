@@ -31,7 +31,7 @@ import Svg, {
   Path,
   Stop,
 } from "react-native-svg";
-import { Mode, ThemeColors, fonts } from "../../theme";
+import { Mode, ThemeColors, fonts, useTheme } from "../../theme";
 import type { PowerOverride } from "../../hooks/use-power-override";
 import {
   useDashboardWeather,
@@ -41,10 +41,18 @@ import {
   getMoonPhaseFraction,
   getMoonPhaseLabel,
   getSolarClockState,
+  rainIntensityLabel,
   skyLabel,
   type SkyKind,
 } from "../../lib/weather";
+import {
+  HOLIDAYS,
+  getActiveHoliday,
+  holidayLabel,
+  type HolidayKind,
+} from "../../lib/holidays";
 import { WeatherSky } from "./weather-sky";
+import { StatIllustration, type StatIllustrationKind } from "./stat-illustrations";
 import { st } from "./home-styles";
 
 const AnimatedPath = Animated.createAnimatedComponent(Path);
@@ -139,6 +147,13 @@ const SKY_OPTIONS: { kind: SkyKind; icon: IoniconName }[] = [
   { kind: "breezy", icon: "leaf-outline" },
 ];
 
+const HOLIDAY_ICONS: Record<HolidayKind, IoniconName> = {
+  christmas: "snow-outline",
+  newyear: "sparkles-outline",
+  valentines: "heart-outline",
+  halloween: "skull-outline",
+};
+
 function skyIcon(sky: SkyKind, isDay: boolean): IoniconName {
   if (sky === "rainy") return "rainy-outline";
   if (sky === "breezy") return "leaf-outline";
@@ -150,7 +165,11 @@ export function WeatherWidget({
   c,
   skyPreview,
   onSkyPreviewChange,
+  holidayPreview,
+  onHolidayPreviewChange,
+  autoHoliday,
   currentTimeMs,
+  holidayThemeEnabled,
 }: {
   weather:
     | {
@@ -173,7 +192,12 @@ export function WeatherWidget({
   c: ThemeColors;
   skyPreview: SkyKind | null;
   onSkyPreviewChange: (sky: SkyKind | null) => void;
+  /** null = follow the calendar, "off" = no decorations, otherwise a preview. */
+  holidayPreview: HolidayKind | "off" | null;
+  onHolidayPreviewChange: (holiday: HolidayKind | "off" | null) => void;
+  autoHoliday: HolidayKind | null;
   currentTimeMs: number;
+  holidayThemeEnabled: boolean;
 }) {
   const [isOpen, setIsOpen] = React.useState(false);
   const report = weather.status === "ready" ? weather.report : null;
@@ -194,6 +218,7 @@ export function WeatherWidget({
     icon: IoniconName,
     selected: boolean,
     onPress: () => void,
+    kind: "sky" | "theme" = "sky",
   ) => (
     <Pressable
       key={key}
@@ -201,7 +226,7 @@ export function WeatherWidget({
       hitSlop={4}
       accessibilityRole="button"
       accessibilityState={{ selected }}
-      accessibilityLabel={`${label} sky`}
+      accessibilityLabel={kind === "sky" ? `${label} sky` : `${label} theme`}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -366,9 +391,23 @@ export function WeatherWidget({
               <Text
                 style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
               >
+                Now:{" "}
+                {report.isRainy
+                  ? `${rainIntensityLabel(report.rainIntensity)} (${report.rainRateMmH.toFixed(1)} mm/h)`
+                  : report.rainStartingSoon
+                    ? "Rain starting soon"
+                    : "No rain"}{" "}
+                · {report.precipitationNowPct}% this hour · Wind{" "}
+                {Math.round(report.windSpeedKmh)} km/h (gusts{" "}
+                {Math.round(report.windGustKmh)})
+              </Text>
+              <Text
+                style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
+              >
                 Today: {report.forecastCondition} ·{" "}
-                {report.precipitationProbability}% rain chance · Wind{" "}
-                {Math.round(report.windSpeedKmh)} km/h
+                {report.precipitationProbability}% chance of rain · Humidity{" "}
+                {Math.round(report.humidityPct)}% · Feels{" "}
+                {Math.round(report.feelsLikeC)}°
               </Text>
               <View
                 style={{
@@ -401,6 +440,60 @@ export function WeatherWidget({
                 {skyPreview
                   ? `Previewing a ${skyLabel(skyPreview).toLowerCase()} sky. Tap Live to return to the forecast.`
                   : `Showing today's forecast: ${skyLabel(report.sky).toLowerCase()}. Tap a sky to preview it.`}
+              </Text>
+              {holidayThemeEnabled ? <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  gap: scale(5),
+                  marginTop: scale(8),
+                }}
+              >
+                {renderChip(
+                  "holiday-auto",
+                  "Auto",
+                  "calendar-outline",
+                  holidayPreview === null,
+                  () => onHolidayPreviewChange(null),
+                  "theme",
+                )}
+                {HOLIDAYS.map(({ kind, label }) =>
+                  renderChip(
+                    `holiday-${kind}`,
+                    label,
+                    HOLIDAY_ICONS[kind],
+                    holidayPreview === kind,
+                    () =>
+                      onHolidayPreviewChange(
+                        holidayPreview === kind ? null : kind,
+                      ),
+                    "theme",
+                  ),
+                )}
+                {renderChip(
+                  "holiday-off",
+                  "Off",
+                  "close-circle-outline",
+                  holidayPreview === "off",
+                  () =>
+                    onHolidayPreviewChange(
+                      holidayPreview === "off" ? null : "off",
+                    ),
+                  "theme",
+                )}
+              </View> : null}
+              <Text
+                style={{ color: c.muted, fontSize: scale(8), marginTop: scale(5) }}
+              >
+                {!holidayThemeEnabled
+                  ? "Enable Holiday theme in Preferences to show seasonal decorations."
+                  : holidayPreview === "off"
+                  ? "Holiday theme is off."
+                  : holidayPreview
+                    ? `Previewing the ${holidayLabel(holidayPreview)} theme. Tap Auto to follow the calendar.`
+                    : autoHoliday
+                      ? `${holidayLabel(autoHoliday)} theme is on (by date).`
+                      : "No holiday today. Tap a theme to preview it."}
               </Text>
             </>
           ) : (
@@ -555,6 +648,7 @@ export function DashboardStats({
   onZoneToggle,
   smokeDetected = false,
 }: Props) {
+  const { holidayThemeEnabled } = useTheme();
   const displayedGeneration =
     energyUnit === "Wh"
       ? selectedConsumption.kwh * 1000
@@ -570,6 +664,19 @@ export function DashboardStats({
   const [skyPreview, setSkyPreview] = React.useState<SkyKind | null>(null);
   const liveReport = weather.status === "ready" ? weather.report : null;
   const activeSky = skyPreview ?? liveReport?.sky ?? null;
+  // null = follow the calendar, "off" = hide it, otherwise a previewed theme
+  const [holidayPreview, setHolidayPreview] = React.useState<
+    HolidayKind | "off" | null
+  >(null);
+  const autoHoliday = getActiveHoliday(
+    weatherClockMs,
+    liveReport?.timeZone ?? null,
+  );
+  const activeHoliday = holidayThemeEnabled
+    ? holidayPreview === "off"
+      ? null
+      : (holidayPreview ?? autoHoliday)
+    : null;
   const solarClock = liveReport
     ? getSolarClockState(
         weatherClockMs,
@@ -601,6 +708,10 @@ export function DashboardStats({
     ? generationPoints.join(" ")
     : "M0 70 L320 70";
   const generationArea = `${generationLine} L320 78 L0 78 Z`;
+  const generationAxisLabels =
+    consumptionRange === "today"
+      ? ["12 AM", "6 AM", "12 PM", "6 PM", "11 PM"]
+      : ["6 days ago", "4 days ago", "2 days ago", "today"];
   const isShutdown = powerMode === "shutdown";
   const isBatteryMode = powerMode === "battery";
   const isDeviceOffline = deviceStatus === "Offline";
@@ -737,6 +848,7 @@ export function DashboardStats({
                     powerMode={powerMode}
                     gridVoltage={gridVoltage}
                     gridPower={gridPower}
+                    holiday={activeHoliday}
                     onToggleRoom={onToggleRoom}
                     roomSwitchDisabled={smokeDetected || deviceStatus !== "Online"}
                   />
@@ -759,20 +871,41 @@ export function DashboardStats({
                         ? Math.max(liveReport?.precipitationProbability ?? 0, 70)
                         : (liveReport?.precipitationProbability ?? 60)
                     }
+                    rainIntensity={liveReport?.rainIntensity}
                     stormy={
                       activeSky === "rainy" && (liveReport?.isThunderstorm ?? false)
                     }
+                    holiday={activeHoliday}
                   />
                   <WeatherWidget
                     weather={weather}
                     c={c}
                     skyPreview={skyPreview}
                     onSkyPreviewChange={setSkyPreview}
+                    holidayPreview={holidayPreview}
+                    onHolidayPreviewChange={setHolidayPreview}
+                    autoHoliday={autoHoliday}
                     currentTimeMs={weatherClockMs}
+                    holidayThemeEnabled={holidayThemeEnabled}
                   />
                 </View>
                 <View style={st.hsTop}>
                   <View style={st.hsTopData}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: scale(8),
+                      }}
+                    >
+                      <StatIllustration
+                        kind="generation"
+                        size={scale(44)}
+                        live={isActive}
+                        dark={mode === "dark"}
+                        uid="hs-generation"
+                      />
+                      <View style={{ flexShrink: 1 }}>
                     <Text style={[st.hsEyebrow, { color: c.text }]}>
                       {selectedConsumption.label}&apos;s generation
                     </Text>
@@ -788,6 +921,8 @@ export function DashboardStats({
                       <Text style={[st.hsKwhUnit, { color: c.text }]}>
                         {energyUnit}
                       </Text>
+                    </View>
+                      </View>
                     </View>
                   </View>
                   {isBatteryMode && (
@@ -813,13 +948,13 @@ export function DashboardStats({
 
                 <View style={[st.hsTiles, { borderTopColor: c.line }]}>
                   {stats.map((s, i) => {
-                    const icon = (
+                    const kind = (
                       {
-                        Voltage: "flash",
-                        Power: "speedometer",
+                        Voltage: "voltage",
+                        Power: "power",
                         Footsteps: "footsteps",
                       } as const
-                    )[s.label as "Voltage" | "Power" | "Footsteps"];
+                    )[s.label as "Voltage" | "Power" | "Footsteps"] as StatIllustrationKind;
                     return (
                       <View
                         key={s.label}
@@ -831,10 +966,13 @@ export function DashboardStats({
                           ],
                         ]}
                       >
-                        <Ionicons
-                          name={icon}
-                          size={scale(16)}
-                          color={c.muted}
+                        <StatIllustration
+                          kind={kind}
+                          size={scale(38)}
+                          value={Number(s.value)}
+                          live={isActive}
+                          dark={mode === "dark"}
+                          uid={`hs-${kind}`}
                         />
                         <View style={st.hsTileValueRow}>
                           <Text
@@ -1433,8 +1571,7 @@ export function DashboardStats({
                 marginTop: scale(2),
               }}
             >
-              {["6 days ago", "4 days ago", "2 days ago", "today"].map(
-                (label) => (
+              {generationAxisLabels.map((label) => (
                   <Text
                     key={label}
                     style={{
@@ -1445,8 +1582,7 @@ export function DashboardStats({
                   >
                     {label}
                   </Text>
-                ),
-              )}
+                ))}
             </View>
           </Card>
         </EnterView>
