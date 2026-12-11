@@ -8,11 +8,11 @@ import { ScreenShell } from '../../../components/screen-shell';
 import { TileLoader } from '../../../components/tile-loader';
 import { useUiAlert } from '../../../components/ui-alert';
 import { apiFetch } from '../../../lib/api';
+import { toDeploymentSlug } from '../../../lib/device-setup';
 import { supabase } from '../../../lib/supabase';
 import { useTheme, type ThemeColors } from '../../../theme';
 
 const PUBLIC_WEB_BASE_URL = 'https://bawat-pieza.vercel.app';
-const PUBLIC_DEPLOYMENT_SLUG = 'UCC';
 
 type LinkAction = 'generating' | 'revoking' | null;
 
@@ -21,6 +21,9 @@ export default function PublicTransparencyScreen() {
   const styles = makeStyles(c);
   const showUiAlert = useUiAlert();
   const [hubId, setHubId] = useState<string | null>(null);
+  const [deploymentSlug, setDeploymentSlug] = useState<string | null>(null);
+  const [deploymentLocation, setDeploymentLocation] = useState('');
+  const [existingSlug, setExistingSlug] = useState<string | null>(null);
   const [linkUrl, setLinkUrl] = useState<string | null>(null);
   const [hasActiveLink, setHasActiveLink] = useState(false);
   const [needsSlugUpdate, setNeedsSlugUpdate] = useState(false);
@@ -56,19 +59,47 @@ export default function PublicTransparencyScreen() {
         if (!active) return;
 
         setHubId(access.hub_id);
-        const { data: slug, error: slugError } = await supabase.rpc(
-          'get_hub_transparency_slug_link',
-          { p_hub_id: access.hub_id },
-        );
+        const [setupResult, slugResult] = await Promise.all([
+          supabase
+            .from('device_setups')
+            .select('setup_payload')
+            .eq('hub_id', access.hub_id)
+            .maybeSingle(),
+          supabase.rpc(
+            'get_hub_transparency_slug_link',
+            { p_hub_id: access.hub_id },
+          ),
+        ]);
+        if (setupResult.error) throw setupResult.error;
+        const { data: slug, error: slugError } = slugResult;
         if (slugError) throw slugError;
-        if (active) {
-          setHasActiveLink(typeof slug === 'string');
-          setNeedsSlugUpdate(
-            typeof slug === 'string' && slug !== PUBLIC_DEPLOYMENT_SLUG,
+        const locationValue =
+          setupResult.data?.setup_payload?.deployment_location;
+        const location =
+          typeof locationValue === 'string' ? locationValue.trim() : '';
+        const locationSlug = toDeploymentSlug(location);
+        const activeSlug = typeof slug === 'string' ? slug : null;
+        const selectedSlug = locationSlug
+          ? activeSlug?.toLowerCase() === locationSlug.toLowerCase()
+            ? activeSlug
+            : locationSlug
+          : activeSlug;
+        if (!selectedSlug) {
+          throw new Error(
+            'Complete Device Setup and add a deployment location before creating a public link.',
           );
+        }
+        if (active) {
+          setDeploymentLocation(
+            location || activeSlug?.replace(/[-_]/g, ' ') || '',
+          );
+          setDeploymentSlug(selectedSlug);
+          setExistingSlug(activeSlug);
+          setHasActiveLink(activeSlug !== null);
+          setNeedsSlugUpdate(activeSlug !== null && activeSlug !== selectedSlug);
           setLinkUrl(
-            slug === PUBLIC_DEPLOYMENT_SLUG
-              ? `${PUBLIC_WEB_BASE_URL}/${PUBLIC_DEPLOYMENT_SLUG}`
+            activeSlug === selectedSlug
+              ? `${PUBLIC_WEB_BASE_URL}/${encodeURIComponent(selectedSlug)}`
               : null,
           );
         }
@@ -102,28 +133,31 @@ export default function PublicTransparencyScreen() {
   };
 
   const generateLink = async () => {
-    if (!hubId || linkAction) return;
+    if (!hubId || !deploymentSlug || linkAction) return;
     setLinkAction('generating');
     try {
       const { data, error } = await supabase.rpc(
         'create_hub_transparency_slug_link',
         {
           p_hub_id: hubId,
-          p_deployment_slug: PUBLIC_DEPLOYMENT_SLUG,
+          p_deployment_slug: deploymentSlug,
         },
       );
       if (error) {
         if (error.code === '23505') {
-          throw new Error('UCC already has an active public hub link. Revoke it before creating another.');
+          throw new Error(
+            `The deployment name "${deploymentLocation || deploymentSlug}" is already in use. Choose a different location.`,
+          );
         }
         throw error;
       }
-      if (data !== PUBLIC_DEPLOYMENT_SLUG) {
+      if (data !== deploymentSlug) {
         throw new Error('The server returned an unexpected deployment name.');
       }
 
-      const url = `${PUBLIC_WEB_BASE_URL}/${PUBLIC_DEPLOYMENT_SLUG}`;
+      const url = `${PUBLIC_WEB_BASE_URL}/${encodeURIComponent(deploymentSlug)}`;
       setLinkUrl(url);
+      setExistingSlug(deploymentSlug);
       setHasActiveLink(true);
       setNeedsSlugUpdate(false);
       await shareLink(url);
@@ -210,7 +244,7 @@ export default function PublicTransparencyScreen() {
           </Text>
           {needsSlugUpdate ? (
             <Text style={[styles.description, { color: c.orange, marginTop: 10 }]}>
-              The current link uses a room name. Update it to the UCC deployment name to replace that link.
+              The current public link uses “{existingSlug}”. Update it to the saved deployment location “{deploymentLocation}”?
             </Text>
           ) : null}
           {linkUrl ? (
@@ -241,7 +275,7 @@ export default function PublicTransparencyScreen() {
                 : linkUrl
                   ? 'Share public link'
                   : needsSlugUpdate
-                    ? 'Update link to UCC'
+                    ? `Update link to ${deploymentLocation || deploymentSlug}`
                   : 'Generate public link'}
             </Text>
           </Pressable>
