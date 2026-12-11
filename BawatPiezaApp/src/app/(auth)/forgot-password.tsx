@@ -16,6 +16,7 @@ import {
 import { brand } from '../../components/brand-fonts';
 import { apiFetch } from '../../lib/api';
 import { describeApiFailure } from '../../lib/network';
+import { PASSWORD_MIN_LENGTH, validateNewPassword } from '../../lib/validation';
 
 const NETWORK_FALLBACK = 'Unable to reach the server. Check your connection and try again.';
 
@@ -35,6 +36,13 @@ export default function ForgotPasswordScreen() {
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
+  const passwordChecks = [
+    { label: `At least ${PASSWORD_MIN_LENGTH} characters`, met: password.length >= PASSWORD_MIN_LENGTH },
+    { label: 'One uppercase letter (A-Z)', met: /[A-Z]/.test(password) },
+    { label: 'One lowercase letter (a-z)', met: /[a-z]/.test(password) },
+    { label: 'One number (0-9)', met: /\d/.test(password) },
+    { label: 'One special character', met: /[^A-Za-z0-9]/.test(password) },
+  ];
 
   const requestOtp = async () => {
     setError(null);
@@ -126,12 +134,9 @@ export default function ForgotPasswordScreen() {
 
   const resetPassword = async () => {
     setError(null);
-    if (password.length < 8) {
-      setError('Password must be at least 8 characters.');
-      return;
-    }
-    if (password !== confirm) {
-      setError('Passwords do not match.');
+    const validationError = validateNewPassword(password, confirm);
+    if (validationError) {
+      setError(validationError);
       return;
     }
     setBusy(true);
@@ -247,13 +252,28 @@ export default function ForgotPasswordScreen() {
           <AuthInput
             label="New password"
             icon="lock-closed-outline"
-            placeholder="At least 8 characters"
+            placeholder={`At least ${PASSWORD_MIN_LENGTH} characters with upper/lowercase, number & symbol`}
             value={password}
             onChangeText={setPassword}
             secureTextEntry={!showPassword}
             autoCapitalize="none"
             right={visibilityToggle}
           />
+          <View style={styles.passwordChecklist}>
+            <Text style={styles.passwordChecklistTitle}>Password requirements</Text>
+            {passwordChecks.map((check) => (
+              <View key={check.label} style={styles.passwordCheckRow}>
+                <Ionicons
+                  name={check.met ? 'checkmark-circle' : 'ellipse-outline'}
+                  size={15}
+                  color={check.met ? palette.success : palette.faint}
+                />
+                <Text style={[styles.passwordCheckText, check.met && styles.passwordCheckTextMet]}>
+                  {check.label}
+                </Text>
+              </View>
+            ))}
+          </View>
           <AuthInput
             label="Confirm new password"
             icon="lock-closed-outline"
@@ -287,6 +307,16 @@ export default function ForgotPasswordScreen() {
 const styles = StyleSheet.create({
   stepMeter: { marginBottom: 26 },
   action: { marginTop: 10 },
+  passwordChecklist: { marginTop: -4, marginBottom: 14, marginLeft: 4 },
+  passwordChecklistTitle: {
+    color: palette.ink,
+    fontSize: 12,
+    fontFamily: brand.bold,
+    marginBottom: 4,
+  },
+  passwordCheckRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginVertical: 3 },
+  passwordCheckText: { color: palette.muted, fontSize: 12, fontFamily: brand.medium },
+  passwordCheckTextMet: { color: palette.success },
   otpLabel: {
     color: palette.muted,
     fontSize: 11,
