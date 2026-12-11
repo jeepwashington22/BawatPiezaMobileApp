@@ -30,7 +30,11 @@ import {
   scale,
 } from "../../components/glass-ui";
 import { HeatmapTileScene } from "../../components/heatmap-tile-scene-adaptive";
-import { installedTileCountKey } from "../../lib/device-setup";
+import {
+  installedTileCountKey,
+  normalizeTilePlacements,
+  type TilePlacement,
+} from "../../lib/device-setup";
 import { fonts, useTheme } from "../../theme";
 import {
   HeatmapTileMaintenanceOverlay,
@@ -111,6 +115,7 @@ const REMINDERS = [
 ];
 
 const LOGS_STORAGE_KEY = "bawatpieza_kinetic_logs";
+const KINETIC_LOGS_PAGE_SIZE = 10;
 
 /* --------------------------------- helper --------------------------------- */
 
@@ -200,6 +205,8 @@ export default function HeatmapScreen() {
   const { colors: c, mode } = useTheme();
   const [viewMode, setViewMode] = useState<ViewMode>("view");
   const [kineticLogs, setKineticLogs] = useState<KineticLog[]>([]);
+  const [kineticLogPage, setKineticLogPage] = useState(1);
+  const [tilePlacements, setTilePlacements] = useState<TilePlacement[]>([]);
   const [installedTileCount, setInstalledTileCount] = useState(0);
   const [tileSetupLoaded, setTileSetupLoaded] = useState(false);
   const [systemDataLoaded, setSystemDataLoaded] = useState(false);
@@ -231,24 +238,38 @@ export default function HeatmapScreen() {
       })),
     [installedTileCount, maintenanceTiles],
   );
+  const kineticLogPageCount = Math.max(
+    1,
+    Math.ceil(kineticLogs.length / KINETIC_LOGS_PAGE_SIZE),
+  );
+  const currentKineticLogPage = Math.min(kineticLogPage, kineticLogPageCount);
+  const kineticLogStartIndex =
+    (currentKineticLogPage - 1) * KINETIC_LOGS_PAGE_SIZE;
+  const visibleKineticLogs = kineticLogs.slice(
+    kineticLogStartIndex,
+    kineticLogStartIndex + KINETIC_LOGS_PAGE_SIZE,
+  );
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
       setTileSetupLoaded(false);
+      setTilePlacements([]);
 
       const loadInstalledTileCount = async () => {
         let count = 0;
+        let savedTilePlacements: unknown = null;
         try {
           const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
           if (hubId) {
             try {
               const { data, error } = await supabase
                 .from("device_setups")
-                .select("installed_tile_count")
+                .select("installed_tile_count,setup_payload")
                 .eq("hub_id", hubId)
                 .maybeSingle();
               if (error) throw error;
 
+              savedTilePlacements = data?.setup_payload?.tile_placements;
               const remoteCount = Number(data?.installed_tile_count);
               if (Number.isSafeInteger(remoteCount) && remoteCount >= 1) {
                 count = remoteCount;
@@ -274,6 +295,9 @@ export default function HeatmapScreen() {
         } finally {
           if (!cancelled) {
             setInstalledTileCount(count);
+            setTilePlacements(
+              normalizeTilePlacements(savedTilePlacements, count),
+            );
             setTileSetupLoaded(true);
           }
         }
@@ -389,6 +413,7 @@ export default function HeatmapScreen() {
     try {
       const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
       await AsyncStorage.removeItem(LOGS_STORAGE_KEY);
+      setKineticLogPage(1);
       setKineticLogs([]);
 
       // Delete records from Supabase
@@ -722,6 +747,7 @@ export default function HeatmapScreen() {
                   maxVisibleTiles={tiles.length}
                   viewMode={viewMode}
                   activeThreshold={systemRules.floor}
+                  tilePlacements={tilePlacements}
                   dark={mode === "dark"}
                 />
               )}
@@ -866,7 +892,7 @@ export default function HeatmapScreen() {
                     Awaiting footsteps...
                   </Text>
                 ) : (
-                  kineticLogs.map((log) => (
+                  visibleKineticLogs.map((log) => (
                     <Pressable key={log.id} onPress={() => setSelectedLog(log)}>
                       <Card
                         mode={mode}
@@ -982,6 +1008,62 @@ export default function HeatmapScreen() {
                   ))
                 )}
               </View>
+              {kineticLogs.length > KINETIC_LOGS_PAGE_SIZE ? (
+                <View style={[styles.paginationRow, { borderColor: c.line }]}>
+                  <Pressable
+                    onPress={() => setKineticLogPage(currentKineticLogPage - 1)}
+                    disabled={currentKineticLogPage <= 1}
+                    style={[
+                      styles.paginationButton,
+                      { borderColor: c.line, backgroundColor: c.surface },
+                      currentKineticLogPage <= 1 && styles.paginationButtonDisabled,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Previous kinetic log page"
+                    accessibilityState={{ disabled: currentKineticLogPage <= 1 }}
+                  >
+                    <Ionicons name="chevron-back" size={scale(13)} color={c.accent} />
+                    <Text style={[styles.paginationButtonText, { color: c.accent }]}>
+                      Previous
+                    </Text>
+                  </Pressable>
+                  <View style={styles.paginationInfo}>
+                    <Text style={[styles.paginationPageText, { color: c.text }]}>
+                      Page {currentKineticLogPage} of {kineticLogPageCount}
+                    </Text>
+                    <Text style={[styles.paginationRangeText, { color: c.muted }]}>
+                      Showing {kineticLogStartIndex + 1}-
+                      {Math.min(
+                        kineticLogStartIndex + visibleKineticLogs.length,
+                        kineticLogs.length,
+                      )}{" "}
+                      of {kineticLogs.length} steps
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() =>
+                      setKineticLogPage(currentKineticLogPage + 1)
+                    }
+                    disabled={currentKineticLogPage >= kineticLogPageCount}
+                    style={[
+                      styles.paginationButton,
+                      { borderColor: c.line, backgroundColor: c.surface },
+                      currentKineticLogPage >= kineticLogPageCount &&
+                        styles.paginationButtonDisabled,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Next kinetic log page"
+                    accessibilityState={{
+                      disabled: currentKineticLogPage >= kineticLogPageCount,
+                    }}
+                  >
+                    <Text style={[styles.paginationButtonText, { color: c.accent }]}>
+                      Next
+                    </Text>
+                    <Ionicons name="chevron-forward" size={scale(13)} color={c.accent} />
+                  </Pressable>
+                </View>
+              ) : null}
             </View>
 
             <View style={{ marginTop: scale(20) }}>
@@ -1395,6 +1477,30 @@ const styles = StyleSheet.create({
     fontSize: scale(9.5),
     fontFamily: fonts.bold,
   },
+  paginationRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: scale(6),
+    borderTopWidth: 1,
+    marginTop: scale(10),
+    paddingTop: scale(10),
+  },
+  paginationButton: {
+    minHeight: scale(34),
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: scale(2),
+    borderWidth: 1,
+    borderRadius: scale(9),
+    paddingHorizontal: scale(7),
+  },
+  paginationButtonDisabled: { opacity: 0.4 },
+  paginationButtonText: { fontSize: scale(9), fontFamily: fonts.bold },
+  paginationInfo: { flex: 1, alignItems: "center" },
+  paginationPageText: { fontSize: scale(9), fontFamily: fonts.bold },
+  paginationRangeText: { fontSize: scale(7.5), marginTop: scale(2) },
   kineticCard: {
     borderRadius: scale(13),
     padding: scale(10),
