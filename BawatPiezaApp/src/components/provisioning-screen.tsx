@@ -236,7 +236,7 @@ export function ProvisioningScreen() {
       console.log("[provisioning] Navigating to device setup screen...");
       router.replace({
         pathname: "/pages/device-setup",
-        params: { hubId: cleanHubId },
+        params: { hubId: cleanHubId, newDevice: "true" },
       });
     } catch (err) {
       console.error("[provisioning] Error caching local pairing data:", err);
