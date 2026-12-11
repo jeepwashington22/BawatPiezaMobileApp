@@ -14,9 +14,10 @@ import type { Ionicons } from '@expo/vector-icons';
 
 /* ------------------------------ tour targets ------------------------------ */
 
-/** The six dashboard areas highlighted by the quick tour. */
+/** The dashboard areas highlighted by the quick tour. */
 export type TourTargetId =
   | 'simulation'
+  | 'full-heatmap'
   | 'power-mode'
   | 'grid-consumption'
   | 'consumption-graph'
@@ -44,6 +45,12 @@ export const TOUR_STEPS: TourStep[] = [
     icon: 'cube-outline',
   },
   {
+    id: 'full-heatmap',
+    title: 'Full heatmap',
+    body: 'Open the full Heatmap to explore tile activity and the live kinetic feed.',
+    icon: 'map-outline',
+  },
+  {
     id: 'power-mode',
     title: 'Power mode',
     body: 'See whether the hub is using grid, battery or shutdown. Tap this card to open Quick Overrides and choose a mode.',
@@ -51,8 +58,8 @@ export const TOUR_STEPS: TourStep[] = [
   },
   {
     id: 'grid-consumption',
-    title: 'Live grid consumption',
-    body: 'Check the grid meter’s live voltage, current and power, plus its cumulative energy reading.',
+    title: 'Live consumption',
+    body: 'Check live voltage, current and power for the active battery or grid source, plus cumulative ATS output energy.',
     icon: 'speedometer-outline',
   },
   {
