@@ -14,9 +14,13 @@ import {
   ExpoSpeechRecognitionModule,
   useSpeechRecognitionEvent,
 } from "expo-speech-recognition";
+import * as Speech from "expo-speech";
 import { AppText as Text } from "./app-text";
 import { scale } from "./glass-ui";
 import { fonts, type ThemeColors } from "../theme";
+import { apiFetch } from "../lib/api";
+import { supabase } from "../lib/supabase";
+import { getCachedDashboardWeatherForPiezii } from "../hooks/use-dashboard-weather";
 import {
   getVoiceRoomAliases,
   parseVoiceIntent,
@@ -25,6 +29,8 @@ import {
   type VoiceRoomAction,
   type VoiceRoomTarget,
   type VoicePowerMode,
+  type VoiceNavigationTarget,
+  type PowerManagementTab,
 } from "../utils/voiceCommandParser";
 
 const HUB_STORAGE_KEY = "bawatpieza_hub_id";
@@ -140,8 +146,86 @@ type Feedback = {
   kind: "info" | "success" | "error";
 };
 
+type PieziiHistoryTurn = { user: string; assistant: string };
+
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
+}
+
+function isVoiceNavigationTarget(value: unknown): value is VoiceNavigationTarget {
+  return [
+    "home", "energy", "reports", "power-management", "schedule", "profile",
+    "my-account", "shared-users", "notifications", "device", "preferences",
+    "about", "system-allocation", "schedule-allocation",
+  ].some((target) => target === value);
+}
+
+function isPowerManagementTab(value: unknown): value is PowerManagementTab {
+  return ["monitor", "configure", "allocation", "override"].some((tab) => tab === value);
+}
+
+function intentFromPieziiAction(value: unknown, feedback: string): ParsedVoiceIntent | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const action = value as Record<string, unknown>;
+  switch (action.type) {
+    case "hardware":
+      if (action.command === "grid" || action.command === "battery" || action.command === "shutdown") {
+        return { type: "hardware", command: action.command, feedback };
+      }
+      return null;
+    case "available-power":
+      if (Array.isArray(action.excludedSources)) {
+        const excludedSources = action.excludedSources.filter(
+          (source): source is VoicePowerSource => source === "grid" || source === "battery",
+        );
+        if (excludedSources.length !== action.excludedSources.length) return null;
+        return {
+          type: "available-power",
+          excludedSources: [...new Set(excludedSources)],
+          feedback,
+        };
+      }
+      return null;
+    case "room":
+      if (
+        typeof action.roomId === "string" &&
+        (action.action === "turn_on" || action.action === "turn_off")
+      ) {
+        return {
+          type: "room",
+          roomId: action.roomId,
+          action: action.action,
+          feedback,
+        };
+      }
+      return null;
+    case "room-group":
+      if (Array.isArray(action.roomIds) && action.roomIds.every((id) => typeof id === "string")) {
+        return {
+          type: "room-group",
+          roomIds: action.roomIds.filter((id): id is string => typeof id === "string"),
+          action: "turn_on",
+          feedback,
+        };
+      }
+      return null;
+    case "navigate": {
+      if (
+        isVoiceNavigationTarget(action.target) &&
+        (action.tab === undefined || isPowerManagementTab(action.tab))
+      ) {
+        return {
+          type: "navigate",
+          target: action.target,
+          ...(action.tab === undefined ? {} : { tab: action.tab }),
+          feedback,
+        };
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
 }
 
 function contextualStringsForRooms(rooms: readonly VoiceRoomTarget[]): string[] {
@@ -196,6 +280,7 @@ export function VoiceCommandButton({
   const pendingFinalTranscriptRef = useRef<string | null>(null);
   const latestTranscriptRef = useRef("");
   const stopPromiseRef = useRef<Promise<void> | null>(null);
+  const historyRef = useRef<PieziiHistoryTurn[]>([]);
   const [modalVisible, setModalVisible] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [isStarting, setIsStarting] = useState(false);
@@ -232,6 +317,7 @@ export function VoiceCommandButton({
     return () => {
       mountedRef.current = false;
       isHoldingRef.current = false;
+      Speech.stop();
       if (!recognitionActiveRef.current) return;
 
       recognitionActiveRef.current = false;
@@ -244,20 +330,6 @@ export function VoiceCommandButton({
         );
       }
     };
-  }, []);
-
-  const openVoiceModal = useCallback(() => {
-    modalSessionRef.current += 1;
-    isHoldingRef.current = false;
-    setIsHolding(false);
-    pendingFinalTranscriptRef.current = null;
-    setTranscript("");
-    setFeedback({
-      message: "Hold the microphone to speak; release to send.",
-      kind: "info",
-    });
-    modalVisibleRef.current = true;
-    setModalVisible(true);
   }, []);
 
   const closeVoiceModal = useCallback(async () => {
@@ -290,20 +362,22 @@ export function VoiceCommandButton({
   }, [stopSpeechRecognition]);
 
   const processIntent = useCallback(
-    async (intent: ParsedVoiceIntent) => {
+    async (intent: ParsedVoiceIntent): Promise<string> => {
       setFeedback({ message: intent.feedback, kind: "success" });
+      let spokenReply = intent.feedback;
 
       if (recognitionActiveRef.current) {
         try {
           await stopSpeechRecognition();
         } catch (error) {
           if (mountedRef.current) {
+            spokenReply = errorMessage(error, "Could not stop speech recognition.");
             setFeedback({
-              message: errorMessage(error, "Could not stop speech recognition."),
+              message: spokenReply,
               kind: "error",
             });
           }
-          return;
+          return spokenReply;
         }
       }
 
@@ -312,13 +386,14 @@ export function VoiceCommandButton({
           await onSelectPowerMode(intent.command);
         } catch (error) {
           if (mountedRef.current) {
+            spokenReply = errorMessage(error, "Could not apply that power command.");
             setFeedback({
-              message: errorMessage(error, "Could not apply that power command."),
+              message: spokenReply,
               kind: "error",
             });
           }
         }
-        return;
+        return spokenReply;
       }
 
       if (intent.type === "available-power") {
@@ -326,81 +401,86 @@ export function VoiceCommandButton({
           await onSelectAvailablePower(intent.excludedSources);
         } catch (error) {
           if (mountedRef.current) {
+            spokenReply = errorMessage(
+              error,
+              "Could not determine which power source is available.",
+            );
             setFeedback({
-              message: errorMessage(
-                error,
-                "Could not determine which power source is available.",
-              ),
+              message: spokenReply,
               kind: "error",
             });
           }
         }
-        return;
+        return spokenReply;
       }
 
       if (intent.type === "room-ambiguous") {
         if (mountedRef.current) {
           setFeedback({ message: intent.feedback, kind: "error" });
         }
-        return;
+        return intent.feedback;
       }
 
       if (intent.type === "room") {
         if (!onSelectRoom) {
+          spokenReply = "Room controls are not available right now.";
           if (mountedRef.current) {
             setFeedback({
-              message: "Room controls are not available right now.",
+              message: spokenReply,
               kind: "error",
             });
           }
-          return;
+          return spokenReply;
         }
         try {
           await onSelectRoom(intent.roomId, intent.action);
         } catch (error) {
           if (mountedRef.current) {
+            spokenReply = errorMessage(
+              error,
+              `Could not turn ${intent.action === "turn_on" ? "on" : "off"} that room's bulb.`,
+            );
             setFeedback({
-              message: errorMessage(
-                error,
-                `Could not turn ${intent.action === "turn_on" ? "on" : "off"} that room's bulb.`,
-              ),
+              message: spokenReply,
               kind: "error",
             });
           }
         }
-        return;
+        return spokenReply;
       }
 
       if (intent.type === "room-group") {
         if (!onSelectRooms) {
+          spokenReply = "Room controls are not available right now.";
           if (mountedRef.current) {
             setFeedback({
-              message: "Room controls are not available right now.",
+              message: spokenReply,
               kind: "error",
             });
           }
-          return;
+          return spokenReply;
         }
         try {
           await onSelectRooms(intent.roomIds);
         } catch (error) {
           if (mountedRef.current) {
+            spokenReply = errorMessage(
+              error,
+              "Could not turn on all configured room bulbs.",
+            );
             setFeedback({
-              message: errorMessage(
-                error,
-                "Could not turn on all configured room bulbs.",
-              ),
+              message: spokenReply,
               kind: "error",
             });
           }
         }
-        return;
+        return spokenReply;
       }
 
       if (intent.target === "reports") {
         await closeVoiceModal();
         router.push("/pages/reports");
-        return;
+        return spokenReply;
       }
 
       if (
@@ -417,7 +497,7 @@ export function VoiceCommandButton({
               allocationDestination: "menu",
             },
           });
-          return;
+          return spokenReply;
         }
 
         switch (intent.target) {
@@ -452,30 +532,32 @@ export function VoiceCommandButton({
             router.push("/pages/about");
             break;
         }
-        return;
+        return spokenReply;
       }
 
       let hubId: string | null;
       try {
         hubId = await AsyncStorage.getItem(HUB_STORAGE_KEY);
       } catch (error) {
+        spokenReply = errorMessage(error, "Could not read the active hub.");
         if (mountedRef.current) {
           setFeedback({
-            message: errorMessage(error, "Could not read the active hub."),
+            message: spokenReply,
             kind: "error",
           });
         }
-        return;
+        return spokenReply;
       }
 
       if (!hubId) {
+        spokenReply = "Connect a hub before opening Allocation setup.";
         if (mountedRef.current) {
           setFeedback({
-            message: "Connect a hub before opening Allocation setup.",
+            message: spokenReply,
             kind: "error",
           });
         }
-        return;
+        return spokenReply;
       }
 
       await closeVoiceModal();
@@ -488,6 +570,7 @@ export function VoiceCommandButton({
           hubId,
         },
       });
+      return spokenReply;
     },
     [
       closeVoiceModal,
@@ -500,39 +583,192 @@ export function VoiceCommandButton({
     ],
   );
 
+  const speakReply = useCallback(
+    async (text: string) => {
+      const spokenText = text.trim();
+      if (!spokenText) return;
+      if (recognitionActiveRef.current) {
+        await stopSpeechRecognition();
+      }
+      await new Promise<void>((resolve) => {
+        let finished = false;
+        let usedDefaultVoice = false;
+        const finishSpeech = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(speechTimeout);
+          resolve();
+        };
+        const onSpeechError = (error: unknown) => {
+          if (!usedDefaultVoice) {
+            usedDefaultVoice = true;
+            console.warn("[voice-command] en-PH speech failed; retrying with the device default voice:", error);
+            try {
+              Speech.speak(spokenText, {
+                onDone: finishSpeech,
+                onStopped: finishSpeech,
+                onError: (fallbackError) => {
+                  console.warn("[voice-command] Device-default speech failed:", fallbackError);
+                  if (mountedRef.current) {
+                    setFeedback({
+                      message: "Piezii answered, but text-to-speech is unavailable on this device.",
+                      kind: "error",
+                    });
+                  }
+                  finishSpeech();
+                },
+              });
+              return;
+            } catch (fallbackError) {
+              console.warn("[voice-command] Could not start device-default speech:", fallbackError);
+            }
+          }
+          finishSpeech();
+        };
+        const speechTimeout = setTimeout(() => {
+          console.warn("[voice-command] Speech output did not finish before timeout.");
+          Speech.stop();
+          finishSpeech();
+        }, 15_000);
+        try {
+          Speech.speak(spokenText, {
+            language: "en-PH",
+            onDone: finishSpeech,
+            onStopped: finishSpeech,
+            onError: onSpeechError,
+          });
+        } catch (error) {
+          if (mountedRef.current) {
+            setFeedback({
+              message: errorMessage(error, "Piezii could not speak the reply."),
+              kind: "error",
+            });
+          }
+          onSpeechError(error);
+        }
+      });
+    },
+    [stopSpeechRecognition],
+  );
+
+  const openVoiceModal = useCallback(() => {
+    modalSessionRef.current += 1;
+    isHoldingRef.current = false;
+    setIsHolding(false);
+    pendingFinalTranscriptRef.current = null;
+    setTranscript("");
+    setFeedback({
+      message: "Hold the microphone to speak, then release to send.",
+      kind: "info",
+    });
+    modalVisibleRef.current = true;
+    setModalVisible(true);
+  }, []);
+
   const processFinalTranscript = useCallback(
     async (result: string) => {
       if (handledFinalResultRef.current) return;
       handledFinalResultRef.current = true;
       pendingFinalTranscriptRef.current = null;
 
-      const intent = parseVoiceIntent(result, rooms);
-      if (intent) {
-        await processIntent(intent);
+      const command = result.trim();
+      if (!command) {
+        handledFinalResultRef.current = false;
         return;
       }
 
-      if (recognitionActiveRef.current) {
-        try {
-          await stopSpeechRecognition();
-        } catch (error) {
-          if (mountedRef.current) {
-            setFeedback({
-              message: errorMessage(error, "Could not stop speech recognition."),
-              kind: "error",
-            });
-          }
-          return;
-        }
+      if (mountedRef.current) {
+        setFeedback({ message: "Piezii heard you. Thinking...", kind: "info" });
       }
+      let spokenReply = "";
+      try {
+        const intent = parseVoiceIntent(command, rooms);
+        if (intent) {
+          spokenReply = await processIntent(intent);
+        } else {
+          if (recognitionActiveRef.current) await stopSpeechRecognition();
+          const hubId = await AsyncStorage.getItem(HUB_STORAGE_KEY);
+          if (!hubId) throw new Error("Connect a hub before asking Piezii for account or device information.");
+          const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+          if (sessionError) throw sessionError;
+          const accessToken = sessionData.session?.access_token;
+          if (!accessToken) throw new Error("Sign in to use Piezii.");
+          const asksWeather =
+            /\b(?:weather|rain|raining|rainy|forecast|temperature|humid|humidity|wind|thunderstorm|hot|cold|panahon|ulan|uulan|maulan|temperatura|mahangin|bagyo)\b/i.test(
+              command,
+            );
+          const weather = asksWeather
+            ? await getCachedDashboardWeatherForPiezii()
+            : null;
 
-      setFeedback({
-        message:
-          "Command not recognized. Try a power command, room name or number, all rooms, page, or tab.",
-        kind: "error",
-      });
+          const response = await apiFetch("/api/piezii", {
+            method: "POST",
+            headers: {
+              Accept: "application/json",
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${accessToken}`,
+            },
+            body: JSON.stringify({
+              hubId,
+              transcript: command.slice(0, 250),
+              ...(weather ? { weather } : {}),
+              rooms: rooms.map(({ id, name, channel, placeType, isOn }) => ({
+                id,
+                name,
+                ...(channel === undefined ? {} : { channel }),
+                ...(placeType === undefined ? {} : { placeType }),
+                ...(isOn === undefined ? {} : { isOn }),
+              })),
+              history: historyRef.current.slice(-4),
+            }),
+            timeoutMs: 20_000,
+            cacheTtlMs: 0,
+          });
+          const payload: unknown = await response.json();
+          if (!response.ok) {
+            const message =
+              typeof payload === "object" &&
+              payload !== null &&
+              "error" in payload &&
+              typeof payload.error === "string"
+                ? payload.error
+                : `Piezii request failed (HTTP ${response.status}).`;
+            throw new Error(message);
+          }
+          if (typeof payload !== "object" || payload === null) {
+            throw new Error("Piezii returned an invalid response.");
+          }
+
+          const reply =
+            "spokenReply" in payload && typeof payload.spokenReply === "string"
+              ? payload.spokenReply
+              : "feedback" in payload && typeof payload.feedback === "string"
+                ? payload.feedback
+                : "";
+          if (!reply.trim()) throw new Error("Piezii returned an empty response.");
+
+          if ("action" in payload) {
+            const actionIntent = intentFromPieziiAction(payload.action, reply);
+            if (!actionIntent) throw new Error("Piezii returned an unsupported app action.");
+            spokenReply = await processIntent(actionIntent);
+          } else if (mountedRef.current) {
+            setFeedback({ message: reply, kind: "success" });
+          }
+          if (!("action" in payload)) spokenReply = reply;
+        }
+
+        historyRef.current = [
+          ...historyRef.current,
+          { user: command.slice(0, 250), assistant: spokenReply.slice(0, 250) },
+        ].slice(-4);
+        await speakReply(spokenReply);
+      } catch (error) {
+        const message = errorMessage(error, "Piezii could not complete that request.");
+        if (mountedRef.current) setFeedback({ message, kind: "error" });
+        await speakReply(message);
+      }
     },
-    [processIntent, rooms, stopSpeechRecognition],
+    [processIntent, rooms, speakReply, stopSpeechRecognition],
   );
 
   const stopListening = useCallback(async () => {
@@ -581,6 +817,8 @@ export function VoiceCommandButton({
     setIsListening(true);
     latestTranscriptRef.current = "";
     setTranscript("");
+    handledFinalResultRef.current = false;
+    pendingFinalTranscriptRef.current = null;
     setFeedback({ message: "Listening... release to send.", kind: "info" });
   });
 
@@ -602,7 +840,8 @@ export function VoiceCommandButton({
   });
 
   useSpeechRecognitionEvent("result", (event) => {
-    const result = event.results?.[0]?.transcript ?? "";
+    const lastResult = event.results?.[event.results.length - 1];
+    const result = lastResult?.transcript ?? "";
     if (result.trim()) {
       latestTranscriptRef.current = result.trim();
       setTranscript(result);
@@ -678,7 +917,7 @@ export function VoiceCommandButton({
       await ExpoSpeechRecognitionModule.start({
         lang: "en-PH",
         interimResults: true,
-        continuous: true,
+        continuous: false,
         contextualStrings: contextualStringsForRooms(rooms),
       });
       if (
@@ -786,7 +1025,16 @@ export function VoiceCommandButton({
                 onPressIn={() => {
                   isHoldingRef.current = true;
                   setIsHolding(true);
-                  void startListening();
+                  void (async () => {
+                    try {
+                      await startListening();
+                    } catch (error) {
+                      setFeedback({
+                        message: errorMessage(error, "Could not start speech recognition."),
+                        kind: "error",
+                      });
+                    }
+                  })();
                 }}
                 onPressOut={() => void stopListening()}
                 style={({ pressed }) => [
