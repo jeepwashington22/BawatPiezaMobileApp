@@ -14,6 +14,10 @@ import { CountUpText } from "../count-up-text";
 import { TourSpot } from "../app-tour-overlay";
 import { TileLoader } from "../tile-loader";
 import { getHeatmapTileColor } from "../heatmap-tile-grid";
+import type {
+  TileGridDimensions,
+  TilePlacement,
+} from "../../lib/device-setup";
 import { TileHeatScene } from "./tile-heat-scene-adaptive";
 import {
   GENERATION_CHART_H,
@@ -577,6 +581,9 @@ type Props = {
   activeOrangeDark: string;
   batteryPct: number | null;
   displayVoltage: string;
+  batteryVoltage: number | null;
+  batteryCurrent: number | null;
+  batteryPower: number | null;
   gridVoltage: number | null;
   gridCurrent: number | null;
   gridPower: number | null;
@@ -598,6 +605,8 @@ type Props = {
   stats: Stat[];
   openOverrides: () => void;
   installedTileCount?: number;
+  tilePlacements?: TilePlacement[];
+  tileGridDimensions?: TileGridDimensions;
   detectedTileCount?: number;
   offlineTileIndexes?: number[];
   footsteps?: number;
@@ -618,6 +627,9 @@ export function DashboardStats({
   activeOrangeDark,
   batteryPct,
   displayVoltage,
+  batteryVoltage,
+  batteryCurrent,
+  batteryPower,
   gridVoltage,
   gridCurrent,
   gridPower,
@@ -639,6 +651,8 @@ export function DashboardStats({
   stats,
   openOverrides,
   installedTileCount = 0,
+  tilePlacements = [],
+  tileGridDimensions,
   detectedTileCount = installedTileCount,
   offlineTileIndexes = [],
   footsteps = 0,
@@ -649,6 +663,25 @@ export function DashboardStats({
   smokeDetected = false,
 }: Props) {
   const { holidayThemeEnabled } = useTheme();
+  const batteryConsumptionActive = powerMode === "battery";
+  const hasActiveConsumptionSource =
+    powerMode === "battery" || powerMode === "grid";
+  const consumptionVoltage = batteryConsumptionActive
+    ? batteryVoltage
+    : powerMode === "grid"
+      ? gridVoltage
+      : null;
+  const consumptionCurrent = batteryConsumptionActive
+    ? batteryCurrent
+    : powerMode === "grid"
+      ? gridCurrent
+      : null;
+  const consumptionPower = batteryConsumptionActive
+    ? batteryPower
+    : powerMode === "grid"
+      ? gridPower
+      : null;
+  const consumptionEnergy = hasActiveConsumptionSource ? gridEnergyKwh : null;
   const displayedGeneration =
     energyUnit === "Wh"
       ? selectedConsumption.kwh * 1000
@@ -777,22 +810,24 @@ export function DashboardStats({
                     </Text>
                   </View>
                   <View style={{ alignItems: "flex-end" }}>
-                    <Pressable
-                      onPress={onOpenHeatmap}
-                      hitSlop={8}
-                      accessibilityRole="button"
-                      accessibilityLabel="Full heatmap"
-                      style={st.hsLink}
-                    >
-                      <Text style={[st.hsLinkText, { color: activeOrangeDark }]}>
-                        Full heatmap
-                      </Text>
-                      <Ionicons
-                        name="chevron-forward"
-                        size={scale(11)}
-                        color={activeOrangeDark}
-                      />
-                    </Pressable>
+                    <TourSpot id="full-heatmap" style={{ alignSelf: "flex-end" }}>
+                      <Pressable
+                        onPress={onOpenHeatmap}
+                        hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityLabel="Full heatmap"
+                        style={st.hsLink}
+                      >
+                        <Text style={[st.hsLinkText, { color: activeOrangeDark }]}>
+                          Full heatmap
+                        </Text>
+                        <Ionicons
+                          name="chevron-forward"
+                          size={scale(11)}
+                          color={activeOrangeDark}
+                        />
+                      </Pressable>
+                    </TourSpot>
                     {liveReport ? (
                       <Text
                         numberOfLines={1}
@@ -838,6 +873,8 @@ export function DashboardStats({
                     isActive={isActive}
                     deviceStatus={deviceStatus}
                     installedTileCount={installedTileCount}
+                    tilePlacements={tilePlacements}
+                    tileGridDimensions={tileGridDimensions}
                     offlineTileIndexes={offlineTileIndexes}
                     footsteps={footsteps}
                     batteryPct={batteryPct}
@@ -1222,19 +1259,23 @@ export function DashboardStats({
           <View style={st.sectionTitleRow}>
             <Ionicons name="speedometer" size={scale(15)} color={activeAccent} />
             <Text style={[st.sectionTitle, { color: c.text }]}>
-              live grid consumption
+              {batteryConsumptionActive
+                ? "live battery consumption"
+                : powerMode === "grid"
+                  ? "live grid consumption"
+                  : "live consumption"}
             </Text>
           </View>
           {/* Four separate colour-coded cards, 2 rows x 2 columns. */}
           <View style={{ gap: scale(9) }}>
             {[
               [
-                { label: "Voltage", value: formatTelemetryValue(gridVoltage, 1), unit: "V", kind: "voltage" as const, raw: gridVoltage },
-                { label: "Current", value: formatTelemetryValue(gridCurrent, 3), unit: "A", kind: "current" as const, raw: gridCurrent },
+                { label: "Voltage", value: formatTelemetryValue(consumptionVoltage, 1), unit: "V", kind: "voltage" as const, raw: consumptionVoltage },
+                { label: "Current", value: formatTelemetryValue(consumptionCurrent, 3), unit: "A", kind: "current" as const, raw: consumptionCurrent },
               ],
               [
-                { label: "Power", value: formatTelemetryValue(gridPower, 1), unit: "W", kind: "power" as const, raw: gridPower },
-                { label: "Energy", value: formatTelemetryValue(gridEnergyKwh, 3), unit: "kWh", kind: "energy" as const, raw: gridEnergyKwh },
+                { label: "Power", value: formatTelemetryValue(consumptionPower, 1), unit: "W", kind: "power" as const, raw: consumptionPower },
+                { label: "Energy", value: formatTelemetryValue(consumptionEnergy, 3), unit: "kWh", kind: "energy" as const, raw: consumptionEnergy },
               ],
             ].map((pair, rowIndex) => (
               <View key={rowIndex} style={{ flexDirection: "row", gap: scale(9) }}>
@@ -1336,8 +1377,12 @@ export function DashboardStats({
                 flex: 1,
               }}
             >
-              {deviceStatus === "Online"
-                ? "Live PZEM-004T readings · energy is the meter's cumulative kWh"
+              {powerMode === "shutdown"
+                ? "Power is shut down · no active consumption source"
+                : deviceStatus === "Online"
+                ? batteryConsumptionActive
+                  ? "Live battery-bus readings · energy is cumulative ATS output kWh"
+                  : "Live PZEM-004T readings · energy is cumulative ATS output kWh"
                 : deviceStatus === "Offline"
                   ? "Device offline · readings may be outdated"
                   : "Waiting for device telemetry"}

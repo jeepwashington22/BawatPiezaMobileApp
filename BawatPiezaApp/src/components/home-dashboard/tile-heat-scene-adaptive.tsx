@@ -9,6 +9,20 @@ function sameList<T>(a?: readonly T[], b?: readonly T[]) {
   return a.every((value, index) => value === b[index]);
 }
 
+function sameTilePlacements(
+  a?: SceneProps["tilePlacements"],
+  b?: SceneProps["tilePlacements"],
+) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every(
+    (placement, index) =>
+      placement.col === b[index].col &&
+      placement.row === b[index].row &&
+      placement.half === b[index].half,
+  );
+}
+
 function sameCallouts(a?: SceneProps["callouts"], b?: SceneProps["callouts"]) {
   if (a === b) return true;
   if (!a || !b) return false;
@@ -38,6 +52,9 @@ function scenePropsEqual(prev: SceneProps, next: SceneProps) {
     prev.deviceStatus === next.deviceStatus &&
     prev.visualizationOnly === next.visualizationOnly &&
     prev.installedTileCount === next.installedTileCount &&
+    sameTilePlacements(prev.tilePlacements, next.tilePlacements) &&
+    prev.tileGridDimensions?.columns === next.tileGridDimensions?.columns &&
+    prev.tileGridDimensions?.rows === next.tileGridDimensions?.rows &&
     sameList(prev.offlineTileIndexes, next.offlineTileIndexes) &&
     prev.footsteps === next.footsteps &&
     prev.activeTile === next.activeTile &&

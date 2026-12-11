@@ -26,12 +26,17 @@ import { supabase } from "../../lib/supabase";
 import {
   DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
   loadConfiguredDashboardZones,
+  loadDashboardTileLayout,
   loadDetectedDashboardTileCount,
   loadInstalledDashboardTileCount,
   loadDashboardTileHealth,
   subscribeToLiveDashboardTileHealth,
   subscribeToLiveTileDetection,
 } from "../../components/home-dashboard/dashboard-scene-config";
+import type {
+  TileGridDimensions,
+  TilePlacement,
+} from "../../lib/device-setup";
 import { resolveSite } from "../../components/home-dashboard/room-kind";
 import { DashboardStats } from "../../components/home-dashboard/stats-and-battery";
 import {
@@ -76,6 +81,7 @@ type SystemEnergyGenerationDay = {
 type HubTelemetry = {
   bat_pct?: unknown;
   bat_v?: unknown;
+  bat_a?: unknown;
   bat_w?: unknown;
   dyn_v?: unknown;
   dyn_w?: unknown;
@@ -221,6 +227,9 @@ export default function HomeScreen() {
   const [batteryPct, setBatteryPct] = useState<number | null>(null);
   const [livePower, setLivePower] = useState<number | null>(null);
   const [displayVoltage, setDisplayVoltage] = useState<string>("0.00");
+  const [batteryVoltage, setBatteryVoltage] = useState<number | null>(null);
+  const [batteryCurrent, setBatteryCurrent] = useState<number | null>(null);
+  const [batteryPower, setBatteryPower] = useState<number | null>(null);
   const [gridVoltage, setGridVoltage] = useState<number | null>(null);
   const [gridCurrent, setGridCurrent] = useState<number | null>(null);
   const [gridPower, setGridPower] = useState<number | null>(null);
@@ -634,6 +643,9 @@ export default function HomeScreen() {
     setBatteryPct(null);
     setLivePower(null);
     setDisplayVoltage("0.00");
+    setBatteryVoltage(null);
+    setBatteryCurrent(null);
+    setBatteryPower(null);
     setGridVoltage(null);
     setGridCurrent(null);
     setGridPower(null);
@@ -754,16 +766,26 @@ export default function HomeScreen() {
             setBatteryPct(Math.min(100, Math.max(0, batteryPercentage)));
           }
 
-          const batteryVoltage = readTelemetryNumber(data.bat_v);
-          if (batteryVoltage !== null) {
-            setDisplayVoltage(batteryVoltage.toFixed(2));
+          const reportedBatteryVoltage = readTelemetryNumber(data.bat_v);
+          if (reportedBatteryVoltage !== null) {
+            setBatteryVoltage(reportedBatteryVoltage);
+            setDisplayVoltage(reportedBatteryVoltage.toFixed(2));
+          }
+
+          const reportedBatteryCurrent = readTelemetryNumber(data.bat_a);
+          if (reportedBatteryCurrent !== null) {
+            setBatteryCurrent(reportedBatteryCurrent);
           }
 
           const generatedPower = readTelemetryNumber(data.dyn_w);
-          const batteryPower = readTelemetryNumber(data.bat_w);
+          const reportedBatteryPower = readTelemetryNumber(data.bat_w);
+          if (reportedBatteryPower !== null) {
+            setBatteryPower(reportedBatteryPower);
+          }
           if (generatedPower !== null) setLivePower(Math.round(generatedPower));
-          else if (batteryPower !== null)
-            setLivePower(Math.round(batteryPower));
+          else if (reportedBatteryPower !== null) {
+            setLivePower(Math.round(reportedBatteryPower));
+          }
 
           const voltage =
             readTelemetryNumber(data.grid_v) ??
@@ -1013,7 +1035,6 @@ export default function HomeScreen() {
         name: zone.name,
         channel: zone.channel,
         placeType: resolveSite(zone.name, zone.site).kind,
-        isOn: zone.on,
       }));
 
     setVoiceRoomControl({
@@ -1035,10 +1056,14 @@ export default function HomeScreen() {
 
   const [activeTile] = useState<number | null>(null);
   const [installedTileCount, setInstalledTileCount] = useState(0);
+  const [tilePlacements, setTilePlacements] = useState<TilePlacement[]>([]);
+  const [tileGridDimensions, setTileGridDimensions] =
+    useState<TileGridDimensions>({ columns: 1, rows: 1 });
   const [detectedTileCount, setDetectedTileCount] = useState(0);
   const [offlineTileIndexes, setOfflineTileIndexes] = useState<number[]>([]);
   const [hasLoadedInstalledTileCount, setHasLoadedInstalledTileCount] =
     useState(false);
+  const [hasLoadedTileLayout, setHasLoadedTileLayout] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -1116,6 +1141,44 @@ export default function HomeScreen() {
       cancelled = true;
       unsubscribeFromTileDetection?.();
       unsubscribeFromTileHealth?.();
+    };
+  }, [hasDevice]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (hasDevice !== true) return undefined;
+
+    const loadTileLayout = async () => {
+      try {
+        const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+        const tileCount = await loadInstalledDashboardTileCount(hubId);
+        const layout = await loadDashboardTileLayout(hubId, tileCount);
+        if (!cancelled) {
+          setTilePlacements(layout.tilePlacements);
+          setTileGridDimensions(layout.tileGridDimensions);
+        }
+      } catch (error) {
+        console.error("[dashboard] failed to read tile placement", error);
+        if (!cancelled) {
+          setTilePlacements([]);
+          setTileGridDimensions({ columns: 1, rows: 1 });
+        }
+      } finally {
+        if (!cancelled) setHasLoadedTileLayout(true);
+      }
+    };
+
+    const subscription = DeviceEventEmitter.addListener(
+      DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
+      () => {
+        setHasLoadedTileLayout(false);
+        void loadTileLayout();
+      },
+    );
+    void loadTileLayout();
+    return () => {
+      cancelled = true;
+      subscription.remove();
     };
   }, [hasDevice]);
 
@@ -1438,12 +1501,17 @@ export default function HomeScreen() {
               powerMode={effectiveMode}
               isActive={isActive}
               isLoading={
-                isLoadingDashboardData || !hasLoadedInstalledTileCount
+                isLoadingDashboardData ||
+                !hasLoadedInstalledTileCount ||
+                (isActive && !hasLoadedTileLayout)
               }
               activeAccent={activeAccent}
               activeOrangeDark={activeOrangeDark}
               batteryPct={displayedBatteryPct}
               displayVoltage={displayVoltage}
+              batteryVoltage={batteryVoltage}
+              batteryCurrent={batteryCurrent}
+              batteryPower={batteryPower}
               gridVoltage={gridVoltage}
               gridCurrent={gridCurrent}
               gridPower={gridPower}
@@ -1465,6 +1533,8 @@ export default function HomeScreen() {
               stats={stats}
               openOverrides={openOverrides}
               installedTileCount={installedTileCount}
+              tilePlacements={tilePlacements}
+              tileGridDimensions={tileGridDimensions}
               detectedTileCount={detectedTileCount}
               offlineTileIndexes={offlineTileIndexes}
               footsteps={footsteps}

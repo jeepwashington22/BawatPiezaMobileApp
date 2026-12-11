@@ -51,6 +51,7 @@ type PowerOverrideContextValue = {
   closeOverrides: () => void;
   voiceRoomControl: VoiceRoomControl | null;
   setVoiceRoomControl: (control: VoiceRoomControl | null) => void;
+  roomRelayStates: Record<number, boolean>;
   sendRoomRelayCommand: (channel: number, state: boolean) => Promise<void>;
   smokeEmergencyActive: boolean;
   smokeEmergencyZone: string;
@@ -150,6 +151,8 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
   const [overridesOpen, setOverridesOpen] = useState(false);
   const [voiceRoomControl, setVoiceRoomControlState] =
     useState<VoiceRoomControl | null>(null);
+  const [roomRelayStates, setRoomRelayStates] =
+    useState<Record<number, boolean>>({});
   const [allocationStopConfirmationOpen, setAllocationStopConfirmationOpen] =
     useState(false);
   const [allocationStopActionLabel, setAllocationStopActionLabel] = useState("");
@@ -448,10 +451,21 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
     let activeHubId: string | null = null;
     let client: Paho.Client | null = null;
     let checkTimer: ReturnType<typeof setTimeout> | null = null;
+    let relayStateTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    const clearRelayStateTimeout = () => {
+      if (relayStateTimeout) clearTimeout(relayStateTimeout);
+      relayStateTimeout = null;
+    };
+    const clearRoomRelayStates = () => {
+      clearRelayStateTimeout();
+      setRoomRelayStates({});
+    };
 
     const connectForHub = (hubId: string) => {
       if (!active || hubId === activeHubId && client?.isConnected()) return;
       if (client?.isConnected()) client.disconnect();
+      clearRoomRelayStates();
       activeHubId = hubId;
       hubIdRef.current = hubId;
       lastHubTelemetryAtRef.current = null;
@@ -473,6 +487,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
           gridAvailabilityRef.current = null;
           gridAvailabilityUpdatedAtRef.current = null;
           batteryAvailabilityUpdatedAtRef.current = null;
+          clearRoomRelayStates();
         }
       };
       nextClient.onMessageArrived = (message: Paho.Message) => {
@@ -484,6 +499,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
               gridAvailabilityRef.current = null;
               gridAvailabilityUpdatedAtRef.current = null;
               batteryAvailabilityUpdatedAtRef.current = null;
+              clearRoomRelayStates();
             }
           } catch (error) {
             console.warn("[power-override] failed to parse hub connection status", error);
@@ -494,6 +510,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
         lastHubTelemetryAtRef.current = Date.now();
         try {
           const telemetry = JSON.parse(message.payloadString) as {
+            [key: string]: unknown;
             power_mode?: unknown;
             previous_power_mode?: unknown;
             power_mode_event_id?: unknown;
@@ -506,6 +523,19 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
             short_zone?: unknown;
             short_event_id?: unknown;
           };
+          const relayStates: Record<number, boolean> = {};
+          for (let channel = 1; channel <= 8; channel += 1) {
+            const state = telemetry[`ch${channel}_on`];
+            if (typeof state === "boolean") relayStates[channel] = state;
+          }
+          if (Object.keys(relayStates).length > 0) {
+            setRoomRelayStates(relayStates);
+            clearRelayStateTimeout();
+            relayStateTimeout = setTimeout(
+              () => setRoomRelayStates({}),
+              HUB_TELEMETRY_STALE_MS,
+            );
+          }
           const rawBatteryPercentage = telemetry.bat_pct;
           const batteryPercentage =
             (typeof rawBatteryPercentage === "number" ||
@@ -703,6 +733,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
           connectForHub(hubId);
         } else if (!hubId && activeHubId) {
           if (client?.isConnected()) client.disconnect();
+          clearRoomRelayStates();
           client = null;
           activeHubId = null;
           hubIdRef.current = null;
@@ -720,6 +751,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
       if (checkTimer) clearTimeout(checkTimer);
+      clearRelayStateTimeout();
       if (client && client.isConnected()) {
         client.disconnect();
       }
@@ -1122,6 +1154,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
       closeOverrides,
       voiceRoomControl,
       setVoiceRoomControl,
+      roomRelayStates,
       sendRoomRelayCommand,
       smokeEmergencyActive,
       smokeEmergencyZone,
@@ -1161,6 +1194,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
       closeOverrides,
       voiceRoomControl,
       setVoiceRoomControl,
+      roomRelayStates,
       sendRoomRelayCommand,
       smokeEmergencyActive,
       smokeEmergencyZone,

@@ -8,10 +8,12 @@ import { useRouter, usePathname, useFocusEffect, type Href } from 'expo-router';
 import { ScreenShell } from '../../../components/screen-shell';
 import { TileLoader } from '../../../components/tile-loader';
 import { supabase, signOut } from '../../../lib/supabase';
+import { uploadAvatarImage } from '../../../lib/avatar-upload';
 import { apiFetch } from '../../../lib/api';
 import { useTheme, fonts, type ThemeColors } from '../../../theme';
 import { useAppTour } from '../../../hooks/use-app-tour';
 import { UTILITY_PROVIDER_CHANGED_EVENT } from '../../../lib/utility-providers';
+import type { ImagePickerAsset } from 'expo-image-picker';
 
 const MUTED = 'rgba(10, 42, 74, 0.62)';
 const LINE = 'rgba(10, 42, 74, 0.1)';
@@ -41,8 +43,7 @@ const SECTIONS: HubSection[] = [
     title: 'DEVICE MANAGEMENT',
     items: [
       { icon: 'wifi-outline', label: 'Connections', sub: 'Manage paired devices', href: '/pages/device' },
-      { icon: 'people-outline', label: 'Manage Access', sub: 'Loading access…', href: '/pages/accounts' },
-      { icon: 'options-outline', label: 'System Thresholds', sub: 'Tile floor, degradation & watch list rules', href: '/pages/thresholds' },
+      { icon: 'people-outline', label: 'Manage Access', sub: 'Manage shared users and invites', href: '/pages/accounts' },
     ],
   },
   {
@@ -85,7 +86,7 @@ export default function ProfileScreen() {
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   // Photo picked in the image picker, waiting for the user to confirm in the
   // save modal before it is uploaded.
-  const [pendingImage, setPendingImage] = useState<{ uri: string; mimeType?: string } | null>(null);
+  const [pendingImage, setPendingImage] = useState<ImagePickerAsset | null>(null);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
   const [updatingTwoFactor, setUpdatingTwoFactor] = useState(false);
@@ -130,8 +131,18 @@ export default function ProfileScreen() {
               try {
               const headers = { Authorization: `Bearer ${token}` };
               const [sharedResponse, invitesResponse] = await Promise.all([
-                apiFetch('/accounts?shared=1', { headers, timeoutMs: 1_000, silent: true }),
-                apiFetch('/accounts/invites', { headers, timeoutMs: 1_000, silent: true }),
+                apiFetch('/accounts?shared=1', {
+                  headers,
+                  timeoutMs: 8_000,
+                  cacheTtlMs: 0,
+                  silent: true,
+                }),
+                apiFetch('/accounts/invites', {
+                  headers,
+                  timeoutMs: 8_000,
+                  cacheTtlMs: 0,
+                  silent: true,
+                }),
               ]);
               if (sharedResponse.ok && invitesResponse.ok) {
                 const sharedJson = (await sharedResponse.json()) as { accounts?: unknown[] };
@@ -279,14 +290,14 @@ export default function ProfileScreen() {
         return;
       }
       const result = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        mediaTypes: ['images'],
         allowsEditing: true,
         aspect: [1, 1],
         quality: 0.8,
       });
       if (result.canceled || !result.assets?.length) return;
       const asset = result.assets[0];
-      setPendingImage({ uri: asset.uri, mimeType: asset.mimeType });
+      setPendingImage(asset);
     } catch {
       showUiAlert('Error', 'Could not open the photo library. Please try again.');
     }
@@ -297,16 +308,7 @@ export default function ProfileScreen() {
     if (!pendingImage || !userId) return;
     setUploadingAvatar(true);
     try {
-      const ext = pendingImage.uri.split('.').pop()?.split('?')[0] ?? 'jpg';
-      const path = `${userId}/avatar.${ext}`;
-      const res = await fetch(pendingImage.uri);
-      const blob = await res.blob();
-      const { error: upErr } = await supabase.storage
-        .from('avatars')
-        .upload(path, blob, { contentType: pendingImage.mimeType ?? 'image/jpeg', upsert: true });
-      if (upErr) throw upErr;
-      const { data: pub } = supabase.storage.from('avatars').getPublicUrl(path);
-      const url = `${pub.publicUrl}?t=${Date.now()}`; // bust cache
+      const url = await uploadAvatarImage(userId, pendingImage);
       const { error: profileAvatarError } = await supabase
         .from('user_accounts')
         .update({ avatar_url: url })

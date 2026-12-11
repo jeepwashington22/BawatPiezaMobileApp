@@ -9,6 +9,12 @@ import Svg, { Circle, G, Line, Path, Polygon, Text as SvgText, TSpan } from "rea
 import { AppText as Text } from "../app-text";
 import { getHeatmapTileColor } from "../heatmap-tile-grid";
 import { scale } from "../glass-ui";
+import {
+  normalizeTileGridDimensions,
+  normalizeTilePlacements,
+  type TileGridDimensions,
+  type TilePlacement,
+} from "../../lib/device-setup";
 import type { Mode } from "../../theme";
 import type { HolidayKind } from "../../lib/holidays";
 import {
@@ -269,7 +275,12 @@ function boxFaces(
   }));
 }
 
-function cellRC(k: number, rows: number) {
+function cellRC(
+  k: number,
+  rows: number,
+  placements?: readonly TilePlacement[],
+) {
+  if (placements?.[k]) return placements[k];
   const box = Math.floor(k / 2);
   return { col: Math.floor(box / rows), row: box % rows, half: k % 2 };
 }
@@ -289,10 +300,20 @@ function pickCell(seed: number, traffic: number[]): number {
 /* static world layout (depends only on tile + room counts)            */
 /* ------------------------------------------------------------------ */
 
-function buildWorld(cells: number, roomCount: number) {
-  const boxes = Math.ceil(cells / 2);
-  const rows = boxes > 1 ? 2 : 1;
-  const cols = Math.ceil(boxes / rows);
+function buildWorld(
+  cells: number,
+  roomCount: number,
+  tileGridDimensions: TileGridDimensions,
+  tilePlacements: TilePlacement[],
+) {
+  const rows = Math.max(
+    tileGridDimensions.rows,
+    ...tilePlacements.map((placement) => placement.row + 1),
+  );
+  const cols = Math.max(
+    tileGridDimensions.columns,
+    ...tilePlacements.map((placement) => placement.col + 1),
+  );
   const X = cols + MARGIN * 2;
   const Y = rows + MARGIN * 2;
   const yf = Y - 0.7;
@@ -479,6 +500,8 @@ type Props = {
   deviceStatus: "Connecting..." | "Online" | "Offline";
   visualizationOnly?: boolean;
   installedTileCount: number;
+  tilePlacements?: TilePlacement[];
+  tileGridDimensions?: TileGridDimensions;
   offlineTileIndexes?: number[];
   footsteps: number;
   batteryPct: number | null;
@@ -507,6 +530,8 @@ export function TileHeatScene({
   deviceStatus,
   visualizationOnly = false,
   installedTileCount,
+  tilePlacements,
+  tileGridDimensions,
   offlineTileIndexes = [],
   footsteps,
   batteryPct,
@@ -529,6 +554,14 @@ export function TileHeatScene({
   const n = traffic.length;
   const cells = Math.min(MAX_CELLS, Math.max(0, installedTileCount));
   const layoutCells = Math.max(cells, 1);
+  const placements = useMemo(
+    () => normalizeTilePlacements(tilePlacements?.slice(0, cells), cells),
+    [tilePlacements, cells],
+  );
+  const gridDimensions = useMemo(
+    () => normalizeTileGridDimensions(tileGridDimensions, cells, placements),
+    [tileGridDimensions, cells, placements],
+  );
 
   const cellTraffic = useMemo(
     () =>
@@ -547,8 +580,8 @@ export function TileHeatScene({
     .slice(0, MAX_ROOMS)
     .map((b) => isHubOnline && b && powerMode !== "shutdown");
   const world = useMemo(
-    () => buildWorld(layoutCells, roomList.length),
-    [layoutCells, roomList.length],
+    () => buildWorld(layoutCells, roomList.length, gridDimensions, placements),
+    [layoutCells, roomList.length, gridDimensions, placements],
   );
   const worldRef = useRef<World>(world);
   const trafficRef = useRef<number[]>(cellTraffic);
@@ -582,7 +615,7 @@ export function TileHeatScene({
 
   const triggerStep = (k: number) => {
     const w = worldRef.current;
-    const { col, row, half } = cellRC(k, w.rows);
+    const { col, row, half } = cellRC(k, w.rows, placements);
     const third = half === 0 ? 1 / 3 : 2 / 3;
     const tx = MARGIN + col + third;
     const ty = MARGIN + row + third;
@@ -806,7 +839,7 @@ export function TileHeatScene({
   };
 
   const tileParts: Part[] = Array.from({ length: cells }, (_, k) => {
-    const { col, row, half } = cellRC(k, rows);
+    const { col, row, half } = cellRC(k, rows, placements);
     const bx = MARGIN + col;
     const by = MARGIN + row;
     const base: V2[] =

@@ -1,7 +1,13 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { DeviceEventEmitter } from "react-native";
 
-import { installedTileCountKey } from "../../lib/device-setup";
+import {
+  installedTileCountKey,
+  normalizeTileGridDimensions,
+  normalizeTilePlacements,
+  type TileGridDimensions,
+  type TilePlacement,
+} from "../../lib/device-setup";
 import { supabase } from "../../lib/supabase";
 import { ZONES_STORAGE_KEY } from "../../lib/zone-storage";
 import {
@@ -143,6 +149,47 @@ export async function loadInstalledDashboardTileCount(
     await AsyncStorage.getItem(installedTileCountKey(hubId)),
   );
   return Number.isSafeInteger(localCount) && localCount >= 1 ? localCount : 0;
+}
+
+export type DashboardTileLayout = {
+  tilePlacements: TilePlacement[];
+  tileGridDimensions: TileGridDimensions;
+};
+
+export async function loadDashboardTileLayout(
+  hubId: string | null,
+  tileCount: number,
+): Promise<DashboardTileLayout> {
+  let savedTilePlacements: unknown = null;
+  let savedGridDimensions: unknown = null;
+
+  if (hubId) {
+    try {
+      const { data, error } = await supabase
+        .from("device_setups")
+        .select("setup_payload")
+        .eq("hub_id", hubId)
+        .maybeSingle();
+      if (error) throw error;
+      savedTilePlacements = data?.setup_payload?.tile_placements;
+      savedGridDimensions = data?.setup_payload?.tile_grid_dimensions;
+    } catch (error) {
+      console.warn("[dashboard] Could not load saved tile placement", error);
+    }
+  }
+
+  const tilePlacements = normalizeTilePlacements(
+    savedTilePlacements,
+    tileCount,
+  );
+  return {
+    tilePlacements,
+    tileGridDimensions: normalizeTileGridDimensions(
+      savedGridDimensions,
+      tileCount,
+      tilePlacements,
+    ),
+  };
 }
 
 export async function loadDetectedDashboardTileCount(
