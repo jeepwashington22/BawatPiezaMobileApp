@@ -1,5 +1,5 @@
 import { fonts, useTheme, type ThemeColors } from "../../theme";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   StyleSheet,
@@ -16,12 +16,13 @@ import {
   DeviceLinkScene,
   type LinkState,
 } from "../../components/device-link-scene";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { supabase } from "../../lib/supabase";
 import { apiFetch, clearApiGetCache } from "../../lib/api";
 import { notifyDeviceAccessChanged } from "../../components/device-status-banner";
 import { deviceSetupRequiredKey } from "../../lib/device-setup";
+import { formatHubDisplayName } from "../../lib/hub-display";
 
 // @ts-ignore
 import Paho from "paho-mqtt";
@@ -195,125 +196,151 @@ export default function DeviceScreen() {
     deviceStatusRef.current = deviceStatus;
   }, [deviceStatus]);
 
-  useEffect(() => {
-    if (!hubId) return;
-    deviceStatusRef.current = "Checking...";
+  useFocusEffect(
+    useCallback(() => {
+      if (!hubId) return;
+      deviceStatusRef.current = "Checking...";
+      setDeviceStatus("Checking...");
 
-    // Sanitize MAC ID (strip colons, lowercase) to match ESP32 topic format
-    const cleanHubId = hubId.replace(/:/g, "").toLowerCase();
+      // Sanitize MAC ID (strip colons, lowercase) to match ESP32 topic format
+      const cleanHubId = hubId.replace(/:/g, "").toLowerCase();
+      const clientId =
+        "app_device_" + Math.random().toString(16).substring(2, 10);
+      const client = new Paho.Client(
+        "broker.hivemq.com",
+        8884,
+        "/mqtt",
+        clientId,
+      );
+      const telemetryTopic = `bawatpieza/devices/${cleanHubId}/telemetry`;
+      const statusTopic = `bawatpieza/devices/${cleanHubId}/status`;
 
-    const clientId =
-      "app_device_" + Math.random().toString(16).substring(2, 10);
+      let active = true;
+      let connecting = false;
+      let watchdog: ReturnType<typeof setTimeout> | null = null;
+      let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+      let connectMQTT = () => {};
 
-    // Using WSS (Port 8884 with SSL) to bypass mobile cleartext restriction policy
-    const client = new Paho.Client(
-      "broker.hivemq.com",
-      8884,
-      "/mqtt",
-      clientId,
-    );
-
-    const telemetryTopic = `bawatpieza/devices/${cleanHubId}/telemetry`;
-    const statusTopic = `bawatpieza/devices/${cleanHubId}/status`;
-
-    let active = true;
-    let connecting = false;
-    let watchdog: ReturnType<typeof setTimeout> | null = null;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let connectMQTT = () => {};
-
-    const disconnectIfConnected = () => {
-      try {
-        if (client.isConnected()) client.disconnect();
-      } catch (error) {
-        console.warn("[device] MQTT disconnect cleanup failed", error);
-      }
-    };
-
-    const scheduleReconnect = () => {
-      if (!active || reconnectTimer) return;
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        connectMQTT();
-      }, 3000);
-    };
-
-    const startWatchdog = () => {
-      if (watchdog) clearTimeout(watchdog);
-      watchdog = setTimeout(() => {
+      const stopWatchdog = () => {
+        if (watchdog) clearTimeout(watchdog);
         watchdog = null;
-        setDeviceStatus((prev) =>
-          prev === "Reconnecting..." ? prev : "Offline",
-        );
-      }, 5000);
-    };
+      };
 
-    connectMQTT = () => {
-      if (!active || connecting || client.isConnected()) return;
-      connecting = true;
+      const disconnectIfConnected = () => {
+        try {
+          if (client.isConnected()) client.disconnect();
+        } catch (error) {
+          console.warn("[device] MQTT disconnect cleanup failed", error);
+        }
+      };
 
-      client.connect({
-        useSSL: true,
-        timeout: 5,
-        onSuccess: () => {
-          connecting = false;
-          if (!active) {
-            disconnectIfConnected();
-            return;
+      const scheduleReconnect = () => {
+        if (!active || reconnectTimer) return;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connectMQTT();
+        }, 3000);
+      };
+
+      const startWatchdog = () => {
+        stopWatchdog();
+        watchdog = setTimeout(() => {
+          watchdog = null;
+          if (active) {
+            setDeviceStatus((prev) =>
+              prev === "Reconnecting..." ? prev : "Offline",
+            );
           }
-          try {
-            client.subscribe(statusTopic);
-            client.subscribe(telemetryTopic);
-          } catch (error) {
-            console.warn("[device] MQTT subscription failed", error);
-            disconnectIfConnected();
+        }, 5000);
+      };
+
+      connectMQTT = () => {
+        if (!active || connecting || client.isConnected()) return;
+        connecting = true;
+
+        client.connect({
+          useSSL: true,
+          timeout: 5,
+          onSuccess: () => {
+            connecting = false;
+            if (!active) {
+              disconnectIfConnected();
+              return;
+            }
+            try {
+              client.subscribe(statusTopic);
+              client.subscribe(telemetryTopic);
+              startWatchdog();
+            } catch (error) {
+              console.warn("[device] MQTT subscription failed", error);
+              setDeviceStatus("Reconnecting...");
+              disconnectIfConnected();
+              scheduleReconnect();
+            }
+          },
+          onFailure: (error: unknown) => {
+            connecting = false;
+            if (!active) return;
+            console.warn(
+              "[device] Secure MQTT connection failed, retrying...",
+              error,
+            );
+            setDeviceStatus("Reconnecting...");
             scheduleReconnect();
-          }
-        },
-        onFailure: (error: unknown) => {
-          connecting = false;
-          if (!active) return;
-          console.warn(
-            "[device] Secure MQTT connection failed, retrying...",
-            error,
-          );
+          },
+        });
+      };
+
+      client.onConnectionLost = (responseObject: any) => {
+        connecting = false;
+        if (!active) return;
+        if (responseObject.errorCode !== 0) {
           setDeviceStatus("Reconnecting...");
           scheduleReconnect();
-        },
-      });
-    };
+        } else {
+          setDeviceStatus("Offline");
+        }
+      };
 
-    client.onConnectionLost = (responseObject: any) => {
-      connecting = false;
-      if (!active) return;
-      if (responseObject.errorCode !== 0) {
-        setDeviceStatus("Reconnecting...");
-        scheduleReconnect();
-      } else {
-        setDeviceStatus("Offline");
-      }
-    };
+      client.onMessageArrived = (message: any) => {
+        if (message.destinationName === statusTopic) {
+          try {
+            const payload = JSON.parse(message.payloadString) as {
+              status?: unknown;
+            };
+            if (payload.status === "online") {
+              setDeviceStatus("Online");
+              startWatchdog();
+            } else if (payload.status === "offline") {
+              stopWatchdog();
+              setDeviceStatus("Offline");
+            }
+          } catch (error) {
+            console.warn(
+              "[device] MQTT status message could not be parsed",
+              error,
+            );
+          }
+          return;
+        }
 
-    client.onMessageArrived = (message: any) => {
-      if (
-        message.destinationName === statusTopic ||
-        message.destinationName === telemetryTopic
-      ) {
-        setDeviceStatus("Online");
-        setMqttPing(Math.floor(Math.random() * 21) + 5);
-        startWatchdog();
-      }
-    };
+        if (message.destinationName === telemetryTopic) {
+          setDeviceStatus("Online");
+          setMqttPing(Math.floor(Math.random() * 21) + 5);
+          startWatchdog();
+        }
+      };
 
-    connectMQTT();
+      connectMQTT();
 
-    return () => {
-      active = false;
-      if (watchdog) clearTimeout(watchdog);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      disconnectIfConnected();
-    };
-  }, [hubId]);
+      return () => {
+        active = false;
+        stopWatchdog();
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        disconnectIfConnected();
+      };
+    }, [hubId]),
+  );
 
   // === WAIT FOR RESTART LISTENER ===
   useEffect(() => {
@@ -694,7 +721,10 @@ export default function DeviceScreen() {
     deviceAccessState === "unpaired" ||
     unlinking;
 
-  if (deviceAccessState === "checking") {
+  if (
+    deviceAccessState === "checking" ||
+    (deviceAccessState === "connected" && deviceStatus === "Checking...")
+  ) {
     return (
       <ScreenShell
         title="Device"
@@ -750,31 +780,27 @@ export default function DeviceScreen() {
           <>
             <Row
               icon="hardware-chip-outline"
-              label="Hub ID"
-              value={hubId}
+              label="Hub Name"
+              value={formatHubDisplayName(hubId)}
               last={false}
             />
-            {deviceStatus === "Checking..." ? (
-              <TileLoader label="Checking hub status..." size="sm" />
-            ) : (
-              <Row
-                icon="wifi-outline"
-                label="Network Status"
-                value={
-                  deviceStatus === "Online"
-                    ? `Online · ${mqttPing} ms`
-                    : deviceStatus
-                }
-                valueColor={
-                  deviceStatus === "Online"
-                    ? OK
-                    : deviceStatus === "Reconnecting..."
-                      ? c.orange
-                      : c.muted
-                }
-                last
-              />
-            )}
+            <Row
+              icon="wifi-outline"
+              label="Network Status"
+              value={
+                deviceStatus === "Online"
+                  ? `Online · ${mqttPing} ms`
+                  : deviceStatus
+              }
+              valueColor={
+                deviceStatus === "Online"
+                  ? OK
+                  : deviceStatus === "Reconnecting..."
+                    ? c.orange
+                    : c.muted
+              }
+              last
+            />
           </>
         ) : (
           <>

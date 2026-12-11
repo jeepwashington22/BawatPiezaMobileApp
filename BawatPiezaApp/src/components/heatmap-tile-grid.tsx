@@ -1,17 +1,22 @@
-import { LinearGradient } from "expo-linear-gradient";
-import { Pressable, StyleSheet, View } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
+import Svg, { Circle, G, Polygon, Text as SvgText } from "react-native-svg";
+import { View, StyleSheet } from "react-native";
 import { AppText as Text } from "./app-text";
 import { scale } from "./glass-ui";
-import { fonts, useTheme } from "../theme";
+import {
+  MAX_TILE_PLACEMENTS,
+  normalizeTilePlacements,
+  TILE_LAYOUT_GRID_SIZE,
+  type TilePlacement,
+} from "../lib/device-setup";
+import { useTheme } from "../theme";
 
 const TILE_COLORS = ["#7C2D12", "#9A3412", "#C2410C", "#EA580C", "#F97316"];
-const MAX_VISIBLE_TILES = 60;
 
 export type HeatmapTileDatum = {
   id: number;
   label: string;
   traffic: number;
+  healthStatus?: "healthy" | "degraded" | "offline" | "unknown";
 };
 
 type Props = {
@@ -22,6 +27,7 @@ type Props = {
   showTraffic?: boolean;
   viewMode?: "view" | "diagnostic";
   activeThreshold?: number;
+  tilePlacements?: TilePlacement[];
   selectedTileId?: number | null;
   onSelectTile?: (id: number) => void;
   emptyLabel?: string;
@@ -32,258 +38,180 @@ export function getHeatmapTileColor(traffic: number): string {
   return TILE_COLORS[Math.floor(value * (TILE_COLORS.length - 1))];
 }
 
+function trianglePoints(col: number, row: number, half: 0 | 1) {
+  const cellSize = 100;
+  const x = col * cellSize;
+  const y = row * cellSize;
+  return half === 0
+    ? `${x},${y} ${x + cellSize},${y} ${x},${y + cellSize}`
+    : `${x + cellSize},${y} ${x + cellSize},${y + cellSize} ${x},${y + cellSize}`;
+}
+
+function triangleCenter(col: number, row: number, half: 0 | 1) {
+  const cellSize = 100;
+  return half === 0
+    ? { x: col * cellSize + cellSize / 3, y: row * cellSize + cellSize / 3 }
+    : {
+        x: col * cellSize + (cellSize * 2) / 3,
+        y: row * cellSize + (cellSize * 2) / 3,
+      };
+}
+
 export function HeatmapTileGrid({
   tiles,
   totalCount,
-  maxVisibleTiles = MAX_VISIBLE_TILES,
-  compact = false,
+  maxVisibleTiles = 60,
   showTraffic = true,
   viewMode = "view",
   activeThreshold = 0.75,
+  tilePlacements,
   selectedTileId = null,
   onSelectTile,
   emptyLabel = "No tiles configured.",
 }: Props) {
   const { colors: c } = useTheme();
-  const visibleTiles = tiles.slice(0, maxVisibleTiles);
-  const rows: HeatmapTileDatum[][] = [];
-  for (let index = 0; index < visibleTiles.length; index += 3) {
-    rows.push(visibleTiles.slice(index, index + 3));
-  }
-
+  const visibleTiles = tiles.slice(
+    0,
+    Math.min(maxVisibleTiles, MAX_TILE_PLACEMENTS),
+  );
+  const placements = normalizeTilePlacements(
+    tilePlacements,
+    visibleTiles.length,
+  );
   const configuredCount = totalCount ?? tiles.length;
+  const cellSize = 100;
+  const sceneSize = TILE_LAYOUT_GRID_SIZE * cellSize;
 
   if (configuredCount === 0) {
-    return (
-      <Text style={[styles.empty, { color: c.muted }]}>{emptyLabel}</Text>
-    );
+    return <Text style={[styles.empty, { color: c.muted }]}>{emptyLabel}</Text>;
   }
+
+  const occupiedSlots = new Set(
+    placements.map((placement) => `${placement.col}:${placement.row}:${placement.half}`),
+  );
 
   return (
     <View style={styles.container}>
-      {rows.map((row, rowIndex) => (
-        <View key={rowIndex} style={styles.row}>
-          {row.map((tile) => {
-            const flagged = tile.traffic >= activeThreshold;
-            const selected = tile.id === selectedTileId;
-            const content = (
-              <>
-                <View
-                  pointerEvents="none"
-                  style={[
-                    styles.depth,
-                    compact && styles.depthCompact,
-                    { backgroundColor: flagged ? "#9A3412" : "#431407" },
-                  ]}
+      <View style={styles.canvas}>
+        <Svg
+          width="100%"
+          height="100%"
+          viewBox={`0 0 ${sceneSize} ${sceneSize}`}
+          preserveAspectRatio="xMidYMid meet"
+        >
+          {Array.from(
+            { length: TILE_LAYOUT_GRID_SIZE * TILE_LAYOUT_GRID_SIZE * 2 },
+            (_, index) => {
+              const cell = Math.floor(index / 2);
+              const col = cell % TILE_LAYOUT_GRID_SIZE;
+              const row = Math.floor(cell / TILE_LAYOUT_GRID_SIZE);
+              const half = (index % 2) as 0 | 1;
+              const occupied = occupiedSlots.has(`${col}:${row}:${half}`);
+              return (
+                <Polygon
+                  key={`slot-${col}-${row}-${half}`}
+                  points={trianglePoints(col, row, half)}
+                  fill={occupied ? "transparent" : c.surfaceMuted}
+                  fillOpacity={occupied ? 0 : 0.25}
+                  stroke={c.line}
+                  strokeWidth={1}
                 />
-                <LinearGradient
-                  pointerEvents="none"
-                  colors={[
-                    "rgba(255,255,255,0.28)",
-                    "rgba(255,255,255,0.04)",
-                    "rgba(0,0,0,0.28)",
-                  ]}
-                  locations={[0, 0.34, 1]}
-                  style={StyleSheet.absoluteFill}
-                />
-                <View pointerEvents="none" style={styles.sheen} />
-                <View pointerEvents="none" style={styles.diagonal} />
-                <View pointerEvents="none" style={styles.bevelTop} />
-                <View pointerEvents="none" style={styles.bevelBottom} />
-                <View style={styles.inner}>
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      styles.label,
-                      compact && styles.labelCompact,
-                      { color: "#FFFFFF" },
-                    ]}
-                  >
-                    {tile.label.toUpperCase()}
-                  </Text>
-                  {showTraffic && (
-                    <Text
-                      style={[
-                        styles.traffic,
-                        compact && styles.trafficCompact,
-                        { color: "#FFFFFF" },
-                      ]}
-                    >
-                      {`${Math.round(tile.traffic * 100)}%`}
-                    </Text>
-                  )}
-                  {viewMode === "diagnostic" && flagged && (
-                    <View style={[styles.flag, compact && styles.flagCompact]}>
-                      <Ionicons
-                        name="flash"
-                        size={scale(compact ? 7 : 11)}
-                        color="#FFFFFF"
-                      />
-                      <Text
-                        style={[
-                          styles.flagText,
-                          compact && styles.flagTextCompact,
-                          { color: "#FFFFFF" },
-                        ]}
-                      >
-                        Active
-                      </Text>
-                    </View>
-                  )}
-                </View>
-              </>
+              );
+            },
+          )}
+          {visibleTiles.map((tile, index) => {
+            const placement = placements[index];
+            const center = triangleCenter(
+              placement.col,
+              placement.row,
+              placement.half,
             );
-            const tileStyle = [
-              styles.tile,
-              compact && styles.tileCompact,
-              {
-                backgroundColor:
-                  viewMode === "diagnostic" && flagged
-                    ? "#F97316"
-                    : getHeatmapTileColor(tile.traffic),
-                borderColor:
-                  selected || (viewMode === "diagnostic" && flagged)
-                    ? "#FDBA74"
-                    : "rgba(255,255,255,0.22)",
-              },
-              selected && styles.selected,
-            ];
+            const flagged =
+              viewMode === "diagnostic" && tile.traffic >= activeThreshold;
+            const selected = tile.id === selectedTileId;
+            const fill =
+              tile.healthStatus === "offline"
+                ? "#EF4444"
+                : flagged
+                  ? "#F97316"
+                  : getHeatmapTileColor(tile.traffic);
+            const healthColor =
+              tile.healthStatus === "offline"
+                ? "#EF4444"
+                : tile.healthStatus === "degraded"
+                  ? "#F59E0B"
+                  : tile.healthStatus === "healthy"
+                    ? "#22C55E"
+                    : "#94A3B8";
 
-            return onSelectTile ? (
-              <Pressable
+            return (
+              <G
                 key={tile.id}
-                onPress={() => onSelectTile(tile.id)}
-                style={tileStyle}
-                accessibilityRole="button"
-                accessibilityLabel={`${tile.label}, ${Math.round(tile.traffic * 100)} percent traffic`}
-                accessibilityState={{ selected }}
+                onPress={onSelectTile ? () => onSelectTile(tile.id) : undefined}
               >
-                {content}
-              </Pressable>
-            ) : (
-              <View key={tile.id} style={tileStyle}>
-                {content}
-              </View>
+                <Polygon
+                  points={trianglePoints(
+                    placement.col,
+                    placement.row,
+                    placement.half,
+                  )}
+                  fill={fill}
+                  stroke={selected ? "#FDBA74" : "rgba(255,255,255,0.8)"}
+                  strokeWidth={selected ? 4 : 2}
+                />
+                <SvgText
+                  x={center.x}
+                  y={center.y - 2}
+                  fill="#FFFFFF"
+                  fontSize={12}
+                  fontWeight="800"
+                  textAnchor="middle"
+                >
+                  {tile.label.toUpperCase().slice(0, 5)}
+                </SvgText>
+                {showTraffic ? (
+                  <SvgText
+                    x={center.x}
+                    y={center.y + 13}
+                    fill="#FFFFFF"
+                    fontSize={10}
+                    fontWeight="700"
+                    textAnchor="middle"
+                  >
+                    {`${Math.round(tile.traffic * 100)}%`}
+                  </SvgText>
+                ) : null}
+                {tile.healthStatus ? (
+                  <Circle
+                    cx={center.x + 21}
+                    cy={center.y - 19}
+                    r={5}
+                    fill={healthColor}
+                    stroke="#FFFFFF"
+                    strokeWidth={1}
+                  />
+                ) : null}
+              </G>
             );
           })}
-          {row.length < 3 &&
-            Array.from({ length: 3 - row.length }, (_, index) => (
-              <View key={`spacer-${index}`} style={styles.spacer} />
-            ))}
-        </View>
-      ))}
-      {configuredCount > visibleTiles.length && (
+        </Svg>
+      </View>
+      {configuredCount > visibleTiles.length ? (
         <Text style={[styles.more, { color: c.muted }]}>
           Showing {visibleTiles.length} of {configuredCount} tiles
         </Text>
-      )}
+      ) : null}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: { width: "100%", gap: scale(6) },
-  row: { flexDirection: "row", gap: scale(6) },
-  tile: {
-    flex: 1,
-    height: scale(91),
-    position: "relative",
-    overflow: "hidden",
-    borderRadius: scale(13),
-    padding: scale(8),
-    borderWidth: 1.5,
-    shadowColor: "#090B12",
-    shadowOpacity: 0.42,
-    shadowRadius: scale(8),
-    shadowOffset: { width: 0, height: 5 },
-    elevation: 5,
-  },
-  tileCompact: {
-    height: scale(50),
-    borderRadius: scale(9),
-    padding: scale(5),
-    shadowOpacity: 0.25,
-    elevation: 3,
-  },
-  spacer: { flex: 1 },
-  depth: {
-    position: "absolute",
-    left: scale(4),
-    right: scale(4),
-    bottom: 0,
-    height: scale(8),
-    opacity: 0.9,
-  },
-  depthCompact: { height: scale(5) },
-  sheen: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    height: "42%",
-    backgroundColor: "rgba(255,255,255,0.12)",
-  },
-  diagonal: {
-    position: "absolute",
-    width: "145%",
-    height: 1,
-    top: "50%",
-    left: "-22%",
-    backgroundColor: "rgba(52,12,6,0.64)",
-    transform: [{ rotate: "45deg" }],
-  },
-  bevelTop: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    height: 1.5,
-    backgroundColor: "rgba(255,255,255,0.42)",
-  },
-  bevelBottom: {
-    position: "absolute",
-    bottom: 0,
-    left: 0,
-    right: 0,
-    height: 2,
-    backgroundColor: "rgba(57,12,5,0.72)",
-  },
-  inner: { flex: 1, alignItems: "center", justifyContent: "center" },
-  label: {
-    fontSize: scale(7),
-    letterSpacing: 1,
-    fontFamily: fonts.bold,
-  },
-  labelCompact: { fontSize: scale(6), letterSpacing: 0.5 },
-  traffic: {
-    fontSize: scale(17),
-    fontFamily: fonts.extrabold,
-    marginTop: scale(3),
-  },
-  trafficCompact: { fontSize: scale(11), marginTop: scale(1) },
-  flag: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: scale(3),
-    marginTop: scale(4),
-  },
-  flagText: {
-    fontSize: scale(7),
-    fontFamily: fonts.bold,
-  },
-  flagCompact: { gap: scale(1), marginTop: scale(1) },
-  flagTextCompact: { fontSize: scale(5) },
-  selected: { borderColor: "#FDBA74", borderWidth: 2.5 },
+  canvas: { width: "100%", aspectRatio: 1 },
   empty: {
     fontSize: scale(10),
-    fontFamily: fonts.medium,
     textAlign: "center",
     paddingVertical: scale(14),
   },
-  more: {
-    fontSize: scale(8),
-    fontFamily: fonts.medium,
-    textAlign: "center",
-    marginTop: scale(2),
-  },
+  more: { fontSize: scale(8), textAlign: "center", marginTop: scale(2) },
 });

@@ -1,8 +1,6 @@
 import React from "react";
 import {
-  AccessibilityInfo,
   Animated,
-  Easing,
   StyleSheet,
   View,
   type LayoutChangeEvent,
@@ -16,7 +14,10 @@ import Svg, {
   Rect,
   Stop,
 } from "react-native-svg";
-import type { SkyKind } from "../../lib/weather";
+import type { RainIntensity, SkyKind } from "../../lib/weather";
+import type { HolidayKind } from "../../lib/holidays";
+import { HolidayLayer } from "./holiday-layer";
+import { clamp, rng, travel, useLoop, useReduceMotion } from "./sky-motion";
 
 /**
  * Light, see-through weather layer drawn over the whole 3D tile scene.
@@ -41,17 +42,18 @@ export type WeatherSkyProps = {
   /** 0-100 */
   cloudCoverPct?: number;
   windSpeedKmh?: number;
-  /** 0-100, scales how heavy the rain looks */
+  /** 0-100. Only used as a fallback when `rainIntensity` is missing (previews). */
   rainChancePct?: number;
+  /** How hard it is raining right now: drives drop count, tilt, speed and clouds. */
+  rainIntensity?: RainIntensity;
   stormy?: boolean;
+  /** Draws that holiday's decorations over the scene (null = none). */
+  holiday?: HolidayKind | null;
 };
 
 /* ------------------------------------------------------------------ */
 /* helpers                                                             */
 /* ------------------------------------------------------------------ */
-
-const clamp = (v: number, lo: number, hi: number) =>
-  Math.min(hi, Math.max(lo, v));
 
 function moonShadowPath(
   cx: number,
@@ -80,119 +82,6 @@ function moonShadowPath(
   ].join(" ");
 }
 
-/** Small seeded PRNG so every layout is stable between renders. */
-function rng(seed: number) {
-  let a = seed;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-function useReduceMotion() {
-  const [reduce, setReduce] = React.useState(false);
-  React.useEffect(() => {
-    let alive = true;
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((value) => {
-        if (alive) setReduce(value);
-      })
-      .catch(() => {});
-    const sub = AccessibilityInfo.addEventListener(
-      "reduceMotionChanged",
-      setReduce,
-    );
-    return () => {
-      alive = false;
-      sub.remove();
-    };
-  }, []);
-  return reduce;
-}
-
-/**
- * 0 -> 1 linear loop on the native driver.
- *
- * `phase` (0-1) is where the FIRST pass starts, so objects that share a
- * look-alike loop are spread out instead of lined up. After that first pass
- * the value loops 0 -> 1 normally.
- *
- * When `durationMs` changes (wind speed or cloud cover updates) the loop
- * carries on from where it currently is instead of restarting from 0, so
- * nothing snaps back to its starting position.
- */
-function useLoop(durationMs: number, enabled: boolean, phase = 0) {
-  const value = React.useRef(new Animated.Value(phase)).current;
-  const started = React.useRef(false);
-  React.useEffect(() => {
-    if (!enabled) {
-      value.setValue(0);
-      return;
-    }
-    let cancelled = false;
-    let running: Animated.CompositeAnimation | null = null;
-
-    const run = (from: number) => {
-      if (cancelled) return;
-      const start = clamp(from, 0, 0.999);
-      value.setValue(start);
-      const rest = Animated.timing(value, {
-        toValue: 1,
-        duration: Math.max(1, durationMs * (1 - start)),
-        easing: Easing.linear,
-        useNativeDriver: true,
-      });
-      running = rest;
-      rest.start(({ finished }) => {
-        if (!finished || cancelled) return;
-        value.setValue(0);
-        const loop = Animated.loop(
-          Animated.timing(value, {
-            toValue: 1,
-            duration: durationMs,
-            easing: Easing.linear,
-            useNativeDriver: true,
-          }),
-        );
-        running = loop;
-        loop.start();
-      });
-    };
-
-    if (!started.current) {
-      started.current = true;
-      run(phase);
-    } else {
-      value.stopAnimation((current) => run(current));
-    }
-    return () => {
-      cancelled = true;
-      running?.stop();
-    };
-  }, [value, durationMs, enabled, phase]);
-  return value;
-}
-
-/**
- * Straight `from` -> `to` travel for one loop pass. Callers keep `from` and
- * `to` fully off-screen, so the jump back at the end of a pass is invisible.
- * (The old version squeezed a reverse sweep into 0.1% of the loop, which
- * showed as a cloud zipping back across the scene.)
- */
-function travel(
-  v: Animated.Value,
-  from: number,
-  to: number,
-): Animated.AnimatedInterpolation<number> {
-  return v.interpolate({
-    inputRange: [0, 1],
-    outputRange: [from, to],
-  });
-}
-
 /* ------------------------------------------------------------------ */
 /* colours that stay readable on both a light and a dark card          */
 /* ------------------------------------------------------------------ */
@@ -201,7 +90,9 @@ type CloudTone = { lit: string; mid: string; shade: string };
 
 type Palette = {
   fair: CloudTone;
+  fairNight: CloudTone;
   storm: CloudTone;
+  stormNight: CloudTone;
   rain: string;
   rainTail: string;
   wind: string;
@@ -216,7 +107,9 @@ type Palette = {
 const PALETTES: Record<"light" | "dark", Palette> = {
   light: {
     fair: { lit: "#F6FAFF", mid: "#B4C8E0", shade: "#7893B8" },
+    fairNight: { lit: "#C3CFE4", mid: "#8497B8", shade: "#52668C" },
     storm: { lit: "#8996A8", mid: "#6B7A8E", shade: "#44516A" },
+    stormNight: { lit: "#5C6A82", mid: "#43506A", shade: "#262F44" },
     rain: "#3F86DD",
     rainTail: "#9CC4F2",
     wind: "#6E9CC4",
@@ -229,7 +122,9 @@ const PALETTES: Record<"light" | "dark", Palette> = {
   },
   dark: {
     fair: { lit: "#FFFFFF", mid: "#DCE6F3", shade: "#98AAC2" },
+    fairNight: { lit: "#DCE4F2", mid: "#A9B7CE", shade: "#66758F" },
     storm: { lit: "#A7B2C0", mid: "#7D8A9A", shade: "#4B5666" },
+    stormNight: { lit: "#7A8699", mid: "#566174", shade: "#323B4B" },
     rain: "#EAF4FF",
     rainTail: "#B9D4EE",
     wind: "#FFFFFF",
@@ -374,6 +269,127 @@ function DriftingCloud({
   );
 }
 
+/**
+ * Stars + moon. Used for clear nights and, dimmed by `strength`, behind the
+ * clouds on rainy or breezy nights so those no longer look like daytime.
+ */
+function NightSky({
+  W,
+  H,
+  p,
+  nightProgress,
+  moonPhase,
+  cloud,
+  animate,
+  strength = 1,
+}: {
+  W: number;
+  H: number;
+  p: Palette;
+  nightProgress: number;
+  moonPhase: number;
+  cloud: number;
+  animate: boolean;
+  strength?: number;
+}) {
+  const progress = clamp(nightProgress, 0, 1);
+  const sx = W * (0.92 - nightProgress * 0.84);
+  const sy = H * (0.31 - Math.sin(Math.PI * progress) * 0.18);
+  const r = Math.min(W, H) * 0.2;
+  const moonIllumination = (1 - Math.cos(2 * Math.PI * moonPhase)) / 2;
+  const twinkleA = useLoop(3100, animate);
+  const twinkleB = useLoop(4300, animate);
+  const stars = React.useMemo(() => {
+    const rand = rng(29);
+    return Array.from({ length: 16 }, (_, i) => ({
+      x: rand() * W,
+      y: 6 + rand() * H * 0.5,
+      r: 0.6 + rand() * 0.9,
+      group: i % 2,
+    }));
+  }, [W, H]);
+
+  return (
+    <View
+      pointerEvents="none"
+      style={[StyleSheet.absoluteFill, { opacity: strength }]}
+    >
+          {[0, 1].map((group) => (
+            <Animated.View
+              key={group}
+              style={[
+                StyleSheet.absoluteFill,
+                {
+                  opacity: (group === 0 ? twinkleA : twinkleB).interpolate({
+                    inputRange: [0, 0.5, 1],
+                    outputRange: [0.3, 1, 0.3],
+                  }),
+                },
+              ]}
+            >
+              <Svg width={W} height={H}>
+                {stars
+                  .filter((s) => s.group === group)
+                  .map((s, i) => (
+                    <Circle
+                      key={i}
+                      cx={s.x}
+                      cy={s.y}
+                      r={s.r}
+                      fill={p.star}
+                      fillOpacity={0.7 * (1 - cloud * 0.6)}
+                    />
+                  ))}
+              </Svg>
+            </Animated.View>
+          ))}
+          <Svg
+            style={[StyleSheet.absoluteFill, { opacity: 1 - cloud * 0.5 }]}
+            width={W}
+            height={H}
+          >
+            <Defs>
+              <RadialGradient id="moonGlow" cx="50%" cy="50%" r="50%">
+                <Stop offset="0.3" stopColor={p.moonGlow} stopOpacity={0.5} />
+                <Stop offset="1" stopColor={p.moonGlow} stopOpacity={0} />
+              </RadialGradient>
+              <RadialGradient id="moonFace" cx="38%" cy="35%" r="70%">
+                <Stop offset="0" stopColor={p.moonFace} />
+                <Stop offset="1" stopColor={p.moonEdge} />
+              </RadialGradient>
+            </Defs>
+            <Circle
+              cx={sx}
+              cy={sy}
+              r={r * 0.95}
+              fill="url(#moonGlow)"
+              opacity={0.15 + moonIllumination * 0.85}
+            />
+            <Circle cx={sx} cy={sy} r={r * 0.42} fill="url(#moonFace)" />
+            <Circle
+              cx={sx - r * 0.13}
+              cy={sy - r * 0.06}
+              r={r * 0.09}
+              fill={p.moonCrater}
+              fillOpacity={0.35}
+            />
+            <Circle
+              cx={sx + r * 0.11}
+              cy={sy + r * 0.12}
+              r={r * 0.06}
+              fill={p.moonCrater}
+              fillOpacity={0.3}
+            />
+            <Path
+              d={moonShadowPath(sx, sy, r * 0.42, moonPhase)}
+              fill={p.moonShadow}
+              fillOpacity={0.78}
+            />
+          </Svg>
+    </View>
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* sunny                                                               */
 /* ------------------------------------------------------------------ */
@@ -405,13 +421,9 @@ function SunnyLayer({
   const sy = H * (0.31 - Math.sin(Math.PI * progress) * 0.18);
   const r = Math.min(W, H) * 0.2; // small sun/moon tucked in the top corner
   const sunVisibility = (1 - cloud * 0.6) * 0.9;
-  const moonIllumination =
-    (1 - Math.cos(2 * Math.PI * moonPhase)) / 2;
 
   const rays = useLoop(90000, animate && isDay);
   const pulse = useLoop(5200, animate);
-  const twinkleA = useLoop(3100, animate && !isDay);
-  const twinkleB = useLoop(4300, animate && !isDay);
 
   const rayAngles = React.useMemo(() => {
     const rand = rng(11);
@@ -420,16 +432,6 @@ function SunnyLayer({
       w: 0.06 + rand() * 0.07,
     }));
   }, []);
-
-  const stars = React.useMemo(() => {
-    const rand = rng(29);
-    return Array.from({ length: 16 }, (_, i) => ({
-      x: rand() * W,
-      y: 6 + rand() * H * 0.5,
-      r: 0.6 + rand() * 0.9,
-      group: i % 2,
-    }));
-  }, [W, H]);
 
   const clouds = React.useMemo(
     () =>
@@ -523,80 +525,15 @@ function SunnyLayer({
           </Animated.View>
         </>
       ) : (
-        <>
-          {[0, 1].map((group) => (
-            <Animated.View
-              key={group}
-              style={[
-                StyleSheet.absoluteFill,
-                {
-                  opacity: (group === 0 ? twinkleA : twinkleB).interpolate({
-                    inputRange: [0, 0.5, 1],
-                    outputRange: [0.3, 1, 0.3],
-                  }),
-                },
-              ]}
-            >
-              <Svg width={W} height={H}>
-                {stars
-                  .filter((s) => s.group === group)
-                  .map((s, i) => (
-                    <Circle
-                      key={i}
-                      cx={s.x}
-                      cy={s.y}
-                      r={s.r}
-                      fill={p.star}
-                      fillOpacity={0.7 * (1 - cloud * 0.6)}
-                    />
-                  ))}
-              </Svg>
-            </Animated.View>
-          ))}
-          <Svg
-            style={[StyleSheet.absoluteFill, { opacity: 1 - cloud * 0.5 }]}
-            width={W}
-            height={H}
-          >
-            <Defs>
-              <RadialGradient id="moonGlow" cx="50%" cy="50%" r="50%">
-                <Stop offset="0.3" stopColor={p.moonGlow} stopOpacity={0.5} />
-                <Stop offset="1" stopColor={p.moonGlow} stopOpacity={0} />
-              </RadialGradient>
-              <RadialGradient id="moonFace" cx="38%" cy="35%" r="70%">
-                <Stop offset="0" stopColor={p.moonFace} />
-                <Stop offset="1" stopColor={p.moonEdge} />
-              </RadialGradient>
-            </Defs>
-            <Circle
-              cx={sx}
-              cy={sy}
-              r={r * 0.95}
-              fill="url(#moonGlow)"
-              opacity={0.15 + moonIllumination * 0.85}
-            />
-            <Circle cx={sx} cy={sy} r={r * 0.42} fill="url(#moonFace)" />
-            <Circle
-              cx={sx - r * 0.13}
-              cy={sy - r * 0.06}
-              r={r * 0.09}
-              fill={p.moonCrater}
-              fillOpacity={0.35}
-            />
-            <Circle
-              cx={sx + r * 0.11}
-              cy={sy + r * 0.12}
-              r={r * 0.06}
-              fill={p.moonCrater}
-              fillOpacity={0.3}
-            />
-            <Path
-              d={moonShadowPath(sx, sy, r * 0.42, moonPhase)}
-              fill={p.moonShadow}
-              fillOpacity={0.78}
-            />
-          </Svg>
-        </>
+        <NightSky
+          W={W}
+          H={H}
+          p={p}
+          nightProgress={nightProgress}
+          moonPhase={moonPhase}
+          cloud={cloud}
+          animate={animate}
+        />
       )}
 
       {clouds.map((spec, i) => (
@@ -604,7 +541,7 @@ function SunnyLayer({
           key={i}
           spec={spec}
           W={W}
-          tone={p.fair}
+          tone={isDay ? p.fair : p.fairNight}
           uid={`sc${i}`}
           animate={animate}
         />
@@ -753,38 +690,102 @@ function Ripple({
   );
 }
 
+/** How each rain level looks: drop density, tilt, fall speed, cloud cover. */
+const RAIN_LOOK: Record<
+  Exclude<RainIntensity, "none">,
+  {
+    density: number;
+    angle: number;
+    speed: number;
+    streak: number;
+    clouds: number;
+    cloudOpacity: readonly [number, number];
+    ripples: number;
+    bigDrops: boolean;
+  }
+> = {
+  light: {
+    density: 0.4,
+    angle: 3,
+    speed: 1.3,
+    streak: 0.8,
+    clouds: 3,
+    cloudOpacity: [0.2, 0.36],
+    ripples: 4,
+    bigDrops: false,
+  },
+  moderate: {
+    density: 1,
+    angle: 8,
+    speed: 1,
+    streak: 1,
+    clouds: 4,
+    cloudOpacity: [0.26, 0.46],
+    ripples: 8,
+    bigDrops: true,
+  },
+  heavy: {
+    density: 1.6,
+    angle: 11,
+    speed: 0.8,
+    streak: 1.05,
+    clouds: 5,
+    cloudOpacity: [0.36, 0.56],
+    ripples: 10,
+    bigDrops: true,
+  },
+  intense: {
+    density: 2.1,
+    angle: 16,
+    speed: 0.65,
+    streak: 1.15,
+    clouds: 6,
+    cloudOpacity: [0.46, 0.66],
+    ripples: 10,
+    bigDrops: true,
+  },
+};
+
 function RainyLayer({
   W,
   H,
   p,
   intensity,
   stormy,
+  isDay,
+  nightProgress,
+  moonPhase,
   animate,
 }: {
   W: number;
   H: number;
   p: Palette;
-  intensity: number;
+  intensity: Exclude<RainIntensity, "none">;
   stormy: boolean;
+  isDay: boolean;
+  nightProgress: number;
+  moonPhase: number;
   animate: boolean;
 }) {
-  const k = clamp(intensity, 0.35, 1) * (stormy ? 1.35 : 1);
-  const angle = stormy ? 14 : 8;
-  const speed = stormy ? 0.75 : 1;
+  const look = RAIN_LOOK[intensity];
+  const k = look.density;
+  const angle = look.angle + (stormy ? 4 : 0);
+  const speed = look.speed * (stormy ? 0.9 : 1);
+  const stormTone = isDay ? p.storm : p.stormNight;
 
   // storm clouds sit along the top edge; rain falls out from under them
   const clouds = React.useMemo(
     () =>
       buildClouds(
         3,
-        stormy ? 5 : 4,
+        look.clouds + (stormy ? 1 : 0),
         W,
         H,
         80,
-        [0.26, 0.46],
+        look.cloudOpacity,
         (w, rv) => rv * Math.max(0, H * 0.5 - w * CLOUD_ASPECT),
       ),
-    [W, H, stormy],
+    [W, H, stormy, look.clouds, look.cloudOpacity],
   );
 
   const ripples = React.useMemo(() => {
@@ -795,8 +796,8 @@ function RainyLayer({
       size: 9 + rand() * 9,
       seconds: 0.9 + rand() * 0.9,
       phase: rand(),
-    }));
-  }, [W, H]);
+    })).slice(0, look.ripples);
+  }, [W, H, look.ripples]);
 
   // lightning: a small bolt that flickers, never a full-card flash
   const flash = React.useRef(new Animated.Value(0)).current;
@@ -831,6 +832,18 @@ function RainyLayer({
 
   return (
     <>
+      {!isDay ? (
+        <NightSky
+          W={W}
+          H={H}
+          p={p}
+          nightProgress={nightProgress}
+          moonPhase={moonPhase}
+          cloud={0.8}
+          animate={animate}
+          strength={0.55}
+        />
+      ) : null}
       <RainSheet
         W={W}
         H={H}
@@ -840,7 +853,7 @@ function RainyLayer({
         lenMin={8}
         lenMax={13}
         durationMs={1000 * speed}
-        opacity={0.3}
+        opacity={0.3 * look.streak}
         angleDeg={angle}
         color={p.rain}
         tail={p.rainTail}
@@ -855,27 +868,29 @@ function RainyLayer({
         lenMin={12}
         lenMax={19}
         durationMs={700 * speed}
-        opacity={0.45}
+        opacity={0.45 * look.streak}
         angleDeg={angle}
         color={p.rain}
         tail={p.rainTail}
         animate={animate}
       />
-      <RainSheet
-        W={W}
-        H={H}
-        seed={303}
-        count={Math.round(9 * k)}
-        streakWidth={1.6}
-        lenMin={18}
-        lenMax={28}
-        durationMs={480 * speed}
-        opacity={0.6}
-        angleDeg={angle}
-        color={p.rain}
-        tail={p.rainTail}
-        animate={animate}
-      />
+      {look.bigDrops ? (
+        <RainSheet
+          W={W}
+          H={H}
+          seed={303}
+          count={Math.round(9 * k)}
+          streakWidth={1.6}
+          lenMin={18}
+          lenMax={28}
+          durationMs={480 * speed}
+          opacity={0.6 * look.streak}
+          angleDeg={angle}
+          color={p.rain}
+          tail={p.rainTail}
+          animate={animate}
+        />
+      ) : null}
 
       {ripples.map((rp, i) => (
         <Ripple key={i} color={p.rain} animate={animate} {...rp} />
@@ -886,7 +901,7 @@ function RainyLayer({
           key={i}
           spec={spec}
           W={W}
-          tone={p.storm}
+          tone={stormTone}
           uid={`rc${i}`}
           animate={animate}
         />
@@ -1038,6 +1053,9 @@ function BreezyLayer({
   p,
   windKmh,
   cloudPct,
+  isDay,
+  nightProgress,
+  moonPhase,
   animate,
 }: {
   W: number;
@@ -1045,6 +1063,9 @@ function BreezyLayer({
   p: Palette;
   windKmh: number;
   cloudPct: number;
+  isDay: boolean;
+  nightProgress: number;
+  moonPhase: number;
   animate: boolean;
 }) {
   const wind = clamp(windKmh, 12, 60);
@@ -1091,12 +1112,24 @@ function BreezyLayer({
 
   return (
     <>
+      {!isDay ? (
+        <NightSky
+          W={W}
+          H={H}
+          p={p}
+          nightProgress={nightProgress}
+          moonPhase={moonPhase}
+          cloud={clamp(cloudPct / 100, 0, 1)}
+          animate={animate}
+          strength={0.8}
+        />
+      ) : null}
       {clouds.map((spec, i) => (
         <DriftingCloud
           key={i}
           spec={spec}
           W={W}
-          tone={p.fair}
+          tone={isDay ? p.fair : p.fairNight}
           uid={`bc${i}`}
           animate={animate}
         />
@@ -1134,7 +1167,9 @@ function WeatherSkyBase({
   cloudCoverPct = 0,
   windSpeedKmh = 0,
   rainChancePct = 60,
+  rainIntensity,
   stormy = false,
+  holiday = null,
 }: WeatherSkyProps) {
   const reduceMotion = useReduceMotion();
   const animate = !reduceMotion;
@@ -1174,6 +1209,18 @@ function WeatherSkyBase({
   }, []);
 
   const { w, h } = size;
+  // A live report always has a real level. Previews (no report) fall back to
+  // the rain chance; a thunderstorm is never lighter than "heavy".
+  const baseIntensity: Exclude<RainIntensity, "none"> =
+    rainIntensity && rainIntensity !== "none"
+      ? rainIntensity
+      : rainChancePct >= 85
+        ? "heavy"
+        : "moderate";
+  const shownIntensity: Exclude<RainIntensity, "none"> =
+    stormy && (baseIntensity === "light" || baseIntensity === "moderate")
+      ? "heavy"
+      : baseIntensity;
   return (
     <View
       pointerEvents="none"
@@ -1204,8 +1251,11 @@ function WeatherSkyBase({
               W={w}
               H={h}
               p={palette}
-              intensity={rainChancePct / 100}
+              intensity={shownIntensity}
               stormy={stormy}
+              isDay={isDay}
+              nightProgress={nightProgress}
+              moonPhase={moonPhase}
               animate={animate}
             />
           ) : (
@@ -1215,10 +1265,23 @@ function WeatherSkyBase({
               p={palette}
               windKmh={windSpeedKmh}
               cloudPct={cloudCoverPct}
+              isDay={isDay}
+              nightProgress={nightProgress}
+              moonPhase={moonPhase}
               animate={animate}
             />
           )}
         </Animated.View>
+      ) : null}
+      {w > 0 && h > 0 && holiday ? (
+        <HolidayLayer
+          key={holiday}
+          kind={holiday}
+          W={w}
+          H={h}
+          dark={dark}
+          animate={animate}
+        />
       ) : null}
     </View>
   );

@@ -4,6 +4,11 @@ import Svg, { Circle, G, Line, Polygon, Text as SvgText } from "react-native-svg
 import { Ionicons } from "@expo/vector-icons";
 import { AppText as Text } from "./app-text";
 import { getHeatmapTileColor, HeatmapTileGrid } from "./heatmap-tile-grid";
+import {
+  MAX_TILE_PLACEMENTS,
+  normalizeTilePlacements,
+  type TilePlacement,
+} from "../lib/device-setup";
 import { scale } from "./glass-ui";
 
 /**
@@ -38,13 +43,26 @@ const ORBIT_FRICTION = 0.94;
 const MAX_SPIN = 14;
 const ORANGE = "#F97316";
 
-export type HeatTile = { id: number; label: string; traffic: number };
+function tileHealthColor(status: NonNullable<HeatTile["healthStatus"]>) {
+  if (status === "offline") return "#EF4444";
+  if (status === "degraded") return "#F59E0B";
+  if (status === "unknown") return "#94A3B8";
+  return "#22C55E";
+}
+
+export type HeatTile = {
+  id: number;
+  label: string;
+  traffic: number;
+  healthStatus?: "healthy" | "degraded" | "offline" | "unknown";
+};
 
 export type HeatmapTileSceneProps = {
   tiles: HeatTile[];
   maxVisibleTiles?: number;
   viewMode?: "view" | "diagnostic";
   activeThreshold?: number;
+  tilePlacements?: TilePlacement[];
   dark?: boolean;
 };
 
@@ -99,18 +117,24 @@ const toHexColor = (c: string) => {
   return `#${hx(r)}${hx(g)}${hx(b)}`;
 };
 
-/** two triangles per square box; `rows` decides the field's proportions */
-function cellRC(k: number, rows: number) {
-  const box = Math.floor(k / 2);
-  return { col: Math.floor(box / rows), row: box % rows, half: k % 2 };
-}
-function fieldLayout(n: number) {
-  const boxes = Math.max(1, Math.ceil(n / 2));
-  const rows = boxes > 1 ? Math.max(2, Math.round(Math.sqrt(boxes / 1.3))) : 1;
-  const cols = Math.ceil(boxes / rows);
+function fieldLayout(placements: TilePlacement[]) {
+  const minCol = placements.length
+    ? Math.min(...placements.map((placement) => placement.col))
+    : 0;
+  const maxCol = placements.length
+    ? Math.max(...placements.map((placement) => placement.col))
+    : 0;
+  const minRow = placements.length
+    ? Math.min(...placements.map((placement) => placement.row))
+    : 0;
+  const maxRow = placements.length
+    ? Math.max(...placements.map((placement) => placement.row))
+    : 0;
+  const cols = maxCol - minCol + 1;
+  const rows = maxRow - minRow + 1;
   const X = cols + MARGIN * 2;
   const Z = rows + MARGIN * 2;
-  return { rows, cols, X, Z, R: Math.hypot(X, Z) / 2 };
+  return { minCol, minRow, X, Z, R: Math.hypot(X, Z) / 2 };
 }
 
 /* ------------------------------------------------------------------ */
@@ -438,15 +462,28 @@ function HeatmapTileSceneInner({
   maxVisibleTiles,
   viewMode = "view",
   activeThreshold = 0.75,
+  tilePlacements,
   dark = false,
 }: HeatmapTileSceneProps) {
   const list = useMemo(
-    () => tiles.slice(0, Math.min(maxVisibleTiles ?? tiles.length, MAX_TILES)),
+    () =>
+      tiles.slice(
+        0,
+        Math.min(
+          maxVisibleTiles ?? tiles.length,
+          MAX_TILES,
+          MAX_TILE_PLACEMENTS,
+        ),
+      ),
     [tiles, maxVisibleTiles],
   );
   const n = list.length;
-  const layout = useMemo(() => fieldLayout(n), [n]);
-  const { rows, X, Z, R } = layout;
+  const placements = useMemo(
+    () => normalizeTilePlacements(tilePlacements, n),
+    [tilePlacements, n],
+  );
+  const layout = useMemo(() => fieldLayout(placements), [placements]);
+  const { minCol, minRow, X, Z, R } = layout;
 
   const [selected, setSelected] = useState<number | null>(null);
   const [inside, setInside] = useState(false);
@@ -665,18 +702,67 @@ function HeatmapTileSceneInner({
     const slabNodes = drawSolids("slab", [slab], [-X / 2, 0, -Z / 2], 0, cam, heat, "none");
 
     const drawn = list.map((t, k) => {
-      const { col, row, half } = cellRC(k, rows);
+      const { col, row, half } = placements[k];
       const sel = selIdx === k;
       const glow = diagnostic && t.traffic >= activeThreshold;
       const model = buildTile(half, detail);
-      const origin: V3 = [MARGIN + col - X / 2, SLAB_H + (sel ? LIFT : 0), MARGIN + row - Z / 2];
-      const tileHeat = toHexColor(getHeatmapTileColor(t.traffic));
+      const origin: V3 = [
+        MARGIN + col - minCol - X / 2,
+        SLAB_H + (sel ? LIFT : 0),
+        MARGIN + row - minRow - Z / 2,
+      ];
+      const tileHeat =
+        t.healthStatus === "offline"
+          ? "#EF4444"
+          : toHexColor(getHeatmapTileColor(t.traffic));
       const depth = dot3([origin[0] + model.centroid[0], origin[1], origin[2] + model.centroid[1]], cam.dir);
+      const healthPoint = proj(cam, [
+        origin[0] + model.centroid[0],
+        origin[1] + TILE_H + 0.06,
+        origin[2] + model.centroid[1],
+      ]);
+      const labelSide = t.id % 2 === 0 ? -1 : 1;
+      const healthLabelX = healthPoint[0] + labelSide * 17;
+      const healthLabelY = healthPoint[1] - 11;
+      const healthLabelColor = dark ? "#FFFFFF" : "#111827";
       return {
         depth,
         node: (
           <G key={`tile-${t.id}`} onPress={() => onSelect(k)}>
             {drawSolids(`t${t.id}`, model.solids, origin, 0, cam, tileHeat, sel ? "sel" : glow ? "glow" : "none")}
+            {t.healthStatus ? (
+              <G pointerEvents="none">
+                <Circle
+                  cx={healthPoint[0]}
+                  cy={healthPoint[1]}
+                  r={4}
+                  fill={tileHealthColor(t.healthStatus)}
+                  stroke="#FFFFFF"
+                  strokeWidth={1.3}
+                />
+                <Line
+                  x1={healthPoint[0]}
+                  y1={healthPoint[1]}
+                  x2={healthLabelX - labelSide * 2}
+                  y2={healthLabelY + 2}
+                  stroke={healthLabelColor}
+                  strokeWidth={1.4}
+                />
+                <SvgText
+                  x={healthLabelX}
+                  y={healthLabelY}
+                  fontSize={9}
+                  fontWeight="800"
+                  textAnchor={labelSide > 0 ? "start" : "end"}
+                  fill={healthLabelColor}
+                  stroke={dark ? "#111827" : "#FFFFFF"}
+                  strokeWidth={1.8}
+                  strokeLinejoin="round"
+                >
+                  {`Tile ${t.id}`}
+                </SvgText>
+              </G>
+            ) : null}
           </G>
         ),
       };
@@ -685,12 +771,12 @@ function HeatmapTileSceneInner({
     nodes = [...slabNodes, ...drawn.map((d) => d.node)];
 
     if (selIdx !== null && selTile) {
-      const { col, row, half } = cellRC(selIdx, rows);
+      const { col, row, half } = placements[selIdx];
       const cc = buildTile(half, 0).centroid;
       const p = proj(cam, [
-        MARGIN + col + cc[0] - X / 2,
+        MARGIN + col - minCol + cc[0] - X / 2,
         SLAB_H + LIFT + TILE_H + 0.3,
-        MARGIN + row + cc[1] - Z / 2,
+        MARGIN + row - minRow + cc[1] - Z / 2,
       ]);
       labelNodes = [
         <G key="sel-label" pointerEvents="none">
@@ -893,6 +979,7 @@ class SceneErrorBoundary extends React.Component<
           maxVisibleTiles={p.maxVisibleTiles}
           viewMode={p.viewMode}
           activeThreshold={p.activeThreshold}
+          tilePlacements={p.tilePlacements}
         />
       </View>
     );

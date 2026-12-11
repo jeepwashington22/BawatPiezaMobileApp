@@ -14,6 +14,10 @@ import { CountUpText } from "../count-up-text";
 import { TourSpot } from "../app-tour-overlay";
 import { TileLoader } from "../tile-loader";
 import { getHeatmapTileColor } from "../heatmap-tile-grid";
+import type {
+  TileGridDimensions,
+  TilePlacement,
+} from "../../lib/device-setup";
 import { TileHeatScene } from "./tile-heat-scene-adaptive";
 import {
   GENERATION_CHART_H,
@@ -31,7 +35,7 @@ import Svg, {
   Path,
   Stop,
 } from "react-native-svg";
-import { Mode, ThemeColors, fonts } from "../../theme";
+import { Mode, ThemeColors, fonts, useTheme } from "../../theme";
 import type { PowerOverride } from "../../hooks/use-power-override";
 import {
   useDashboardWeather,
@@ -41,10 +45,18 @@ import {
   getMoonPhaseFraction,
   getMoonPhaseLabel,
   getSolarClockState,
+  rainIntensityLabel,
   skyLabel,
   type SkyKind,
 } from "../../lib/weather";
+import {
+  HOLIDAYS,
+  getActiveHoliday,
+  holidayLabel,
+  type HolidayKind,
+} from "../../lib/holidays";
 import { WeatherSky } from "./weather-sky";
+import { StatIllustration, type StatIllustrationKind } from "./stat-illustrations";
 import { st } from "./home-styles";
 
 const AnimatedPath = Animated.createAnimatedComponent(Path);
@@ -139,6 +151,13 @@ const SKY_OPTIONS: { kind: SkyKind; icon: IoniconName }[] = [
   { kind: "breezy", icon: "leaf-outline" },
 ];
 
+const HOLIDAY_ICONS: Record<HolidayKind, IoniconName> = {
+  christmas: "snow-outline",
+  newyear: "sparkles-outline",
+  valentines: "heart-outline",
+  halloween: "skull-outline",
+};
+
 function skyIcon(sky: SkyKind, isDay: boolean): IoniconName {
   if (sky === "rainy") return "rainy-outline";
   if (sky === "breezy") return "leaf-outline";
@@ -150,7 +169,11 @@ export function WeatherWidget({
   c,
   skyPreview,
   onSkyPreviewChange,
+  holidayPreview,
+  onHolidayPreviewChange,
+  autoHoliday,
   currentTimeMs,
+  holidayThemeEnabled,
 }: {
   weather:
     | {
@@ -173,7 +196,12 @@ export function WeatherWidget({
   c: ThemeColors;
   skyPreview: SkyKind | null;
   onSkyPreviewChange: (sky: SkyKind | null) => void;
+  /** null = follow the calendar, "off" = no decorations, otherwise a preview. */
+  holidayPreview: HolidayKind | "off" | null;
+  onHolidayPreviewChange: (holiday: HolidayKind | "off" | null) => void;
+  autoHoliday: HolidayKind | null;
   currentTimeMs: number;
+  holidayThemeEnabled: boolean;
 }) {
   const [isOpen, setIsOpen] = React.useState(false);
   const report = weather.status === "ready" ? weather.report : null;
@@ -194,6 +222,7 @@ export function WeatherWidget({
     icon: IoniconName,
     selected: boolean,
     onPress: () => void,
+    kind: "sky" | "theme" = "sky",
   ) => (
     <Pressable
       key={key}
@@ -201,7 +230,7 @@ export function WeatherWidget({
       hitSlop={4}
       accessibilityRole="button"
       accessibilityState={{ selected }}
-      accessibilityLabel={`${label} sky`}
+      accessibilityLabel={kind === "sky" ? `${label} sky` : `${label} theme`}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -366,9 +395,23 @@ export function WeatherWidget({
               <Text
                 style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
               >
+                Now:{" "}
+                {report.isRainy
+                  ? `${rainIntensityLabel(report.rainIntensity)} (${report.rainRateMmH.toFixed(1)} mm/h)`
+                  : report.rainStartingSoon
+                    ? "Rain starting soon"
+                    : "No rain"}{" "}
+                · {report.precipitationNowPct}% this hour · Wind{" "}
+                {Math.round(report.windSpeedKmh)} km/h (gusts{" "}
+                {Math.round(report.windGustKmh)})
+              </Text>
+              <Text
+                style={{ color: c.muted, fontSize: scale(9), marginTop: scale(2) }}
+              >
                 Today: {report.forecastCondition} ·{" "}
-                {report.precipitationProbability}% rain chance · Wind{" "}
-                {Math.round(report.windSpeedKmh)} km/h
+                {report.precipitationProbability}% chance of rain · Humidity{" "}
+                {Math.round(report.humidityPct)}% · Feels{" "}
+                {Math.round(report.feelsLikeC)}°
               </Text>
               <View
                 style={{
@@ -401,6 +444,60 @@ export function WeatherWidget({
                 {skyPreview
                   ? `Previewing a ${skyLabel(skyPreview).toLowerCase()} sky. Tap Live to return to the forecast.`
                   : `Showing today's forecast: ${skyLabel(report.sky).toLowerCase()}. Tap a sky to preview it.`}
+              </Text>
+              {holidayThemeEnabled ? <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  gap: scale(5),
+                  marginTop: scale(8),
+                }}
+              >
+                {renderChip(
+                  "holiday-auto",
+                  "Auto",
+                  "calendar-outline",
+                  holidayPreview === null,
+                  () => onHolidayPreviewChange(null),
+                  "theme",
+                )}
+                {HOLIDAYS.map(({ kind, label }) =>
+                  renderChip(
+                    `holiday-${kind}`,
+                    label,
+                    HOLIDAY_ICONS[kind],
+                    holidayPreview === kind,
+                    () =>
+                      onHolidayPreviewChange(
+                        holidayPreview === kind ? null : kind,
+                      ),
+                    "theme",
+                  ),
+                )}
+                {renderChip(
+                  "holiday-off",
+                  "Off",
+                  "close-circle-outline",
+                  holidayPreview === "off",
+                  () =>
+                    onHolidayPreviewChange(
+                      holidayPreview === "off" ? null : "off",
+                    ),
+                  "theme",
+                )}
+              </View> : null}
+              <Text
+                style={{ color: c.muted, fontSize: scale(8), marginTop: scale(5) }}
+              >
+                {!holidayThemeEnabled
+                  ? "Enable Holiday theme in Preferences to show seasonal decorations."
+                  : holidayPreview === "off"
+                  ? "Holiday theme is off."
+                  : holidayPreview
+                    ? `Previewing the ${holidayLabel(holidayPreview)} theme. Tap Auto to follow the calendar.`
+                    : autoHoliday
+                      ? `${holidayLabel(autoHoliday)} theme is on (by date).`
+                      : "No holiday today. Tap a theme to preview it."}
               </Text>
             </>
           ) : (
@@ -484,6 +581,9 @@ type Props = {
   activeOrangeDark: string;
   batteryPct: number | null;
   displayVoltage: string;
+  batteryVoltage: number | null;
+  batteryCurrent: number | null;
+  batteryPower: number | null;
   gridVoltage: number | null;
   gridCurrent: number | null;
   gridPower: number | null;
@@ -497,12 +597,18 @@ type Props = {
   consumptionData: Record<ConsumptionRange, ConsumptionEntry>;
   selectedConsumption: ConsumptionEntry;
   generationTrend: number[];
+  energyUnit: "Wh" | "kWh";
+  setEnergyUnit: (unit: "Wh" | "kWh") => void;
   setConsumptionRange: (range: ConsumptionRange) => void;
   rangeMenuOpen: boolean;
   setRangeMenuOpen: React.Dispatch<React.SetStateAction<boolean>>;
   stats: Stat[];
   openOverrides: () => void;
   installedTileCount?: number;
+  tilePlacements?: TilePlacement[];
+  tileGridDimensions?: TileGridDimensions;
+  detectedTileCount?: number;
+  offlineTileIndexes?: number[];
   footsteps?: number;
   activeTile?: number | null;
   onOpenHeatmap?: () => void;
@@ -521,6 +627,9 @@ export function DashboardStats({
   activeOrangeDark,
   batteryPct,
   displayVoltage,
+  batteryVoltage,
+  batteryCurrent,
+  batteryPower,
   gridVoltage,
   gridCurrent,
   gridPower,
@@ -534,12 +643,18 @@ export function DashboardStats({
   consumptionData,
   selectedConsumption,
   generationTrend,
+  energyUnit,
+  setEnergyUnit,
   setConsumptionRange,
   rangeMenuOpen,
   setRangeMenuOpen,
   stats,
   openOverrides,
   installedTileCount = 0,
+  tilePlacements = [],
+  tileGridDimensions,
+  detectedTileCount = installedTileCount,
+  offlineTileIndexes = [],
   footsteps = 0,
   activeTile = null,
   onOpenHeatmap,
@@ -547,6 +662,31 @@ export function DashboardStats({
   onZoneToggle,
   smokeDetected = false,
 }: Props) {
+  const { holidayThemeEnabled } = useTheme();
+  const batteryConsumptionActive = powerMode === "battery";
+  const hasActiveConsumptionSource =
+    powerMode === "battery" || powerMode === "grid";
+  const consumptionVoltage = batteryConsumptionActive
+    ? batteryVoltage
+    : powerMode === "grid"
+      ? gridVoltage
+      : null;
+  const consumptionCurrent = batteryConsumptionActive
+    ? batteryCurrent
+    : powerMode === "grid"
+      ? gridCurrent
+      : null;
+  const consumptionPower = batteryConsumptionActive
+    ? batteryPower
+    : powerMode === "grid"
+      ? gridPower
+      : null;
+  const consumptionEnergy = hasActiveConsumptionSource ? gridEnergyKwh : null;
+  const displayedGeneration =
+    energyUnit === "Wh"
+      ? selectedConsumption.kwh * 1000
+      : selectedConsumption.kwh;
+  const generationDecimals = energyUnit === "Wh" ? 2 : 6;
   const weather = useDashboardWeather();
   const [weatherClockMs, setWeatherClockMs] = React.useState(() => Date.now());
   React.useEffect(() => {
@@ -557,6 +697,19 @@ export function DashboardStats({
   const [skyPreview, setSkyPreview] = React.useState<SkyKind | null>(null);
   const liveReport = weather.status === "ready" ? weather.report : null;
   const activeSky = skyPreview ?? liveReport?.sky ?? null;
+  // null = follow the calendar, "off" = hide it, otherwise a previewed theme
+  const [holidayPreview, setHolidayPreview] = React.useState<
+    HolidayKind | "off" | null
+  >(null);
+  const autoHoliday = getActiveHoliday(
+    weatherClockMs,
+    liveReport?.timeZone ?? null,
+  );
+  const activeHoliday = holidayThemeEnabled
+    ? holidayPreview === "off"
+      ? null
+      : (holidayPreview ?? autoHoliday)
+    : null;
   const solarClock = liveReport
     ? getSolarClockState(
         weatherClockMs,
@@ -588,6 +741,10 @@ export function DashboardStats({
     ? generationPoints.join(" ")
     : "M0 70 L320 70";
   const generationArea = `${generationLine} L320 78 L0 78 Z`;
+  const generationAxisLabels =
+    consumptionRange === "today"
+      ? ["12 AM", "6 AM", "12 PM", "6 PM", "11 PM"]
+      : ["6 days ago", "4 days ago", "2 days ago", "today"];
   const isShutdown = powerMode === "shutdown";
   const isBatteryMode = powerMode === "battery";
   const isDeviceOffline = deviceStatus === "Offline";
@@ -613,18 +770,6 @@ export function DashboardStats({
           <Animated.View
             style={[
               st.statsPop,
-              {
-                backgroundColor: c.surface,
-                borderColor: c.line,
-                borderWidth: 1,
-                borderRadius: scale(16),
-                padding: scale(12),
-                shadowColor: "#0A2A4A",
-                shadowOpacity: mode === "dark" ? 0.18 : 0.06,
-                shadowRadius: scale(10),
-                shadowOffset: { width: 0, height: 3 },
-                elevation: 2,
-              },
               {
                 opacity: statsPop,
                 transform: [
@@ -665,22 +810,24 @@ export function DashboardStats({
                     </Text>
                   </View>
                   <View style={{ alignItems: "flex-end" }}>
-                    <Pressable
-                      onPress={onOpenHeatmap}
-                      hitSlop={8}
-                      accessibilityRole="button"
-                      accessibilityLabel="Full heatmap"
-                      style={st.hsLink}
-                    >
-                      <Text style={[st.hsLinkText, { color: activeOrangeDark }]}>
-                        Full heatmap
-                      </Text>
-                      <Ionicons
-                        name="chevron-forward"
-                        size={scale(11)}
-                        color={activeOrangeDark}
-                      />
-                    </Pressable>
+                    <TourSpot id="full-heatmap" style={{ alignSelf: "flex-end" }}>
+                      <Pressable
+                        onPress={onOpenHeatmap}
+                        hitSlop={8}
+                        accessibilityRole="button"
+                        accessibilityLabel="Full heatmap"
+                        style={st.hsLink}
+                      >
+                        <Text style={[st.hsLinkText, { color: activeOrangeDark }]}>
+                          Full heatmap
+                        </Text>
+                        <Ionicons
+                          name="chevron-forward"
+                          size={scale(11)}
+                          color={activeOrangeDark}
+                        />
+                      </Pressable>
+                    </TourSpot>
                     {liveReport ? (
                       <Text
                         numberOfLines={1}
@@ -702,11 +849,33 @@ export function DashboardStats({
                 </View>
 
                 <View style={{ position: "relative" }}>
+                  <View
+                    pointerEvents="none"
+                    style={{
+                      position: "absolute",
+                      top: scale(8),
+                      right: scale(8),
+                      zIndex: 2,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: c.muted,
+                        fontSize: scale(8),
+                        fontFamily: fonts.semibold,
+                      }}
+                    >
+                      DETECTED {detectedTileCount} / {installedTileCount}
+                    </Text>
+                  </View>
                   <TileHeatScene
                     mode={mode}
                     isActive={isActive}
                     deviceStatus={deviceStatus}
                     installedTileCount={installedTileCount}
+                    tilePlacements={tilePlacements}
+                    tileGridDimensions={tileGridDimensions}
+                    offlineTileIndexes={offlineTileIndexes}
                     footsteps={footsteps}
                     batteryPct={batteryPct}
                     activeTile={activeTile}
@@ -716,6 +885,7 @@ export function DashboardStats({
                     powerMode={powerMode}
                     gridVoltage={gridVoltage}
                     gridPower={gridPower}
+                    holiday={activeHoliday}
                     onToggleRoom={onToggleRoom}
                     roomSwitchDisabled={smokeDetected || deviceStatus !== "Online"}
                   />
@@ -738,30 +908,58 @@ export function DashboardStats({
                         ? Math.max(liveReport?.precipitationProbability ?? 0, 70)
                         : (liveReport?.precipitationProbability ?? 60)
                     }
+                    rainIntensity={liveReport?.rainIntensity}
                     stormy={
                       activeSky === "rainy" && (liveReport?.isThunderstorm ?? false)
                     }
+                    holiday={activeHoliday}
                   />
                   <WeatherWidget
                     weather={weather}
                     c={c}
                     skyPreview={skyPreview}
                     onSkyPreviewChange={setSkyPreview}
+                    holidayPreview={holidayPreview}
+                    onHolidayPreviewChange={setHolidayPreview}
+                    autoHoliday={autoHoliday}
                     currentTimeMs={weatherClockMs}
+                    holidayThemeEnabled={holidayThemeEnabled}
                   />
                 </View>
                 <View style={st.hsTop}>
                   <View style={st.hsTopData}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: scale(8),
+                      }}
+                    >
+                      <StatIllustration
+                        kind="generation"
+                        size={scale(44)}
+                        live={isActive}
+                        dark={mode === "dark"}
+                        uid="hs-generation"
+                      />
+                      <View style={{ flexShrink: 1 }}>
                     <Text style={[st.hsEyebrow, { color: c.text }]}>
                       {selectedConsumption.label}&apos;s generation
                     </Text>
                     <View style={st.hsKwhRow}>
                       <Text style={[st.hsKwh, { color: c.text }]}>
                         {isActive
-                          ? formatTelemetryValue(selectedConsumption.kwh, 4)
-                          : "0.0000"}
+                          ? formatTelemetryValue(
+                              displayedGeneration,
+                              generationDecimals,
+                            )
+                          : formatTelemetryValue(0, generationDecimals)}
                       </Text>
-                      <Text style={[st.hsKwhUnit, { color: c.text }]}>kWh</Text>
+                      <Text style={[st.hsKwhUnit, { color: c.text }]}>
+                        {energyUnit}
+                      </Text>
+                    </View>
+                      </View>
                     </View>
                   </View>
                   {isBatteryMode && (
@@ -787,13 +985,13 @@ export function DashboardStats({
 
                 <View style={[st.hsTiles, { borderTopColor: c.line }]}>
                   {stats.map((s, i) => {
-                    const icon = (
+                    const kind = (
                       {
-                        Voltage: "flash",
-                        Power: "speedometer",
+                        Voltage: "voltage",
+                        Power: "power",
                         Footsteps: "footsteps",
                       } as const
-                    )[s.label as "Voltage" | "Power" | "Footsteps"];
+                    )[s.label as "Voltage" | "Power" | "Footsteps"] as StatIllustrationKind;
                     return (
                       <View
                         key={s.label}
@@ -805,10 +1003,13 @@ export function DashboardStats({
                           ],
                         ]}
                       >
-                        <Ionicons
-                          name={icon}
-                          size={scale(16)}
-                          color={c.muted}
+                        <StatIllustration
+                          kind={kind}
+                          size={scale(38)}
+                          value={Number(s.value)}
+                          live={isActive}
+                          dark={mode === "dark"}
+                          uid={`hs-${kind}`}
                         />
                         <View style={st.hsTileValueRow}>
                           <Text
@@ -1058,19 +1259,23 @@ export function DashboardStats({
           <View style={st.sectionTitleRow}>
             <Ionicons name="speedometer" size={scale(15)} color={activeAccent} />
             <Text style={[st.sectionTitle, { color: c.text }]}>
-              live grid consumption
+              {batteryConsumptionActive
+                ? "live battery consumption"
+                : powerMode === "grid"
+                  ? "live grid consumption"
+                  : "live consumption"}
             </Text>
           </View>
           {/* Four separate colour-coded cards, 2 rows x 2 columns. */}
           <View style={{ gap: scale(9) }}>
             {[
               [
-                { label: "Voltage", value: formatTelemetryValue(gridVoltage, 1), unit: "V", kind: "voltage" as const, raw: gridVoltage },
-                { label: "Current", value: formatTelemetryValue(gridCurrent, 3), unit: "A", kind: "current" as const, raw: gridCurrent },
+                { label: "Voltage", value: formatTelemetryValue(consumptionVoltage, 1), unit: "V", kind: "voltage" as const, raw: consumptionVoltage },
+                { label: "Current", value: formatTelemetryValue(consumptionCurrent, 3), unit: "A", kind: "current" as const, raw: consumptionCurrent },
               ],
               [
-                { label: "Power", value: formatTelemetryValue(gridPower, 1), unit: "W", kind: "power" as const, raw: gridPower },
-                { label: "Energy", value: formatTelemetryValue(gridEnergyKwh, 3), unit: "kWh", kind: "energy" as const, raw: gridEnergyKwh },
+                { label: "Power", value: formatTelemetryValue(consumptionPower, 1), unit: "W", kind: "power" as const, raw: consumptionPower },
+                { label: "Energy", value: formatTelemetryValue(consumptionEnergy, 3), unit: "kWh", kind: "energy" as const, raw: consumptionEnergy },
               ],
             ].map((pair, rowIndex) => (
               <View key={rowIndex} style={{ flexDirection: "row", gap: scale(9) }}>
@@ -1172,8 +1377,12 @@ export function DashboardStats({
                 flex: 1,
               }}
             >
-              {deviceStatus === "Online"
-                ? "Live PZEM-004T readings · energy is the meter's cumulative kWh"
+              {powerMode === "shutdown"
+                ? "Power is shut down · no active consumption source"
+                : deviceStatus === "Online"
+                ? batteryConsumptionActive
+                  ? "Live battery-bus readings · energy is cumulative ATS output kWh"
+                  : "Live PZEM-004T readings · energy is cumulative ATS output kWh"
                 : deviceStatus === "Offline"
                   ? "Device offline · readings may be outdated"
                   : "Waiting for device telemetry"}
@@ -1196,65 +1405,108 @@ export function DashboardStats({
                 Energy Generation
               </Text>
             </View>
-            <View style={st.statsFilterWrap}>
-              <Pressable
-                onPress={() => setRangeMenuOpen((open) => !open)}
-                style={[
-                  st.statsFilterButton,
-                  { backgroundColor: c.surface, borderColor: c.line },
-                ]}
-                accessibilityRole="button"
-                accessibilityLabel={`generation date range: ${selectedConsumption.label}`}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: scale(5) }}>
+              <View
+                accessibilityRole="radiogroup"
+                accessibilityLabel="Generation energy unit"
+                style={{
+                  flexDirection: "row",
+                  padding: scale(2),
+                  borderRadius: scale(8),
+                  borderWidth: StyleSheet.hairlineWidth,
+                  borderColor: c.line,
+                  backgroundColor: c.surface,
+                }}
               >
-                <Ionicons
-                  name="calendar-outline"
-                  size={scale(11)}
-                  color={activeAccent}
-                />
-                <Text style={[st.statsFilterButtonText, { color: c.text }]}>
-                  {selectedConsumption.label}
-                </Text>
-                <Ionicons
-                  name={rangeMenuOpen ? "chevron-up" : "chevron-down"}
-                  size={scale(10)}
-                  color={c.muted}
-                />
-              </Pressable>
-              {rangeMenuOpen && (
-                <View
+                {(["Wh", "kWh"] as const).map((unit) => (
+                  <Pressable
+                    key={unit}
+                    onPress={() => setEnergyUnit(unit)}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected: energyUnit === unit }}
+                    accessibilityLabel={`Show generation in ${unit}`}
+                    style={{
+                      paddingHorizontal: scale(6),
+                      paddingVertical: scale(5),
+                      borderRadius: scale(6),
+                      backgroundColor:
+                        energyUnit === unit ? activeAccent : "transparent",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: energyUnit === unit ? "#FFFFFF" : c.muted,
+                        fontSize: scale(9),
+                        fontFamily: fonts.semibold,
+                      }}
+                    >
+                      {unit}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              <View style={st.statsFilterWrap}>
+                <Pressable
+                  onPress={() => setRangeMenuOpen((open) => !open)}
                   style={[
-                    st.statsFilterMenu,
+                    st.statsFilterButton,
                     { backgroundColor: c.surface, borderColor: c.line },
                   ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`generation date range: ${selectedConsumption.label}`}
                 >
-                  {(
-                    Object.keys(
-                      consumptionData,
-                    ) as (keyof typeof consumptionData)[]
-                  ).map((range) => (
-                    <Pressable
-                      key={range}
-                      onPress={() => {
-                        setConsumptionRange(range);
-                        setRangeMenuOpen(false);
-                      }}
-                      style={st.rangeOption}
-                    >
-                      <Text
-                        style={[
-                          st.rangeOptionText,
-                          {
-                            color:
-                              range === consumptionRange ? activeAccent : c.muted,
-                          },
-                        ]}
+                  <Ionicons
+                    name="calendar-outline"
+                    size={scale(11)}
+                    color={activeAccent}
+                  />
+                  <Text style={[st.statsFilterButtonText, { color: c.text }]}>
+                    {selectedConsumption.label}
+                  </Text>
+                  <Ionicons
+                    name={rangeMenuOpen ? "chevron-up" : "chevron-down"}
+                    size={scale(10)}
+                    color={c.muted}
+                  />
+                </Pressable>
+                {rangeMenuOpen && (
+                  <View
+                    style={[
+                      st.statsFilterMenu,
+                      { backgroundColor: c.surface, borderColor: c.line },
+                    ]}
+                  >
+                    {(
+                      Object.keys(
+                        consumptionData,
+                      ) as (keyof typeof consumptionData)[]
+                    ).map((range) => (
+                      <Pressable
+                        key={range}
+                        onPress={() => {
+                          setConsumptionRange(range);
+                          setRangeMenuOpen(false);
+                        }}
+                        style={st.rangeOption}
                       >
-                        {consumptionData[range].label}
-                      </Text>
-                    </Pressable>
-                  ))}
-                </View>
-              )}
+                        <Text
+                          style={[
+                            st.rangeOptionText,
+                            {
+                              color:
+                                range === consumptionRange
+                                  ? activeAccent
+                                  : c.muted,
+                            },
+                          ]}
+                        >
+                          {consumptionData[range].label}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </View>
             </View>
           </View>
           <Card
@@ -1299,12 +1551,12 @@ export function DashboardStats({
                 <View>
                   <View style={st.balanceChartValueRow}>
                     <CountUpText
-                      value={selectedConsumption.kwh}
-                      decimals={4}
+                      value={displayedGeneration}
+                      decimals={generationDecimals}
                       style={[st.balanceChartValue, { color: c.text }]}
                     />
                     <Text style={[st.balanceChartValue, { color: c.text }]}>
-                      kWh
+                      {energyUnit}
                     </Text>
                   </View>
                   <Text style={[st.balanceChartPeriod, { color: c.muted }]}>
@@ -1347,6 +1599,7 @@ export function DashboardStats({
             >
               <GenerationChart
                 trend={generationTrend}
+                unit={energyUnit}
                 accent={activeAccent}
                 grid={c.line}
                 muted={c.muted}
@@ -1363,8 +1616,7 @@ export function DashboardStats({
                 marginTop: scale(2),
               }}
             >
-              {["6 days ago", "4 days ago", "2 days ago", "today"].map(
-                (label) => (
+              {generationAxisLabels.map((label) => (
                   <Text
                     key={label}
                     style={{
@@ -1375,8 +1627,7 @@ export function DashboardStats({
                   >
                     {label}
                   </Text>
-                ),
-              )}
+                ))}
             </View>
           </Card>
         </EnterView>

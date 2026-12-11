@@ -7,7 +7,9 @@ import {
   useWindowDimensions,
   View,
   type LayoutChangeEvent,
+  type StyleProp,
   type View as RNView,
+  type ViewStyle,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import Svg, { Path } from 'react-native-svg';
@@ -49,9 +51,11 @@ type MeasurableNode = RNView & {
 export function TourSpot({
   id,
   children,
+  style,
 }: {
   id: TourTargetId;
   children: React.ReactElement;
+  style?: StyleProp<ViewStyle>;
 }) {
   const { registerTarget, unregisterTarget } = useAppTour();
   const ref = useRef<RNView>(null);
@@ -67,7 +71,12 @@ export function TourSpot({
   }, []);
 
   return (
-    <View ref={ref} collapsable={false} onLayout={handleLayout} style={styles.targetWrapper}>
+    <View
+      ref={ref}
+      collapsable={false}
+      onLayout={handleLayout}
+      style={[styles.targetWrapper, style]}
+    >
       {children}
     </View>
   );
@@ -111,8 +120,8 @@ function TourWelcome({ onStart, onDismiss }: { onStart: () => void; onDismiss: (
         </View>
         <Text style={[styles.welcomeTitle, { color: c.text }]}>Welcome to Bawat Pieza</Text>
         <Text style={[styles.welcomeBody, { color: c.muted }]}>
-          Take a quick tour of the live 3D simulation, power mode, grid readings,
-          energy graph, room controls and navigation.
+          Take a quick tour of the live 3D simulation, Full heatmap, power mode,
+          grid readings, energy graph, room controls and navigation.
         </Text>
 
         <Pressable

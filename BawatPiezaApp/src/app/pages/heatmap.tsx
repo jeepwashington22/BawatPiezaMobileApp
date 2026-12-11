@@ -3,6 +3,7 @@ import {
   useState,
   useEffect,
   useCallback,
+  useRef,
   type ReactNode,
 } from "react";
 import {
@@ -25,20 +26,33 @@ import { ScreenShell } from "../../components/screen-shell";
 import {
   brandAccent,
   Card,
-  LiveDot,
   SectionHead,
   scale,
 } from "../../components/glass-ui";
 import { HeatmapTileScene } from "../../components/heatmap-tile-scene-adaptive";
-import { installedTileCountKey } from "../../lib/device-setup";
+import {
+  installedTileCountKey,
+  normalizeTilePlacements,
+  type TilePlacement,
+} from "../../lib/device-setup";
 import { fonts, useTheme } from "../../theme";
+import {
+  HeatmapTileMaintenanceOverlay,
+  type MaintenanceTile,
+} from "../../components/HeatmapTileMaintenanceOverlay";
+import { TileLoader } from "../../components/tile-loader";
 
 /* ------------------------------- reference data --------------------------- */
 
 type ViewMode = "view" | "diagnostic";
 type IconName = keyof typeof Ionicons.glyphMap;
 
-type TileDatum = { id: number; label: string; traffic: number };
+type TileDatum = {
+  id: number;
+  label: string;
+  traffic: number;
+  healthStatus?: MaintenanceTile["health_status"];
+};
 type KineticLog = {
   id: string;
   tile: string;
@@ -67,7 +81,6 @@ function createTiles(count: number): TileDatum[] {
   });
 }
 
-const TILE_ORANGE = "#F97316";
 const PREDICTIVE = [
   {
     tile: "Tile 2",
@@ -102,6 +115,7 @@ const REMINDERS = [
 ];
 
 const LOGS_STORAGE_KEY = "bawatpieza_kinetic_logs";
+const KINETIC_LOGS_PAGE_SIZE = 10;
 
 /* --------------------------------- helper --------------------------------- */
 
@@ -184,29 +198,6 @@ function Segmented({
   );
 }
 
-/* ------------------------------ tile rendering ------------------------------ */
-
-function HeatSurface({ children }: { children: ReactNode }) {
-  const { colors: c, mode } = useTheme();
-
-  return (
-    <View
-      style={[
-        styles.heatSurface,
-        { backgroundColor: c.surface, borderColor: c.line },
-      ]}
-    >
-      <View
-        style={[
-          styles.heatSurfaceAccent,
-          { backgroundColor: brandAccent(mode) },
-        ]}
-      />
-      <View style={styles.heatGridContent}>{children}</View>
-    </View>
-  );
-}
-
 /* --------------------------------- screen ---------------------------------- */
 
 export default function HeatmapScreen() {
@@ -214,14 +205,20 @@ export default function HeatmapScreen() {
   const { colors: c, mode } = useTheme();
   const [viewMode, setViewMode] = useState<ViewMode>("view");
   const [kineticLogs, setKineticLogs] = useState<KineticLog[]>([]);
+  const [kineticLogPage, setKineticLogPage] = useState(1);
+  const [tilePlacements, setTilePlacements] = useState<TilePlacement[]>([]);
   const [installedTileCount, setInstalledTileCount] = useState(0);
   const [tileSetupLoaded, setTileSetupLoaded] = useState(false);
+  const [systemDataLoaded, setSystemDataLoaded] = useState(false);
+  const [maintenanceTiles, setMaintenanceTiles] = useState<MaintenanceTile[]>([]);
   const [liveTelemetry, setLiveTelemetry] = useState<HubTelemetry | null>(null);
   const [selectedLog, setSelectedLog] = useState<KineticLog | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [mqttStatus, setMqttStatus] = useState<
-    "Connecting..." | "Live" | "Offline"
-  >("Connecting...");
+  const [mqttCheckComplete, setMqttCheckComplete] = useState(false);
+  const connectMQTTRef =
+    useRef<(() => Promise<Paho.Client | null>) | null>(null);
+  const hubHeartbeatTimerRef =
+    useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // NEW: State to store the active diagnostic rules loaded from DB
   const [systemRules, setSystemRules] = useState({
@@ -230,31 +227,49 @@ export default function HeatmapScreen() {
     watchWindow: 60,
   });
 
+  const onTileHealthChange = useCallback((nextTiles: MaintenanceTile[]) => {
+    setMaintenanceTiles(nextTiles);
+  }, []);
   const tiles = useMemo(
-    () => createTiles(installedTileCount),
-    [installedTileCount],
+    () =>
+      createTiles(installedTileCount).map((tile, index) => ({
+        ...tile,
+        healthStatus: maintenanceTiles[index]?.health_status ?? "unknown",
+      })),
+    [installedTileCount, maintenanceTiles],
   );
-  const flaggedCount = tiles.filter(
-    (t) => t.traffic >= systemRules.floor,
-  ).length;
-
+  const kineticLogPageCount = Math.max(
+    1,
+    Math.ceil(kineticLogs.length / KINETIC_LOGS_PAGE_SIZE),
+  );
+  const currentKineticLogPage = Math.min(kineticLogPage, kineticLogPageCount);
+  const kineticLogStartIndex =
+    (currentKineticLogPage - 1) * KINETIC_LOGS_PAGE_SIZE;
+  const visibleKineticLogs = kineticLogs.slice(
+    kineticLogStartIndex,
+    kineticLogStartIndex + KINETIC_LOGS_PAGE_SIZE,
+  );
   useFocusEffect(
     useCallback(() => {
       let cancelled = false;
+      setTileSetupLoaded(false);
+      setTilePlacements([]);
 
       const loadInstalledTileCount = async () => {
         let count = 0;
+        let savedTilePlacements: unknown = null;
         try {
           const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
           if (hubId) {
             try {
               const { data, error } = await supabase
                 .from("device_setups")
-                .select("installed_tile_count")
+                .select("installed_tile_count,setup_payload")
                 .eq("hub_id", hubId)
                 .maybeSingle();
               if (error) throw error;
 
+              savedTilePlacements = data?.setup_payload?.tile_placements;
               const remoteCount = Number(data?.installed_tile_count);
               if (Number.isSafeInteger(remoteCount) && remoteCount >= 1) {
                 count = remoteCount;
@@ -280,6 +295,9 @@ export default function HeatmapScreen() {
         } finally {
           if (!cancelled) {
             setInstalledTileCount(count);
+            setTilePlacements(
+              normalizeTilePlacements(savedTilePlacements, count),
+            );
             setTileSetupLoaded(true);
           }
         }
@@ -379,6 +397,8 @@ export default function HeatmapScreen() {
         }
       } catch (error) {
         console.error("Failed to load system data", error);
+      } finally {
+        if (!cancelled) setSystemDataLoaded(true);
       }
     };
 
@@ -393,6 +413,7 @@ export default function HeatmapScreen() {
     try {
       const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
       await AsyncStorage.removeItem(LOGS_STORAGE_KEY);
+      setKineticLogPage(1);
       setKineticLogs([]);
 
       // Delete records from Supabase
@@ -411,25 +432,44 @@ export default function HeatmapScreen() {
 
   // === MQTT CONNECTION ENGINE (WITH AUTO-RECONNECT) ===
   const connectMQTT = useCallback(async () => {
-    setMqttStatus("Connecting...");
     let client: Paho.Client | null = null;
+
+    const stopHubHeartbeat = () => {
+      if (hubHeartbeatTimerRef.current) {
+        clearTimeout(hubHeartbeatTimerRef.current);
+      }
+      hubHeartbeatTimerRef.current = null;
+    };
+
+    const startHubHeartbeat = () => {
+      stopHubHeartbeat();
+      hubHeartbeatTimerRef.current = setTimeout(() => {
+        hubHeartbeatTimerRef.current = null;
+        setMqttCheckComplete(true);
+        setRefreshing(false);
+      }, 5000);
+    };
 
     try {
       const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
       if (!hubId) {
-        setMqttStatus("Offline");
+        setMqttCheckComplete(true);
         setRefreshing(false);
-        return;
+        return null;
       }
 
+      const cleanHubId = hubId.replace(/:/g, "").toLowerCase();
+      const telemetryTopic = `bawatpieza/devices/${cleanHubId}/telemetry`;
+      const statusTopic = `bawatpieza/devices/${cleanHubId}/status`;
       const clientId = `app-client-${Math.random().toString(16).substring(2, 8)}`;
       client = new Paho.Client("broker.hivemq.com", 8884, clientId);
 
       client.onConnectionLost = (responseObject: { errorCode?: number }) => {
-        setMqttStatus("Offline");
+        stopHubHeartbeat();
+        setMqttCheckComplete(true);
         if (responseObject.errorCode !== 0) {
           setTimeout(() => {
-            connectMQTT();
+            if (connectMQTTRef.current) void connectMQTTRef.current();
           }, 4000);
         }
       };
@@ -437,6 +477,24 @@ export default function HeatmapScreen() {
       client.onMessageArrived = (message: Paho.Message) => {
         try {
           const data = JSON.parse(message.payloadString);
+
+          if (message.destinationName === statusTopic) {
+            if (data.status === "offline") {
+              stopHubHeartbeat();
+              setMqttCheckComplete(true);
+              setRefreshing(false);
+            } else if (data.status === "online") {
+              setMqttCheckComplete(true);
+              setRefreshing(false);
+              startHubHeartbeat();
+            }
+            return;
+          }
+
+          if (message.destinationName !== telemetryTopic) return;
+          setMqttCheckComplete(true);
+          setRefreshing(false);
+          startHubHeartbeat();
 
           // FOOTSTEP EVENT PAYLOAD
           if (data.event === "footstep") {
@@ -486,22 +544,30 @@ export default function HeatmapScreen() {
               batPct: data.bat_pct ?? 0,
             });
           }
-        } catch (error) {
+        } catch {
           // Ignore malformed JSON
         }
       };
 
       client.connect({
         onSuccess: () => {
-          setMqttStatus("Live");
           setRefreshing(false);
-          client?.subscribe(`bawatpieza/devices/${hubId}/telemetry`);
+          try {
+            client?.subscribe(statusTopic);
+            client?.subscribe(telemetryTopic);
+            startHubHeartbeat();
+          } catch (error) {
+            console.error("[heatmap] failed to subscribe to hub topics", error);
+            stopHubHeartbeat();
+            setMqttCheckComplete(true);
+          }
         },
         onFailure: () => {
-          setMqttStatus("Offline");
+          stopHubHeartbeat();
+          setMqttCheckComplete(true);
           setRefreshing(false);
           setTimeout(() => {
-            connectMQTT();
+            if (connectMQTTRef.current) void connectMQTTRef.current();
           }, 4000);
         },
         useSSL: true,
@@ -509,7 +575,9 @@ export default function HeatmapScreen() {
         timeout: 10,
       });
     } catch (error) {
-      setMqttStatus("Offline");
+      console.warn("[heatmap] MQTT connection failed", error);
+      stopHubHeartbeat();
+      setMqttCheckComplete(true);
       setRefreshing(false);
     }
 
@@ -524,11 +592,17 @@ export default function HeatmapScreen() {
   useEffect(() => {
     let activeClient: Paho.Client | null = null;
 
-    connectMQTT().then((client) => {
+    connectMQTTRef.current = connectMQTT;
+    void Promise.resolve().then(connectMQTT).then((client) => {
       if (client) activeClient = client;
     });
 
     return () => {
+      connectMQTTRef.current = null;
+      if (hubHeartbeatTimerRef.current) {
+        clearTimeout(hubHeartbeatTimerRef.current);
+        hubHeartbeatTimerRef.current = null;
+      }
       if (activeClient && activeClient.isConnected()) {
         activeClient.disconnect();
       }
@@ -549,6 +623,28 @@ export default function HeatmapScreen() {
       microJoules,
     };
   }, [selectedLog]);
+
+  if (
+    !tileSetupLoaded ||
+    !systemDataLoaded ||
+    !mqttCheckComplete
+  ) {
+    return (
+      <ScreenShell
+        title="Heatmap"
+        showBack
+        showNoDeviceNotice
+        scroll={false}
+      >
+        <View style={styles.pageLoading}>
+          <TileLoader
+            label="Loading heatmap data..."
+            size="md"
+          />
+        </View>
+      </ScreenShell>
+    );
+  }
 
   return (
     <ScreenShell title="Heatmap" showBack showNoDeviceNotice>
@@ -591,16 +687,6 @@ export default function HeatmapScreen() {
             </View>
             <Text
               style={{
-                color: c.text,
-                fontSize: scale(18),
-                fontFamily: fonts.extrabold,
-                letterSpacing: -0.3,
-              }}
-            >
-              Gate Pathway
-            </Text>
-            <Text
-              style={{
                 color:
                   mode === "dark"
                     ? "rgba(237,242,250,0.55)"
@@ -616,18 +702,9 @@ export default function HeatmapScreen() {
         </FadeIn>
 
         <FadeIn delay={160}>
-          <HeatSurface>
+          <View style={styles.heatGridContent}>
             <View style={styles.grid}>
-              {!tileSetupLoaded ? (
-                <Text
-                  style={[
-                    styles.tileSetupMessage,
-                    { color: c.textSoft },
-                  ]}
-                >
-                  Loading installed tile setup...
-                </Text>
-              ) : tiles.length === 0 ? (
+              {tiles.length === 0 ? (
                 <View style={{ alignItems: "center" }}>
                   <Text
                     style={[
@@ -670,11 +747,16 @@ export default function HeatmapScreen() {
                   maxVisibleTiles={tiles.length}
                   viewMode={viewMode}
                   activeThreshold={systemRules.floor}
+                  tilePlacements={tilePlacements}
                   dark={mode === "dark"}
                 />
               )}
             </View>
-          </HeatSurface>
+            <HeatmapTileMaintenanceOverlay
+              configuredTiles={tiles}
+              onTileHealthChange={onTileHealthChange}
+            />
+          </View>
         </FadeIn>
 
         {/* ==================== VIEW ONLY MODE ==================== */}
@@ -758,10 +840,6 @@ export default function HeatmapScreen() {
                         : "No triangular tile setup found. Complete Device Setup to configure the heatmap."}
                     </Text>
                   </View>
-                  <View style={styles.statusBadge}>
-                    <LiveDot color="#22C55E" />
-                    <Text style={styles.statusBadgeText}>Optimal</Text>
-                  </View>
                 </View>
               </Card>
             </View>
@@ -771,25 +849,6 @@ export default function HeatmapScreen() {
         {/* ==================== DIAGNOSTIC MODE ==================== */}
         {viewMode === "diagnostic" && (
           <FadeIn delay={240}>
-            <View style={styles.diagSummary}>
-              <LiveDot
-                color={mqttStatus === "Live" ? "#22C55E" : TILE_ORANGE}
-              />
-              <Text
-                style={{
-                  color: c.textSoft,
-                  fontSize: scale(10),
-                  fontFamily: fonts.semibold,
-                }}
-              >
-                {mqttStatus === "Live"
-                  ? liveTelemetry
-                    ? `Live Hub: ${liveTelemetry.dynV}V | ${liveTelemetry.dynA}A (${liveTelemetry.dynW}W)`
-                    : `Receiving telemetry from ${flaggedCount} active tiles`
-                  : `MQTT Status: ${mqttStatus}`}
-              </Text>
-            </View>
-
             <View style={{ marginTop: scale(16) }}>
               {/* Header Row with Archive Action Button */}
               <View style={styles.feedHeaderRow}>
@@ -833,7 +892,7 @@ export default function HeatmapScreen() {
                     Awaiting footsteps...
                   </Text>
                 ) : (
-                  kineticLogs.map((log) => (
+                  visibleKineticLogs.map((log) => (
                     <Pressable key={log.id} onPress={() => setSelectedLog(log)}>
                       <Card
                         mode={mode}
@@ -949,6 +1008,62 @@ export default function HeatmapScreen() {
                   ))
                 )}
               </View>
+              {kineticLogs.length > KINETIC_LOGS_PAGE_SIZE ? (
+                <View style={[styles.paginationRow, { borderColor: c.line }]}>
+                  <Pressable
+                    onPress={() => setKineticLogPage(currentKineticLogPage - 1)}
+                    disabled={currentKineticLogPage <= 1}
+                    style={[
+                      styles.paginationButton,
+                      { borderColor: c.line, backgroundColor: c.surface },
+                      currentKineticLogPage <= 1 && styles.paginationButtonDisabled,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Previous kinetic log page"
+                    accessibilityState={{ disabled: currentKineticLogPage <= 1 }}
+                  >
+                    <Ionicons name="chevron-back" size={scale(13)} color={c.accent} />
+                    <Text style={[styles.paginationButtonText, { color: c.accent }]}>
+                      Previous
+                    </Text>
+                  </Pressable>
+                  <View style={styles.paginationInfo}>
+                    <Text style={[styles.paginationPageText, { color: c.text }]}>
+                      Page {currentKineticLogPage} of {kineticLogPageCount}
+                    </Text>
+                    <Text style={[styles.paginationRangeText, { color: c.muted }]}>
+                      Showing {kineticLogStartIndex + 1}-
+                      {Math.min(
+                        kineticLogStartIndex + visibleKineticLogs.length,
+                        kineticLogs.length,
+                      )}{" "}
+                      of {kineticLogs.length} steps
+                    </Text>
+                  </View>
+                  <Pressable
+                    onPress={() =>
+                      setKineticLogPage(currentKineticLogPage + 1)
+                    }
+                    disabled={currentKineticLogPage >= kineticLogPageCount}
+                    style={[
+                      styles.paginationButton,
+                      { borderColor: c.line, backgroundColor: c.surface },
+                      currentKineticLogPage >= kineticLogPageCount &&
+                        styles.paginationButtonDisabled,
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Next kinetic log page"
+                    accessibilityState={{
+                      disabled: currentKineticLogPage >= kineticLogPageCount,
+                    }}
+                  >
+                    <Text style={[styles.paginationButtonText, { color: c.accent }]}>
+                      Next
+                    </Text>
+                    <Ionicons name="chevron-forward" size={scale(13)} color={c.accent} />
+                  </Pressable>
+                </View>
+              ) : null}
             </View>
 
             <View style={{ marginTop: scale(20) }}>
@@ -1237,6 +1352,11 @@ export default function HeatmapScreen() {
 }
 
 const styles = StyleSheet.create({
+  pageLoading: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   segWrap: {
     flexDirection: "row",
     padding: scale(3),
@@ -1301,25 +1421,6 @@ const styles = StyleSheet.create({
     fontSize: scale(10),
     fontFamily: fonts.extrabold,
   },
-  heatSurface: {
-    position: "relative",
-    overflow: "hidden",
-    borderRadius: scale(15),
-    paddingHorizontal: scale(8),
-    paddingVertical: scale(8),
-    borderWidth: 1,
-    shadowColor: "#0A2A4A",
-    shadowOpacity: 0.08,
-    shadowRadius: scale(8),
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 2,
-  },
-  heatSurfaceAccent: {
-    height: scale(3),
-    marginHorizontal: scale(-8),
-    marginTop: scale(-8),
-    marginBottom: scale(7),
-  },
   heatGridContent: {
     position: "relative",
     width: "88%",
@@ -1357,26 +1458,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
   },
-  statusBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: scale(4),
-    backgroundColor: "rgba(34,197,94,0.15)",
-    paddingHorizontal: scale(8),
-    paddingVertical: scale(4),
-    borderRadius: scale(10),
-  },
-  statusBadgeText: {
-    fontSize: scale(9),
-    fontFamily: fonts.bold,
-    color: "#22C55E",
-  },
-  diagSummary: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: scale(8),
-    marginTop: scale(10),
-  },
   feedHeaderRow: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -1396,6 +1477,30 @@ const styles = StyleSheet.create({
     fontSize: scale(9.5),
     fontFamily: fonts.bold,
   },
+  paginationRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: scale(6),
+    borderTopWidth: 1,
+    marginTop: scale(10),
+    paddingTop: scale(10),
+  },
+  paginationButton: {
+    minHeight: scale(34),
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: scale(2),
+    borderWidth: 1,
+    borderRadius: scale(9),
+    paddingHorizontal: scale(7),
+  },
+  paginationButtonDisabled: { opacity: 0.4 },
+  paginationButtonText: { fontSize: scale(9), fontFamily: fonts.bold },
+  paginationInfo: { flex: 1, alignItems: "center" },
+  paginationPageText: { fontSize: scale(9), fontFamily: fonts.bold },
+  paginationRangeText: { fontSize: scale(7.5), marginTop: scale(2) },
   kineticCard: {
     borderRadius: scale(13),
     padding: scale(10),

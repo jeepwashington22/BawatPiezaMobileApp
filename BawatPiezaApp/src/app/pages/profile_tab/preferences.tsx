@@ -16,7 +16,17 @@ const INITIAL: Pref[] = [
 ];
 
 export default function PreferencesScreen() {
-  const { colors: c, fonts: f, mode, toggleMode, fontSize, setFontSize, fs } = useTheme();
+  const {
+    colors: c,
+    fonts: f,
+    mode,
+    toggleMode,
+    holidayThemeEnabled,
+    setHolidayThemeEnabled,
+    fontSize,
+    setFontSize,
+    fs,
+  } = useTheme();
   const router = useRouter();
   const [prefs, setPrefs] = useState(INITIAL);
 
@@ -45,6 +55,27 @@ export default function PreferencesScreen() {
             accessibilityLabel="Toggle dark mode"
             trackColor={{ false: c.line, true: c.accent }}
             thumbColor={mode === 'dark' ? c.onAccent : '#FFFFFF'}
+            ios_backgroundColor={c.line}
+          />
+        </View>
+        <View style={[styles.themeRow, { backgroundColor: c.surface, borderColor: c.line }]}>
+          <View style={[styles.themeIcon, { backgroundColor: c.accentSoft }]}>
+            <Ionicons name="gift-outline" size={18} color={c.onAccentSoft} />
+          </View>
+          <View style={styles.text}>
+            <Text style={[styles.label, { color: c.text, fontFamily: f.semibold }]}>
+              Holiday theme
+            </Text>
+            <Text style={[styles.sub, { color: c.muted, fontFamily: f.regular }]}>
+              Show seasonal decorations in the tile scene
+            </Text>
+          </View>
+          <Switch
+            value={holidayThemeEnabled}
+            onValueChange={setHolidayThemeEnabled}
+            accessibilityLabel="Toggle holiday theme"
+            trackColor={{ false: c.line, true: c.accent }}
+            thumbColor={holidayThemeEnabled ? c.onAccent : '#FFFFFF'}
             ios_backgroundColor={c.line}
           />
         </View>

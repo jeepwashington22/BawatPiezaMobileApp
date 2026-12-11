@@ -118,6 +118,8 @@ type ThemeContextValue = {
   mode: Mode;
   setMode: (m: Mode) => void;
   toggleMode: () => void;
+  holidayThemeEnabled: boolean;
+  setHolidayThemeEnabled: (enabled: boolean) => void;
   colors: ThemeColors;
   fonts: typeof fonts;
   /** User's chosen body-text base size (16 | 20 | 24). */
@@ -133,6 +135,7 @@ type ThemeContextValue = {
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 const STORAGE_KEY = 'bawatpieza.theme.mode';
 const FONT_SIZE_KEY = 'bawatpieza.theme.fontSize';
+const HOLIDAY_THEME_KEY = 'bawatpieza.theme.holidayEnabled';
 
 function parseFontSize(raw: string | null): FontSizeOption {
   if (raw === '20' || raw === '24') return Number(raw) as FontSizeOption;
@@ -142,6 +145,7 @@ function parseFontSize(raw: string | null): FontSizeOption {
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<Mode>('light');
   const [fontSize, setFontSizeState] = useState<FontSizeOption>(BASE_BODY_SIZE);
+  const [holidayThemeEnabled, setHolidayThemeEnabledState] = useState(true);
 
   // Load persisted preferences once.
   useEffect(() => {
@@ -152,6 +156,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       .catch(() => {});
     AsyncStorage.getItem(FONT_SIZE_KEY)
       .then((saved) => setFontSizeState(parseFontSize(saved)))
+      .catch(() => {});
+    AsyncStorage.getItem(HOLIDAY_THEME_KEY)
+      .then((saved) => {
+        if (saved === 'true' || saved === 'false') {
+          setHolidayThemeEnabledState(saved === 'true');
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -165,11 +176,20 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     AsyncStorage.setItem(FONT_SIZE_KEY, String(s)).catch(() => {});
   };
 
+  const setHolidayThemeEnabled = (enabled: boolean) => {
+    setHolidayThemeEnabledState(enabled);
+    AsyncStorage.setItem(HOLIDAY_THEME_KEY, String(enabled)).catch((error) => {
+      console.warn('[theme] failed to save holiday theme preference', error);
+    });
+  };
+
   const value = useMemo<ThemeContextValue>(
     () => ({
       mode,
       setMode,
       toggleMode: () => setMode(mode === 'light' ? 'dark' : 'light'),
+      holidayThemeEnabled,
+      setHolidayThemeEnabled,
       colors: mode === 'dark' ? DarkTheme : LightTheme,
       fonts,
       fontSize,
@@ -180,7 +200,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         return Math.round(scaled * 100) / 100;
       },
     }),
-    [mode, fontSize],
+    [mode, fontSize, holidayThemeEnabled],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

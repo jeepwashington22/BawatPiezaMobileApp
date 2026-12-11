@@ -20,11 +20,11 @@ const FAQS: QA[] = [
   },
   {
     q: 'What is billing impact?',
-    a: 'Billing impact estimates the grid (Meralco) cost you avoided by using harvested energy. It is based on your current electricity rate and the kWh you generated.',
+    a: 'Billing impact estimates the utility cost you avoided by using harvested energy. It is based on your selected provider’s current residential rate and the energy generated or supplied by the battery.',
   },
   {
     q: 'How is the electricity rate set?',
-    a: 'The rate syncs automatically from the database. You can review it under Profile > Utility & Rates > Electricity Rate.',
+    a: 'The residential rate syncs automatically from PRESYO-PH. Choose your local provider under Profile > Utility & Rates > Utility Provider.',
   },
   {
     q: 'Why is my hub showing offline?',

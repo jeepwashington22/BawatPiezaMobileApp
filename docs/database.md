@@ -106,11 +106,17 @@ Device setup is stored in `device_setups` (migration 019), keyed by
 `device_pairings.hub_id`. Each row records the installed tile count, channel
 count, room count, and a versioned JSON payload containing the ordered
 channels, room names, installed bulb counts, and each channel's
-`priority_status` (`low`, `medium`, or `high`). Migration 020 defaults existing
-channels to `medium` and validates the priority values. The setup screen begins
-with one channel; owners can add up to four more. Owners can create or update
-the setup, while paired owners and shared users can read it. Apply migrations
-019 and 020 after migration 018 before saving setup from the app.
+`priority_status` (`low`, `medium`, or `high`). The payload also stores
+`tile_placements`, an ordered array of `{ col, row, half }` coordinates for the
+triangular SVG layout (`half` is `0` or `1` for the two triangles in a grid
+cell). `tile_grid_dimensions` stores the editable grid's row and column counts.
+The payload also stores the hub's `deployment_location`; the latter is
+normalized into the deployment-name slug used by the public generation link.
+Migration 020 defaults existing channels to `medium` and validates the
+priority values. The setup screen begins with one channel; owners can add up
+to four more. Owners can create or update the setup, while paired owners and
+shared users can read it. Apply migrations 019 and 020 after migration 018
+before saving setup from the app.
 
 In the Allocation tab, channel priority percentages (Low 15, Medium 25, High
 40) are weights rather than fixed portions. The app normalizes the configured

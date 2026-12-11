@@ -57,6 +57,7 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
     setOverride,
     setAvailablePowerFallback,
     voiceRoomControl,
+    roomRelayStates,
     runWithAllocationInterlock,
     sendRoomRelayCommand,
   } = usePowerOverride();
@@ -105,11 +106,17 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
   const voiceRooms = React.useMemo(() => {
     const registeredRooms = voiceRoomControl?.rooms ?? [];
     const registeredIds = new Set(registeredRooms.map((room) => room.id));
+    const withLiveRelayState = (room: VoiceRoomTarget) => {
+      const isOn = room.channel === undefined ? undefined : roomRelayStates[room.channel];
+      return isOn === undefined ? room : { ...room, isOn };
+    };
     return [
-      ...registeredRooms,
-      ...configuredVoiceRooms.filter((room) => !registeredIds.has(room.id)),
+      ...registeredRooms.map(withLiveRelayState),
+      ...configuredVoiceRooms
+        .filter((room) => !registeredIds.has(room.id))
+        .map(withLiveRelayState),
     ];
-  }, [configuredVoiceRooms, voiceRoomControl]);
+  }, [configuredVoiceRooms, roomRelayStates, voiceRoomControl]);
 
   const handleVoiceRoomSelection = React.useCallback(
     async (roomId: string, action: VoiceRoomAction) => {

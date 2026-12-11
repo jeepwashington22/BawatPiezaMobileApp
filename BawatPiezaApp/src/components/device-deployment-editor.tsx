@@ -27,7 +27,7 @@ import { scale } from "./glass-ui";
 import { fonts, useTheme } from "../theme";
 import { supabase } from "../lib/supabase";
 import { notifyDashboardSceneConfigurationChanged } from "./home-dashboard/dashboard-scene-config";
-import { ZONES_STORAGE_KEY } from "./zone-management-screen";
+import { ZONES_STORAGE_KEY } from "../lib/zone-storage";
 
 type DeploymentChannel = {
   channel: number;

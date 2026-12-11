@@ -517,7 +517,7 @@ export default function AccountsScreen() {
         setRespondingId(null);
       }
     },
-    [getToken, load, router],
+    [getToken, load],
   );
 
   const confirmInviteResponse = useCallback(

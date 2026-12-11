@@ -530,52 +530,75 @@ function getNegatedPowerSources(normalized: string): VoicePowerSource[] {
   return [...excluded];
 }
 
-function isReportRequest(normalized: string): boolean {
-  return [
-    "report",
+function isReportNavigationRequest(normalized: string): boolean {
+  return isDirectNavigationRequest(normalized, [
     "reports",
-    "bill",
-    "billing",
-    "saving",
-    "savings",
-    "saved",
-    "how much did i save",
-    "how much have i saved",
-    "how much do we save",
-    "how much can i save",
-    "money saved",
-    "amount saved",
-    "energy use",
-    "energy usage",
-    "energy cost",
-    "consumption",
-    "usage",
-    "kwh",
-    "kilowatt hour",
-    "actual grid bill",
-    "saved bill",
-    "baseline bill",
-    "grid offset",
-    "tariff",
-    "cost",
-    "electricity cost",
-    "electric bill",
-    "monthly bill",
-    "bill amount",
-    "savings amount",
-    "bayarin",
-    "bayad sa kuryente",
-    "gastos sa kuryente",
-    "gastos ng kuryente",
-    "konsumo",
-    "natipid",
-    "nakatipid",
-    "tipid",
-    "pagtitipid",
-    "na save",
-    "naipon",
-    "ulat",
-  ].some((phrase) => includesPhrase(normalized, phrase));
+    "report",
+    "energy reports",
+    "energy report",
+    "bill reports",
+    "billing reports",
+    "my reports",
+  ]);
+}
+
+function isDatabaseInformationRequest(normalized: string): boolean {
+  const databaseTopics = [
+    "bawatpieza", "piezii", "app", "energy", "power source", "power generated", "footsteps", "steps", "savings", "saved", "bill",
+    "billing", "consumption", "usage", "kwh", "grid", "battery", "baterya",
+    "hub", "device", "status", "firmware", "mqtt", "telemetry", "payload",
+    "tile", "tiles", "health", "forecast", "prediction",
+    "recommendation", "utility", "provider", "rate", "notification", "alert",
+    "load", "weather", "rain", "temperature", "humidity", "wind", "hot", "cold",
+    "heat", "access", "permission", "account", "profile", "role", "owner",
+    "shared", "invite", "report", "history", "schedule", "allocation", "setup", "pairing", "connect",
+    "connection", "offline", "troubleshoot", "update", "announcement", "version",
+    "kuryente", "natipid", "konsumo", "bayad", "abiso", "panahon", "ulan",
+    "uulan", "maulan", "temperatura", "mahangin", "bagyo", "mainit", "malamig",
+  ];
+  const questionCues = [
+    "what", "how much", "how many", "how is", "how are", "when", "where",
+    "which", "who", "is my", "are my", "do i", "does my", "did i",
+    "can you tell", "tell me", "show me", "explain", "help me",
+    "check my", "magkano", "ano", "ilan", "kamusta", "kailan", "saan",
+    "sabihin mo", "ipakita",
+  ];
+  const dataCues = [
+    "how much", "how many", "magkano", "ilan", "count", "status", "level", "percentage", "percent", "health", "forecast",
+    "prediction", "recommendation", "provider", "rate", "notification",
+    "alert", "savings", "saved", "natipid", "bill", "consumption", "konsumo", "usage", "kwh",
+    "footsteps", "steps", "total", "amount", "cost", "today", "daily",
+    "current", "this month", "last month", "weather", "rain", "temperature",
+    "humidity", "wind", "hot", "cold", "heat", "access", "permission",
+    "role", "owner", "shared", "invite", "firmware", "mqtt", "telemetry",
+    "payload", "control", "account", "report", "history", "schedule", "allocation", "setup",
+    "pairing", "connect", "connection", "offline", "troubleshoot", "update",
+    "announcement", "version", "panahon", "ulan", "uulan", "mainit", "malamig",
+  ];
+  const appKnowledgeCues = [
+    "what is", "what does", "how does", "how to", "how do i",
+    "tell me about", "explain", "help me understand", "faq",
+  ];
+  const directAction =
+    /^(?:please\s+)?(?:switch|use|turn|open|go|navigate|start|stop|set|enable|disable|shutdown|shut down|buksan|lumipat|gamitin|patayin)\b/.test(normalized) ||
+    /^(?:can you|can i|please)\s+(?:switch|use|turn|open|go|navigate|start|stop|set|enable|disable)\b/.test(normalized);
+  const mentionsDatabaseTopic = databaseTopics.some((topic) =>
+    includesPhrase(normalized, topic),
+  );
+  const asksForData = questionCues.some((cue) => includesPhrase(normalized, cue));
+  const specifiesData = dataCues.some((cue) => includesPhrase(normalized, cue));
+  const asksAboutApp = appKnowledgeCues.some((cue) =>
+    includesPhrase(normalized, cue),
+  );
+  const personalContext = [
+    "my", "our", "me", "i have", "do i", "this hub", "the hub",
+  ].some((cue) => includesPhrase(normalized, cue));
+
+  return (
+    mentionsDatabaseTopic &&
+    !directAction &&
+    (specifiesData || (asksForData && personalContext) || asksAboutApp)
+  );
 }
 
 function isAvailablePowerRequest(normalized: string): boolean {
@@ -878,13 +901,15 @@ export function parseVoiceIntent(
 
   if (!normalized) return null;
 
-  if (isReportRequest(normalized)) {
+  if (isReportNavigationRequest(normalized)) {
     return {
       type: "navigate",
       target: "reports",
       feedback: "Opening Energy Reports... / Binubuksan ang mga ulat sa enerhiya...",
     };
   }
+
+  if (isDatabaseInformationRequest(normalized)) return null;
 
   const powerManagementTabIntent = parsePowerManagementTabIntent(normalized);
   if (powerManagementTabIntent) return powerManagementTabIntent;

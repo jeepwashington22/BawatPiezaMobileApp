@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, DeviceEventEmitter, Modal, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, DeviceEventEmitter, Modal, Pressable, ScrollView, StyleSheet, TextInput, useWindowDimensions, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppText as Text } from './app-text';
 import { Ionicons } from '@expo/vector-icons';
@@ -17,11 +17,17 @@ import { WeatherWidget } from './home-dashboard/stats-and-battery';
 import {
   DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
   loadConfiguredDashboardZones,
+  loadDashboardTileLayout,
   loadInstalledDashboardTileCount,
 } from './home-dashboard/dashboard-scene-config';
+import type {
+  TileGridDimensions,
+  TilePlacement,
+} from '../lib/device-setup';
 import type { DashboardZone } from './home-dashboard/dashboard-actions';
 import { useDashboardWeather } from '../hooks/use-dashboard-weather';
 import { getMoonPhaseFraction, getSolarClockState, type SkyKind } from '../lib/weather';
+import { getActiveHoliday, type HolidayKind } from '../lib/holidays';
 import {
   ConsumptionChart,
   KpiMeter,
@@ -29,9 +35,12 @@ import {
   ReportKpiIcon,
   type KpiKind,
 } from './report-visuals';
+import { ReportAIForecastSection } from './ReportAIForecastSection';
+import { UtilityProviderLogo } from './utility-provider-logo';
+import { UTILITY_PROVIDER_CHANGED_EVENT, formatUtilityRate, type UtilityProvider } from '../lib/utility-providers';
 
 
-type ReportRange = 'day' | 'month' | 'year';
+type ReportRange = 'all' | 'day' | 'month' | 'year';
 
 type EnergyAnalytics = {
   total_consumption_kwh: number;
@@ -44,6 +53,11 @@ type EnergyAnalytics = {
   baseline_bill_without_piezo_php: number;
   breakdown: Record<string, unknown>[];
   available_years: number[];
+  utility_provider_code: string;
+  utility_provider_name: string;
+  rate_per_kwh: number;
+  utility_logo_url: string | null;
+  utility_synced_at: string;
 };
 
 function formatEnergy(kwh: number, unit: 'Wh' | 'kWh'): string {
@@ -71,9 +85,9 @@ function formatEnergyCompact(kwh: number, unit: 'Wh' | 'kWh'): string {
 }
 
 export function ReportsRedesign() {
-  const { colors: c, mode } = useTheme();
+  const { colors: c, mode, holidayThemeEnabled } = useTheme();
   const now = new Date();
-  const [range, setRange] = useState<ReportRange>('day');
+  const [range, setRange] = useState<ReportRange>('all');
   const [selectedDate, setSelectedDate] = useState(now.toISOString().slice(0, 10));
   const [selectedMonth, setSelectedMonth] = useState(now.getMonth() + 1);
   const [selectedYear, setSelectedYear] = useState(now.getFullYear());
@@ -84,10 +98,21 @@ export function ReportsRedesign() {
   const [energyUnit, setEnergyUnit] = useState<'Wh' | 'kWh'>('Wh');
   const [zones, setZones] = useState<DashboardZone[]>([]);
   const [installedTileCount, setInstalledTileCount] = useState(0);
+  const [tilePlacements, setTilePlacements] = useState<TilePlacement[]>([]);
+  const [tileGridDimensions, setTileGridDimensions] =
+    useState<TileGridDimensions>({ columns: 1, rows: 1 });
   const [sceneConfigReady, setSceneConfigReady] = useState(false);
   const [weatherClockMs, setWeatherClockMs] = useState(() => Date.now());
   const [skyPreview, setSkyPreview] = useState<SkyKind | null>(null);
+  const [holidayPreview, setHolidayPreview] = useState<HolidayKind | 'off' | null>(null);
   const [billInfoOpen, setBillInfoOpen] = useState(false);
+  const [utilityProviders, setUtilityProviders] = useState<UtilityProvider[]>([]);
+  const [utilityProvidersReady, setUtilityProvidersReady] = useState(false);
+  const [utilityProviderError, setUtilityProviderError] = useState<string | null>(null);
+  const [utilityProviderPickerOpen, setUtilityProviderPickerOpen] = useState(false);
+  const [utilityProviderSearch, setUtilityProviderSearch] = useState('');
+  const [utilityProviderSaving, setUtilityProviderSaving] = useState(false);
+  const [sharedHubAccess, setSharedHubAccess] = useState<boolean | null>(null);
   const weather = useDashboardWeather();
 
   useEffect(() => {
@@ -106,9 +131,12 @@ export function ReportsRedesign() {
           loadConfiguredDashboardZones(hubId),
           loadInstalledDashboardTileCount(hubId),
         ]);
+        const tileLayout = await loadDashboardTileLayout(hubId, tileCount);
         if (!cancelled && requestId === latestRequestId) {
           setZones(configuredZones);
           setInstalledTileCount(tileCount);
+          setTilePlacements(tileLayout.tilePlacements);
+          setTileGridDimensions(tileLayout.tileGridDimensions);
         }
       } catch (error) {
         if (!cancelled && requestId === latestRequestId) {
@@ -127,6 +155,48 @@ export function ReportsRedesign() {
     return () => {
       cancelled = true;
       subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const loadUtilityProviders = async () => {
+      try {
+        const [providerResult, sharedAccess] = await Promise.all([
+          supabase
+            .from('utility_providers')
+            .select('code, name, grid_type, rate_per_kwh, logo_url, synced_at')
+            .order('name', { ascending: true }),
+          AsyncStorage.getItem('bawatpieza_shared_access'),
+        ]);
+        if (providerResult.error) throw providerResult.error;
+        if (!cancelled) {
+          const providers = (providerResult.data ?? []) as UtilityProvider[];
+          setUtilityProviders(
+            providers.sort((first, second) => {
+              if (first.code === 'MERALCO') return -1;
+              if (second.code === 'MERALCO') return 1;
+              return first.name.localeCompare(second.name);
+            }),
+          );
+          setSharedHubAccess(sharedAccess === '1');
+        }
+      } catch (error) {
+        if (!cancelled) {
+          setUtilityProviderError(
+            error instanceof Error ? error.message : String(error),
+          );
+          setSharedHubAccess(null);
+          console.warn('[reports] failed to load utility providers', error);
+        }
+      } finally {
+        if (!cancelled) setUtilityProvidersReady(true);
+      }
+    };
+
+    void loadUtilityProviders();
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -161,6 +231,15 @@ export function ReportsRedesign() {
           throw new Error(json?.message ?? json?.error ?? `Analytics request failed (${response.status}).`);
         }
         if (!json) throw new Error('The analytics response was empty.');
+        if (
+          typeof json.rate_per_kwh !== 'number' ||
+          !Number.isFinite(json.rate_per_kwh) ||
+          json.rate_per_kwh <= 0 ||
+          typeof json.utility_provider_code !== 'string' ||
+          typeof json.utility_provider_name !== 'string'
+        ) {
+          throw new Error('The analytics API did not include the active utility rate. Update the backend before viewing cost estimates.');
+        }
         if (!cancelled) {
           setAnalytics(json);
           setAnalyticsError(null);
@@ -183,11 +262,81 @@ export function ReportsRedesign() {
 
     void loadAnalytics();
     const refreshInterval = setInterval(() => void loadAnalytics(), 5_000);
+    const providerSubscription = DeviceEventEmitter.addListener(
+      UTILITY_PROVIDER_CHANGED_EVENT,
+      () => void loadAnalytics(),
+    );
     return () => {
       cancelled = true;
       clearInterval(refreshInterval);
+      providerSubscription.remove();
     };
   }, [range, selectedDate, selectedMonth, selectedYear]);
+
+  const filteredUtilityProviders = useMemo(() => {
+    const query = utilityProviderSearch.trim().toLocaleLowerCase();
+    if (!query) return utilityProviders;
+    return utilityProviders.filter((provider) =>
+      `${provider.code} ${provider.name} ${provider.grid_type}`
+        .toLocaleLowerCase()
+        .includes(query),
+    );
+  }, [utilityProviderSearch, utilityProviders]);
+
+  const selectUtilityProvider = async (provider: UtilityProvider) => {
+    if (sharedHubAccess !== false || utilityProviderSaving) return;
+    const rate = Number(provider.rate_per_kwh);
+    if (!Number.isFinite(rate) || rate <= 0) {
+      setUtilityProviderError('This provider does not have a valid residential rate.');
+      return;
+    }
+
+    setUtilityProviderSaving(true);
+    setUtilityProviderError(null);
+    try {
+      const { data: userResult, error: userError } = await supabase.auth.getUser();
+      if (userError) throw userError;
+      if (!userResult.user) throw new Error('Sign in to change the utility provider.');
+
+      const { error: saveError } = await supabase
+        .from('user_accounts')
+        .update({
+          utility_provider_code: provider.code,
+          utility_updated_at: new Date().toISOString(),
+        })
+        .eq('id', userResult.user.id);
+      if (saveError) throw saveError;
+
+      setAnalytics((current) => {
+        if (!current) return current;
+        const gridBill = current.grid_consumption_kwh * rate;
+        const billSavings =
+          (current.piezo_generated_kwh + current.battery_consumption_kwh) * rate;
+        return {
+          ...current,
+          utility_provider_code: provider.code,
+          utility_provider_name: provider.name,
+          utility_logo_url: provider.logo_url,
+          utility_synced_at: provider.synced_at,
+          rate_per_kwh: rate,
+          actual_grid_bill_php: Number(gridBill.toFixed(2)),
+          saved_bill_php: Number(billSavings.toFixed(2)),
+          baseline_bill_without_piezo_php: Number(
+            (gridBill + billSavings).toFixed(2),
+          ),
+        };
+      });
+      setUtilityProviderPickerOpen(false);
+      setUtilityProviderSearch('');
+      DeviceEventEmitter.emit(UTILITY_PROVIDER_CHANGED_EVENT, provider);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setUtilityProviderError(message);
+      console.warn('[reports] failed to save utility provider', error);
+    } finally {
+      setUtilityProviderSaving(false);
+    }
+  };
 
   // Hero header colours use the dashboard's warm ink palette in both themes.
   const heroInk = mode === 'dark' ? '#FFFFFF' : '#2B1205';
@@ -205,6 +354,15 @@ export function ReportsRedesign() {
     : null;
   const liveWeatherReport = weather.status === 'ready' ? weather.report : null;
   const activeSky = skyPreview ?? liveWeatherReport?.sky ?? null;
+  const autoHoliday = getActiveHoliday(
+    weatherClockMs,
+    liveWeatherReport?.timeZone ?? null,
+  );
+  const activeHoliday = holidayThemeEnabled
+    ? holidayPreview === 'off'
+      ? null
+      : holidayPreview ?? autoHoliday
+    : null;
   const solarClock = liveWeatherReport
     ? getSolarClockState(
         weatherClockMs,
@@ -216,15 +374,17 @@ export function ReportsRedesign() {
     : null;
   const baselineBill = analytics?.baseline_bill_without_piezo_php ?? 0;
   const billRatio = (value: number) => (baselineBill > 0 ? value / baselineBill : 0);
-  const chartPoints = breakdown.slice(0, 31).map((item, index) => {
-    const key = String(item.date ?? item.month ?? index);
-    return {
-      key,
-      label: String(item.label ?? key).slice(0, 3).toUpperCase(),
-      battery: positiveEnergyValue(item.battery_kwh),
-      grid: positiveEnergyValue(item.grid_kwh),
-    };
-  });
+  const chartPoints = range === 'all'
+    ? [{ key: 'all', label: 'TOTAL', battery: batteryKwh, grid: gridKwh }]
+    : breakdown.slice(0, 31).map((item, index) => {
+      const key = String(item.date ?? item.month ?? index);
+      return {
+        key,
+        label: String(item.label ?? key).slice(0, 3).toUpperCase(),
+        battery: positiveEnergyValue(item.battery_kwh),
+        grid: positiveEnergyValue(item.grid_kwh),
+      };
+    });
 
   if (!initialAnalyticsReady || !sceneConfigReady) {
     return (
@@ -242,24 +402,24 @@ export function ReportsRedesign() {
       <View style={styles.hero}>
         <TopBar gutter={0} title="Reports" glass />
 
-        {/* Period selector stays above the visualization and report cards. */}
-        <View style={styles.ddRow}>
-          <Text style={[styles.heroPeriodLabel, { color: heroInkSoft }]}>PERIOD</Text>
-          <HeroDropdown
-            selected={range}
-            options={[
-              { key: 'day', label: 'Daily' },
-              { key: 'month', label: 'Monthly' },
-              { key: 'year', label: 'Yearly' },
-            ]}
-            onSelect={(key) => setRange(key as ReportRange)}
-            dark={mode === 'dark'}
-            ink={heroInk}
-            inkSoft={heroInkSoft}
-          />
-        </View>
-
-        <View style={styles.ddRow}>
+        {/* Period and unit filters share a row; the date navigator sits below. */}
+        <View style={styles.filterControlRow}>
+          <View style={styles.periodFilter}>
+            <Text style={[styles.heroPeriodLabel, { color: heroInkSoft }]}>PERIOD</Text>
+            <HeroDropdown
+              selected={range}
+              options={[
+                { key: 'all', label: 'All time' },
+                { key: 'day', label: 'Daily' },
+                { key: 'month', label: 'Monthly' },
+                { key: 'year', label: 'Yearly' },
+              ]}
+              onSelect={(key) => setRange(key as ReportRange)}
+              dark={mode === 'dark'}
+              ink={heroInk}
+              inkSoft={heroInkSoft}
+            />
+          </View>
           <HeroDropdown
             prefix="Unit"
             align="left"
@@ -273,9 +433,13 @@ export function ReportsRedesign() {
             ink={heroInk}
             inkSoft={heroInkSoft}
           />
+        </View>
 
+        <View style={styles.dateNavRow}>
           <View style={styles.dateNav}>
-            {range === 'day' ? (
+            {range === 'all' ? (
+              <Text style={[styles.filterValue, { color: heroInk }]}>All records</Text>
+            ) : range === 'day' ? (
               <>
                 <Pressable
                   onPress={() => {
@@ -344,6 +508,31 @@ export function ReportsRedesign() {
             </View>
           </View>
           <View style={styles.sceneWrapper}>
+            <View pointerEvents="none" style={styles.weatherSkyLayer}>
+              <WeatherSky
+                sky={activeSky}
+                dark={mode === 'dark'}
+                isDay={solarClock?.isDay ?? liveWeatherReport?.isDay ?? true}
+                dayProgress={solarClock?.dayProgress ?? 0.85}
+                nightProgress={solarClock?.nightProgress ?? 0.15}
+                moonPhase={getMoonPhaseFraction(weatherClockMs)}
+                cloudCoverPct={liveWeatherReport?.cloudCoverPct ?? 0}
+                windSpeedKmh={
+                  skyPreview === 'breezy'
+                    ? Math.max(liveWeatherReport?.windSpeedKmh ?? 0, 28)
+                    : (liveWeatherReport?.windSpeedKmh ?? 0)
+                }
+                rainChancePct={
+                  skyPreview === 'rainy'
+                    ? Math.max(liveWeatherReport?.precipitationProbability ?? 0, 70)
+                    : (liveWeatherReport?.precipitationProbability ?? 60)
+                }
+                stormy={
+                  activeSky === 'rainy' && (liveWeatherReport?.isThunderstorm ?? false)
+                }
+                holiday={activeHoliday}
+              />
+            </View>
             {sceneConfigReady ? (
               <View pointerEvents="none">
                 <TileHeatScene
@@ -352,6 +541,8 @@ export function ReportsRedesign() {
                   deviceStatus="Connecting..."
                   visualizationOnly
                   installedTileCount={installedTileCount}
+                  tilePlacements={tilePlacements}
+                  tileGridDimensions={tileGridDimensions}
                   footsteps={0}
                   batteryPct={null}
                   activeTile={null}
@@ -359,6 +550,7 @@ export function ReportsRedesign() {
                   roomNames={zones.map((zone) => zone.name)}
                   roomSites={zones.map((zone) => zone.site)}
                   powerMode={reportPowerMode}
+                  holiday={activeHoliday}
                   callouts={{
                     tiles: { label: 'TILES GENERATED', value: formatEnergyCompact(piezoKwh, energyUnit) },
                     battery: {
@@ -391,34 +583,16 @@ export function ReportsRedesign() {
                 <Text style={[styles.sceneLoadingText, { color: c.muted }]}>Loading room layout…</Text>
               </View>
             )}
-            <WeatherSky
-              sky={activeSky}
-              dark={mode === 'dark'}
-              isDay={solarClock?.isDay ?? liveWeatherReport?.isDay ?? true}
-              dayProgress={solarClock?.dayProgress ?? 0.85}
-              nightProgress={solarClock?.nightProgress ?? 0.15}
-              moonPhase={getMoonPhaseFraction(weatherClockMs)}
-              cloudCoverPct={liveWeatherReport?.cloudCoverPct ?? 0}
-              windSpeedKmh={
-                skyPreview === 'breezy'
-                  ? Math.max(liveWeatherReport?.windSpeedKmh ?? 0, 28)
-                  : (liveWeatherReport?.windSpeedKmh ?? 0)
-              }
-              rainChancePct={
-                skyPreview === 'rainy'
-                  ? Math.max(liveWeatherReport?.precipitationProbability ?? 0, 70)
-                  : (liveWeatherReport?.precipitationProbability ?? 60)
-              }
-              stormy={
-                activeSky === 'rainy' && (liveWeatherReport?.isThunderstorm ?? false)
-              }
-            />
             <WeatherWidget
               weather={weather}
               c={c}
               skyPreview={skyPreview}
               onSkyPreviewChange={setSkyPreview}
+              holidayPreview={holidayPreview}
+              onHolidayPreviewChange={setHolidayPreview}
+              autoHoliday={autoHoliday}
               currentTimeMs={weatherClockMs}
+              holidayThemeEnabled={holidayThemeEnabled}
             />
           </View>
         </View>
@@ -433,7 +607,7 @@ export function ReportsRedesign() {
                 onPress={() => setBillInfoOpen((open) => !open)}
                 style={[styles.billInfoButton, { backgroundColor: c.surface, borderColor: billInfoOpen ? c.orange : c.line }]}
                 accessibilityRole="button"
-                accessibilityLabel="How the bill is calculated"
+                accessibilityLabel="Bill overview details and utility selection"
                 accessibilityState={{ expanded: billInfoOpen }}
               >
                 <Ionicons name="wallet-outline" size={scale(14)} color={c.orange} />
@@ -446,17 +620,76 @@ export function ReportsRedesign() {
           <Text style={[styles.todayBadge, { color: mode === 'dark' ? '#FDBA74' : '#C17D17', backgroundColor: mode === 'dark' ? 'rgba(249,115,22,0.16)' : '#FFF1D8' }]}>LIVE</Text>
         </View>
         {billInfoOpen ? (
-          <View style={[styles.billExplanation, { backgroundColor: mode === 'dark' ? '#171F28' : '#FFF8EF', borderColor: mode === 'dark' ? '#3A332B' : '#F3D9BB' }]}>
-            <View style={styles.billExplanationIcon}>
-              <Ionicons name="calculator-outline" size={scale(15)} color={c.orange} />
+          <>
+            <View style={[styles.billExplanation, { backgroundColor: mode === 'dark' ? '#171F28' : '#FFF8EF', borderColor: mode === 'dark' ? '#3A332B' : '#F3D9BB' }]}>
+              <View style={styles.billExplanationIcon}>
+                <Ionicons name="calculator-outline" size={scale(15)} color={c.orange} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.billExplanationTitle, { color: c.text }]}>How your bill is calculated</Text>
+                <Text style={[styles.billExplanationCopy, { color: c.muted }]}>
+                  Estimated grid bill = grid consumption (kWh) × the selected utility provider&apos;s current residential rate. Estimated savings = piezo generation plus battery consumption, valued at that same rate.
+                </Text>
+              </View>
             </View>
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.billExplanationTitle, { color: c.text }]}>How your bill is calculated</Text>
-              <Text style={[styles.billExplanationCopy, { color: c.muted }]}>
-                Actual grid bill = grid consumption (kWh) × applicable tariff (₱/kWh). Bill saved = battery consumption × the same tariff. Baseline bill = actual grid bill + bill saved. The tariff comes from grid_rates at ingestion, with ₱12.50/kWh as the fallback.
-              </Text>
+            <View style={[styles.utilityPicker, { backgroundColor: c.surface, borderColor: c.line }]}>
+              <View style={styles.utilityPickerHeader}>
+                <Text style={[styles.utilityPickerLabel, { color: c.muted }]}>Selected utility provider</Text>
+                <Text style={[styles.utilityPickerRate, { color: c.accent }]}>
+                  {formatUtilityRate(analytics?.rate_per_kwh)}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => {
+                  setUtilityProviderSearch('');
+                  setUtilityProviderPickerOpen(true);
+                }}
+                disabled={
+                  sharedHubAccess !== false ||
+                  !utilityProvidersReady ||
+                  utilityProviders.length === 0 ||
+                  utilityProviderSaving
+                }
+                style={[
+                  styles.utilityPickerButton,
+                  { borderColor: c.line, opacity: sharedHubAccess === false ? 1 : 0.65 },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={`Selected utility ${analytics?.utility_provider_name ?? 'not available'}. Choose provider`}
+              >
+                {analytics ? (
+                  <UtilityProviderLogo
+                    code={analytics.utility_provider_code}
+                    logoUrl={analytics.utility_logo_url}
+                    size={34}
+                  />
+                ) : null}
+                <View style={styles.utilityPickerDetails}>
+                  <Text style={[styles.utilityPickerName, { color: c.text }]} numberOfLines={1}>
+                    {analytics?.utility_provider_name ?? 'Utility provider unavailable'}
+                  </Text>
+                  <Text style={[styles.cardSubtitle, { color: c.muted }]}>
+                    {analytics?.utility_provider_code ?? 'Select a provider'} · Residential rate
+                  </Text>
+                </View>
+                {utilityProviderSaving ? (
+                  <ActivityIndicator size="small" color={c.accent} />
+                ) : (
+                  <Ionicons name="chevron-down" size={scale(16)} color={c.muted} />
+                )}
+              </Pressable>
+              {sharedHubAccess === true ? (
+                <Text style={[styles.utilityPickerNote, { color: c.muted }]}>
+                  The hub owner manages this utility provider.
+                </Text>
+              ) : null}
+              {utilityProviderError ? (
+                <Text style={[styles.utilityPickerError, { color: c.danger }]}>
+                  {utilityProviderError}
+                </Text>
+              ) : null}
             </View>
-          </View>
+          </>
         ) : null}
         <View style={styles.kpiGrid}>
           <BillKpi
@@ -513,9 +746,116 @@ export function ReportsRedesign() {
         </View>
       </View>
 
+      <Modal
+        visible={utilityProviderPickerOpen}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setUtilityProviderPickerOpen(false)}
+      >
+        <View style={styles.utilityModalOverlay}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={() => setUtilityProviderPickerOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Close utility provider selector"
+          />
+          <View style={[styles.utilityModal, { backgroundColor: c.surface, borderColor: c.line }]}>
+            <View style={styles.utilityModalHeader}>
+              <Text style={[styles.utilityModalTitle, { color: c.text }]}>Select utility provider</Text>
+              <Pressable
+                onPress={() => setUtilityProviderPickerOpen(false)}
+                hitSlop={scale(8)}
+                accessibilityRole="button"
+                accessibilityLabel="Close utility provider selector"
+              >
+                <Ionicons name="close" size={scale(19)} color={c.muted} />
+              </Pressable>
+            </View>
+            <View style={[styles.utilitySearch, { backgroundColor: mode === 'dark' ? '#111923' : '#F8FAFC', borderColor: c.line }]}>
+              <Ionicons name="search-outline" size={scale(15)} color={c.muted} />
+              <TextInput
+                value={utilityProviderSearch}
+                onChangeText={setUtilityProviderSearch}
+                placeholder="Search code, name, or grid type"
+                placeholderTextColor={c.muted}
+                style={[styles.utilitySearchInput, { color: c.text }]}
+                autoCapitalize="none"
+                accessibilityLabel="Search utility providers"
+              />
+            </View>
+            <ScrollView
+              style={styles.utilityProviderList}
+              keyboardShouldPersistTaps="handled"
+              nestedScrollEnabled
+            >
+              {filteredUtilityProviders.length > 0 ? (
+                filteredUtilityProviders.map((provider) => {
+                  const selected =
+                    provider.code === analytics?.utility_provider_code;
+                  return (
+                    <Pressable
+                      key={provider.code}
+                      onPress={() => void selectUtilityProvider(provider)}
+                      disabled={utilityProviderSaving || sharedHubAccess !== false}
+                      style={[
+                        styles.utilityProviderOption,
+                        {
+                          backgroundColor: selected
+                            ? mode === 'dark' ? '#253341' : '#EDF4FA'
+                            : 'transparent',
+                          borderColor: c.line,
+                        },
+                      ]}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
+                      accessibilityLabel={`${provider.code}, ${provider.name}, ${formatUtilityRate(Number(provider.rate_per_kwh))}`}
+                    >
+                      <UtilityProviderLogo
+                        code={provider.code}
+                        logoUrl={provider.logo_url}
+                        size={34}
+                      />
+                      <View style={styles.utilityProviderOptionDetails}>
+                        <Text style={[styles.utilityProviderOptionCode, { color: c.text }]}>
+                          {provider.code}
+                        </Text>
+                        <Text
+                          style={[styles.utilityProviderOptionName, { color: c.muted }]}
+                          numberOfLines={1}
+                        >
+                          {provider.name}
+                        </Text>
+                        <Text style={[styles.utilityProviderOptionRate, { color: c.accent }]}>
+                          {formatUtilityRate(Number(provider.rate_per_kwh))}
+                        </Text>
+                      </View>
+                      {selected ? (
+                        <Ionicons name="checkmark-circle" size={scale(18)} color={c.accent} />
+                      ) : null}
+                    </Pressable>
+                  );
+                })
+              ) : (
+                <Text style={[styles.utilityProviderEmpty, { color: c.muted }]}>
+                  {utilityProviderError ?? 'No utility providers match your search.'}
+                </Text>
+              )}
+            </ScrollView>
+            {sharedHubAccess === true ? (
+              <Text style={[styles.utilityPickerNote, { color: c.muted }]}>
+                The hub owner manages this utility provider.
+              </Text>
+            ) : null}
+          </View>
+        </View>
+      </Modal>
+
       <Card mode={mode} style={styles.trendCard}>
         <Text style={[styles.cardTitle, { color: c.text }]}>Battery vs. Grid Consumption</Text>
-        <Text style={[styles.cardSubtitle, { color: c.muted }]}>Grouped by {range === 'year' ? 'month' : 'day'}</Text>
+        <Text style={[styles.cardSubtitle, { color: c.muted }]}>
+          {range === 'all' ? 'Total across all recorded data' : `Grouped by ${range === 'year' ? 'month' : 'day'}`}
+        </Text>
         <View style={[styles.chartFrame, { backgroundColor: mode === 'dark' ? '#111923' : '#F8FAFC', borderColor: mode === 'dark' ? '#263341' : '#E8EDF3' }]}>
           <View style={styles.trendChart}>
             <ConsumptionChart
@@ -547,6 +887,7 @@ export function ReportsRedesign() {
           />
         </View>
       </Card>
+      <ReportAIForecastSection />
     </ScreenShell>
   );
 }
@@ -711,10 +1052,13 @@ const styles = StyleSheet.create({
   simulationBadge: { borderRadius: scale(10), paddingHorizontal: scale(8), paddingVertical: scale(4) },
   simulationBadgeText: { fontSize: scale(8), fontFamily: fonts.bold, letterSpacing: 0.4 },
   sceneWrapper: { position: 'relative' },
+  weatherSkyLayer: { position: 'absolute', top: '12%', right: 0, bottom: 0, left: 0, overflow: 'hidden' },
   initialLoading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   sceneLoading: { width: '100%', aspectRatio: 1, alignItems: 'center', justifyContent: 'center', gap: scale(8), borderRadius: scale(14) },
   sceneLoadingText: { fontSize: scale(9), fontFamily: fonts.medium },
-  ddRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: scale(6), zIndex: 1 },
+  filterControlRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: scale(8), marginTop: scale(6), zIndex: 2 },
+  periodFilter: { flexDirection: 'row', alignItems: 'center', gap: scale(7) },
+  dateNavRow: { flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', marginTop: scale(4), zIndex: 1 },
   ddButton: { flexDirection: 'row', alignItems: 'center', gap: scale(5), borderWidth: 1, borderRadius: scale(8), paddingHorizontal: scale(8), paddingVertical: scale(4) },
   ddPrefix: { fontSize: scale(8), fontFamily: fonts.medium },
   ddText: { fontSize: scale(10), fontFamily: fonts.bold },
@@ -734,6 +1078,28 @@ const styles = StyleSheet.create({
   billExplanationIcon: { width: scale(27), height: scale(27), borderRadius: scale(14), alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(249,115,22,0.12)' },
   billExplanationTitle: { fontSize: scale(9.5), fontFamily: fonts.bold },
   billExplanationCopy: { fontSize: scale(8.5), lineHeight: scale(12), fontFamily: fonts.medium, marginTop: scale(3) },
+  utilityPicker: { borderWidth: 1, borderRadius: scale(13), padding: scale(10), marginTop: scale(9) },
+  utilityPickerHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: scale(8), marginBottom: scale(6) },
+  utilityPickerLabel: { fontSize: scale(8.5), fontFamily: fonts.semibold },
+  utilityPickerRate: { fontSize: scale(9), fontFamily: fonts.extrabold },
+  utilityPickerButton: { minHeight: scale(48), flexDirection: 'row', alignItems: 'center', gap: scale(8), borderWidth: 1, borderRadius: scale(10), paddingHorizontal: scale(8), paddingVertical: scale(6) },
+  utilityPickerDetails: { flex: 1 },
+  utilityPickerName: { fontSize: scale(9.5), fontFamily: fonts.bold },
+  utilityPickerNote: { fontSize: scale(8), fontFamily: fonts.medium, marginTop: scale(5) },
+  utilityPickerError: { fontSize: scale(8), fontFamily: fonts.medium, marginTop: scale(5) },
+  utilityModalOverlay: { flex: 1, justifyContent: 'center', alignItems: 'center', paddingHorizontal: scale(18), backgroundColor: 'rgba(0,0,0,0.55)' },
+  utilityModal: { width: '100%', maxHeight: '82%', borderWidth: 1, borderRadius: scale(16), padding: scale(12), overflow: 'hidden' },
+  utilityModalHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: scale(10) },
+  utilityModalTitle: { fontSize: scale(12), fontFamily: fonts.bold },
+  utilitySearch: { minHeight: scale(40), flexDirection: 'row', alignItems: 'center', gap: scale(7), borderWidth: 1, borderRadius: scale(10), paddingHorizontal: scale(9), marginBottom: scale(8) },
+  utilitySearchInput: { flex: 1, fontSize: scale(9), paddingVertical: scale(8) },
+  utilityProviderList: { maxHeight: scale(440) },
+  utilityProviderOption: { minHeight: scale(52), flexDirection: 'row', alignItems: 'center', gap: scale(8), borderBottomWidth: StyleSheet.hairlineWidth, paddingHorizontal: scale(5), paddingVertical: scale(7) },
+  utilityProviderOptionDetails: { flex: 1 },
+  utilityProviderOptionCode: { fontSize: scale(9), fontFamily: fonts.bold },
+  utilityProviderOptionName: { fontSize: scale(7.5), marginTop: scale(1) },
+  utilityProviderOptionRate: { fontSize: scale(8), fontFamily: fonts.semibold, marginTop: scale(2) },
+  utilityProviderEmpty: { textAlign: 'center', fontSize: scale(9), paddingVertical: scale(18) },
   kpiGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: scale(8), marginTop: scale(12) },
   kpiCard: { width: '48.3%', borderRadius: scale(14), padding: scale(11), borderWidth: 1, borderColor: 'rgba(148,163,184,0.18)', overflow: 'hidden' },
   kpiCardAccent: { borderColor: 'rgba(34,197,94,0.32)' },

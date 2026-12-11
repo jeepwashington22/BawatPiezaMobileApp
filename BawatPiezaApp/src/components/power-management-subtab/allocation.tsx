@@ -1,4 +1,5 @@
 import {
+  ActivityIndicator,
   Modal,
   Pressable,
   ScrollView,
@@ -76,6 +77,7 @@ import { AdvancedWeeklyScheduleScreen } from "../../features/system-allocation/a
 import {
   isAllocationSummary,
   getAdvancedWeeklyScheduleStatus,
+  getSystemAllocationAccess,
   requestSystemAllocation,
 } from "../../features/system-allocation/allocation-api";
 import type { AllocationSummary } from "../../features/system-allocation/types";
@@ -501,9 +503,23 @@ export function Allocation({
   const [loadingChannels, setLoadingChannels] = useState(true);
   const [allocationDestination, setAllocationDestination] = useState<
     "menu" | "system" | "schedule"
-  >(initialDestination);
+  >("menu");
+  const [allocationValidationModal, setAllocationValidationModal] = useState<{
+    title: string;
+    message: string;
+    checking?: boolean;
+  } | null>(
+    initialDestination === "menu"
+      ? null
+      : {
+          title: "Checking allocation status",
+          message:
+            "Verifying that the other allocation method is not active or scheduled.",
+          checking: true,
+        },
+  );
   const [allocationIntroVisible, setAllocationIntroVisible] =
-    useState(showAllocationIntro);
+    useState(showAllocationIntro && initialDestination === "menu");
   const [scheduleAllocationStatus, setScheduleAllocationStatus] = useState<
     "inactive" | "scheduled" | "active"
   >("inactive");
@@ -566,6 +582,168 @@ export function Allocation({
   const allocationConfirmationPendingRef = useRef(false);
   const startAllocationHandlerRef = useRef<(() => Promise<void>) | null>(null);
   const hardwareTestSettingsUpdatedAtRef = useRef("");
+  const allocationValidationInFlightRef = useRef(false);
+  const initialDestinationValidationStartedRef = useRef(false);
+
+  const validateAndOpenAllocation = useCallback(
+    async (destination: "system" | "schedule") => {
+      if (allocationValidationInFlightRef.current) return;
+      allocationValidationInFlightRef.current = true;
+      setAllocationValidationModal({
+        title: "Checking allocation status",
+        message:
+          "Verifying that the other allocation method is not active or scheduled.",
+        checking: true,
+      });
+
+      try {
+        const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+        if (!hubId) {
+          throw new Error("No paired hub was found on this device.");
+        }
+
+        const access = await getSystemAllocationAccess(hubId, destination);
+        if (!access.isOwner && access.status !== "approved") {
+          setAllocationValidationModal(null);
+          setAllocationDestination(destination);
+          return;
+        }
+
+        const [scheduleStatus, systemStatus] = await Promise.all([
+          getAdvancedWeeklyScheduleStatus(hubId),
+          loadSystemAllocationStatus(hubId),
+        ]);
+        const now = Date.now();
+        const scheduleHasPendingRun =
+          scheduleStatus.enabled ||
+          scheduleStatus.activeNow ||
+          scheduleStatus.stopping;
+        const systemHasPendingRun =
+          systemAllocationActive === true ||
+          systemStatus?.rooms.some(
+            (room) => Date.parse(room.endAt) > now,
+          ) === true;
+
+        if (destination === "system" && scheduleHasPendingRun) {
+          setAllocationValidationModal({
+            title: "Schedule Allocation is active or scheduled",
+            message:
+              "Stop or disable the active or scheduled Schedule Allocation before setting up System Allocation.",
+          });
+          return;
+        }
+
+        if (
+          destination === "schedule" &&
+          systemAllocationActive === null &&
+          systemStatus === null
+        ) {
+          setAllocationValidationModal({
+            title: "Allocation status unavailable",
+            message:
+              "System Allocation status could not be verified. Setup is blocked until its status can be confirmed.",
+          });
+          return;
+        }
+
+        if (destination === "schedule" && systemHasPendingRun) {
+          setAllocationValidationModal({
+            title: "System Allocation is active or scheduled",
+            message:
+              "Stop or wait for the active or scheduled System Allocation before setting up Schedule Allocation.",
+          });
+          return;
+        }
+
+        setAllocationValidationModal(null);
+        setAllocationDestination(destination);
+      } catch (error) {
+        setAllocationValidationModal({
+          title: "Allocation status unavailable",
+          message: `Could not verify the allocation status. Setup is blocked until both allocation methods can be checked. ${
+            error instanceof Error
+              ? error.message
+              : "Please try again."
+          }`,
+        });
+      } finally {
+        allocationValidationInFlightRef.current = false;
+      }
+    },
+    [systemAllocationActive],
+  );
+
+  useEffect(() => {
+    if (
+      initialDestination === "menu" ||
+      initialDestinationValidationStartedRef.current
+    ) {
+      return;
+    }
+    initialDestinationValidationStartedRef.current = true;
+    void validateAndOpenAllocation(initialDestination);
+  }, [initialDestination, validateAndOpenAllocation]);
+
+  useEffect(() => {
+    if (
+      initialDestination !== "menu" ||
+      allocationDestination !== "menu" ||
+      initialDestinationValidationStartedRef.current
+    ) {
+      return;
+    }
+    initialDestinationValidationStartedRef.current = true;
+    let cancelled = false;
+
+    const showActiveAllocationNotice = async () => {
+      try {
+        const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+        if (!hubId) return;
+
+        const [scheduleStatus, systemStatus] = await Promise.all([
+          getAdvancedWeeklyScheduleStatus(hubId),
+          loadSystemAllocationStatus(hubId),
+        ]);
+        if (cancelled) return;
+
+        const now = Date.now();
+        const systemActive =
+          systemAllocationActive === true ||
+          systemStatus?.rooms.some(
+            (room) =>
+              Date.parse(room.startAt) <= now && Date.parse(room.endAt) > now,
+          ) === true;
+        if (systemActive) {
+          setAllocationIntroVisible(false);
+          setAllocationValidationModal({
+            title: "System Allocation is active",
+            message:
+              "Stop the active System Allocation before starting or scheduling another allocation.",
+          });
+          return;
+        }
+
+        if (scheduleStatus.activeNow || scheduleStatus.stopping) {
+          setAllocationIntroVisible(false);
+          setAllocationValidationModal({
+            title: "Schedule Allocation is active",
+            message:
+              "Stop the active Schedule Allocation before setting up System Allocation.",
+          });
+        }
+      } catch (error) {
+        console.warn(
+          "[power-management] Could not check for an active allocation on entry.",
+          error,
+        );
+      }
+    };
+
+    void showActiveAllocationNotice();
+    return () => {
+      cancelled = true;
+    };
+  }, [allocationDestination, initialDestination, systemAllocationActive]);
 
   const cancelScheduledAllocation = useCallback(() => {
     allocationRunIdRef.current += 1;
@@ -2495,7 +2673,8 @@ export function Allocation({
             </Text>
           </View>
           <Pressable
-            onPress={() => setAllocationDestination("system")}
+            disabled={allocationValidationModal?.checking === true}
+            onPress={() => void validateAndOpenAllocation("system")}
             style={({ pressed }) => ({
               borderWidth: 1,
               borderColor: c.line,
@@ -2505,6 +2684,12 @@ export function Allocation({
               flexDirection: "row",
               alignItems: "center",
               gap: scale(12),
+              opacity:
+                allocationValidationModal?.checking === true
+                  ? 0.55
+                  : pressed
+                    ? 0.9
+                    : 1,
             })}
             accessibilityRole="button"
             accessibilityLabel="Open System Allocation"
@@ -2532,7 +2717,8 @@ export function Allocation({
             <Ionicons name="chevron-forward" size={scale(18)} color={c.muted} />
           </Pressable>
           <Pressable
-            onPress={() => setAllocationDestination("schedule")}
+            disabled={allocationValidationModal?.checking === true}
+            onPress={() => void validateAndOpenAllocation("schedule")}
             style={({ pressed }) => ({
               borderWidth: 1,
               borderColor: c.line,
@@ -2542,6 +2728,12 @@ export function Allocation({
               flexDirection: "row",
               alignItems: "center",
               gap: scale(12),
+              opacity:
+                allocationValidationModal?.checking === true
+                  ? 0.55
+                  : pressed
+                    ? 0.9
+                    : 1,
             })}
             accessibilityRole="button"
             accessibilityLabel="Open Schedule Allocation"
@@ -2755,6 +2947,66 @@ export function Allocation({
                   Continue to Allocation Options
                 </Text>
               </Pressable>
+            </View>
+          </View>
+        </Modal>
+        <Modal
+          visible={allocationValidationModal !== null}
+          transparent
+          animationType="fade"
+          statusBarTranslucent
+          onRequestClose={() => {
+            if (!allocationValidationModal?.checking) {
+              setAllocationValidationModal(null);
+            }
+          }}
+        >
+          <View style={batteryConfirmStyles.overlay} accessibilityViewIsModal>
+            <View
+              style={[
+                batteryConfirmStyles.card,
+                { backgroundColor: c.surface, borderColor: c.line },
+              ]}
+            >
+              <View style={batteryConfirmStyles.heading}>
+                <View
+                  style={[
+                    batteryConfirmStyles.icon,
+                    {
+                      backgroundColor:
+                        allocationValidationModal?.checking === true
+                          ? c.accentSoft
+                          : c.orange + "22",
+                    },
+                  ]}
+                >
+                  {allocationValidationModal?.checking === true ? (
+                    <ActivityIndicator color={c.accent} size="small" />
+                  ) : (
+                    <Ionicons
+                      name="alert-circle-outline"
+                      size={scale(22)}
+                      color={c.orange}
+                    />
+                  )}
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.noticeTitle, { color: c.text }]}>
+                    {allocationValidationModal?.title}
+                  </Text>
+                  <Text style={[styles.cardCopy, { color: c.muted }]}>
+                    {allocationValidationModal?.message}
+                  </Text>
+                </View>
+              </View>
+              {allocationValidationModal?.checking === true ? null : (
+                <View style={batteryConfirmStyles.actions}>
+                  <ActionButton
+                    label="Got it"
+                    onPress={() => setAllocationValidationModal(null)}
+                  />
+                </View>
+              )}
             </View>
           </View>
         </Modal>

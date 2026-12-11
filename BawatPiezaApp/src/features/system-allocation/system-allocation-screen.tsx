@@ -23,7 +23,7 @@ import { AppText as Text } from "../../components/app-text";
 import { ScreenShell } from "../../components/screen-shell";
 import { scale } from "../../components/glass-ui";
 import { AllocationRecoveryModal } from "../../components/power-management-subtab/shared";
-import { ZONES_STORAGE_KEY } from "../../components/zone-management-screen";
+import { ZONES_STORAGE_KEY } from "../../lib/zone-storage";
 import { useAuth } from "../../hooks/use-auth";
 import {
   fetchHardwareTestSettings,
@@ -386,9 +386,6 @@ export function SystemAllocationScreen({
   const [highWeightPercent, setHighWeightPercent] = useState(
     String(DEFAULT_HIGH_WEIGHT_PERCENT),
   );
-  const [inverterEfficiency, setInverterEfficiency] = useState(
-    String(DEFAULT_INVERTER_EFFICIENCY),
-  );
   const clientRef = useRef<Paho.Client | null>(null);
   const hubIdRef = useRef("");
   const showRequiresNewPlanModalRef = useRef(showRequiresNewPlanModal);
@@ -671,7 +668,7 @@ export function SystemAllocationScreen({
 
   const saveConfiguration = useCallback(async (
     updatedRooms: RoomSchedule[],
-    settings?: { highWeight: number; efficiency: number },
+    settings?: { highWeight: number },
   ): Promise<string | null> => {
     if (ownerAccess !== "owner" && ownerAccess !== "approved_shared") {
       throw new Error("Allocation access has not been approved by the device owner.");
@@ -711,7 +708,7 @@ export function SystemAllocationScreen({
                 : {}),
               high_priority_weight: settings.highWeight,
               low_priority_weight: 1 - settings.highWeight,
-              inverter_efficiency: settings.efficiency,
+                inverter_efficiency: DEFAULT_INVERTER_EFFICIENCY,
             },
           }
         : {}),
@@ -1163,9 +1160,6 @@ export function SystemAllocationScreen({
         const savedHighWeight = isRecord(rawSettings)
           ? readNumber(rawSettings.high_priority_weight)
           : null;
-        const savedEfficiency = isRecord(rawSettings)
-          ? readNumber(rawSettings.inverter_efficiency)
-          : null;
         if (!cancelled) {
           const initialTimeDrafts: Record<number, string> = {};
           configuredRooms.forEach((room) => {
@@ -1186,13 +1180,6 @@ export function SystemAllocationScreen({
           setSharedScheduleDraftDirty(false);
           if (savedHighWeight !== null && savedHighWeight >= 0 && savedHighWeight <= 1) {
             setHighWeightPercent(String(savedHighWeight * 100));
-          }
-          if (
-            savedEfficiency !== null &&
-            savedEfficiency > 0 &&
-            savedEfficiency <= 1
-          ) {
-            setInverterEfficiency(String(savedEfficiency));
           }
         }
 
@@ -1412,15 +1399,15 @@ export function SystemAllocationScreen({
       if (rooms.some((room) => room.watts === null || room.watts <= 0)) {
         throw new Error("Measure a positive wattage for every configured room first.");
       }
-      if (!highWeightPercent.trim() || !inverterEfficiency.trim()) {
-        throw new Error("Enter both a HIGH priority share and inverter efficiency.");
+      if (!highWeightPercent.trim()) {
+        throw new Error("Enter a HIGH priority share.");
       }
       if (allocationSocPercent <= SAFE_BATTERY_RESERVE_PERCENT) {
         setBatteryReserveModalVisible(true);
         return;
       }
       const highWeight = Number(highWeightPercent) / 100;
-      const efficiency = Number(inverterEfficiency);
+      const efficiency = DEFAULT_INVERTER_EFFICIENCY;
       const adminTestMode = hardwareTestSettings.enabled;
       const referenceDate = getApplicationDate(hardwareTestSettings, Date.now());
       const immediateStartDate = startAsSoonAsPossible
@@ -1526,7 +1513,6 @@ export function SystemAllocationScreen({
       if (!hubId) throw new Error("The paired hub is unavailable.");
       const cacheWarning = await saveConfiguration(allocationInputs, {
         highWeight,
-        efficiency,
       });
       const calculated = await requestSystemAllocation({
         hubId,
@@ -1677,23 +1663,14 @@ export function SystemAllocationScreen({
     shadowOffset: { width: 0, height: scale(4) },
     elevation: mode === "dark" ? 0 : 2,
   };
-  const efficiencyValue = Number(inverterEfficiency);
-  const hasValidEfficiency =
-    Number.isFinite(efficiencyValue) &&
-    efficiencyValue > 0 &&
-    efficiencyValue <= 1;
   const batteryTotalWh = 12.8 * 60;
-  const batteryUsableWh = hasValidEfficiency
-    ? batteryTotalWh * 0.8 * efficiencyValue
-    : null;
+  const batteryUsableWh = batteryTotalWh * 0.8;
   const batteryAvailableNowWh =
-    allocationSocPercent === null || !hasValidEfficiency
+    allocationSocPercent === null
       ? null
       : Math.min(
-          batteryUsableWh ?? 0,
-          batteryTotalWh *
-            Math.max(0, allocationSocPercent / 100 - 0.2) *
-            efficiencyValue,
+          batteryUsableWh,
+          batteryTotalWh * Math.max(0, allocationSocPercent / 100 - 0.2),
         );
   const hasMeasuredRoomWatts =
     rooms.length > 0 &&
@@ -1855,19 +1832,14 @@ export function SystemAllocationScreen({
     }
 
     const highWeight = Number(highWeightPercent) / 100;
-    const efficiency = Number(inverterEfficiency);
     if (
       !Number.isFinite(highWeight) ||
       highWeight < 0 ||
-      highWeight > 1 ||
-      !Number.isFinite(efficiency) ||
-      efficiency <= 0 ||
-      efficiency > 1
+      highWeight > 1
     ) {
-      setError("Enter valid allocation weights and inverter efficiency first.");
+      setError("Enter a valid HIGH priority share first.");
       return;
     }
-
     setStartingAllocation(true);
     setError("");
     try {
@@ -1902,7 +1874,6 @@ export function SystemAllocationScreen({
       });
       const cacheWarning = await saveConfiguration(allocationRooms, {
         highWeight,
-        efficiency,
       });
       if (cacheWarning) setError(cacheWarning);
       setScheduleModalVisible(false);
@@ -2167,8 +2138,7 @@ export function SystemAllocationScreen({
               Allocation settings
             </Text>
             <Text style={[styles.copy, { color: c.muted }]}>
-              Efficiency {inverterEfficiency || "—"} · HIGH share{" "}
-              {highWeightPercent || "—"}%
+              HIGH share {highWeightPercent || "—"}%
             </Text>
           </View>
           <Ionicons name="chevron-forward" size={18} color={c.muted} />
@@ -3299,30 +3269,9 @@ export function SystemAllocationScreen({
                   Allocation Settings
                 </Text>
                 <Text style={[styles.modalBody, { color: c.muted }]}>
-                  Adjust inverter efficiency and the share reserved for HIGH
-                  priority rooms.
+                  Set the share reserved for HIGH priority rooms.
                 </Text>
               </View>
-              <Text style={[styles.fieldLabel, { color: c.text }]}>
-                Inverter efficiency (0–1; use 1 for DC)
-              </Text>
-              <TextInput
-                value={inverterEfficiency}
-                onChangeText={(value) => {
-                  setInverterEfficiency(value);
-                  setSummary(null);
-                }}
-                keyboardType="decimal-pad"
-                style={[
-                  styles.input,
-                  {
-                    color: c.text,
-                    borderColor: c.line,
-                    backgroundColor: c.bg,
-                  },
-                ]}
-                accessibilityLabel="Inverter efficiency from zero to one"
-              />
               <Text style={[styles.fieldLabel, { color: c.text }]}>
                 HIGH priority share (%)
               </Text>
@@ -3429,12 +3378,10 @@ export function SystemAllocationScreen({
                 ]}
               >
                 <Text style={[styles.cardTitle, { color: c.text }]}>
-                  Usable energy at configured efficiency
+                  Usable energy above reserve
                 </Text>
                 <Text style={[styles.copy, { color: c.muted }]}>
-                  {batteryUsableWh === null
-                    ? "Enter a valid inverter efficiency from 0 to 1."
-                    : `${batteryUsableWh.toFixed(2)} Wh · 80% maximum DoD × ${(efficiencyValue * 100).toFixed(0)}% efficiency`}
+                  {`${batteryUsableWh.toFixed(2)} Wh · 80% maximum depth of discharge`}
                 </Text>
               </View>
               <View

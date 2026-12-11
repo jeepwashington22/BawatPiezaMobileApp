@@ -42,6 +42,7 @@ export function HeatmapTileScene(props: SceneProps) {
       maxVisibleTiles={props.maxVisibleTiles}
       viewMode={props.viewMode}
       activeThreshold={props.activeThreshold}
+      tilePlacements={props.tilePlacements}
     />
   );
 
