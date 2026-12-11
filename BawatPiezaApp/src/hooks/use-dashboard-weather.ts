@@ -85,6 +85,51 @@ function isCachedWeatherReport(value: unknown): value is CachedWeatherReport {
   );
 }
 
+export async function getCachedDashboardWeatherForPiezii() {
+  try {
+    const cachedValue = await AsyncStorage.getItem(WEATHER_CACHE_KEY);
+    if (!cachedValue) return null;
+
+    const parsed: unknown = JSON.parse(cachedValue);
+    if (!isCachedWeatherReport(parsed)) {
+      console.warn("[dashboard weather] Ignoring invalid cached forecast for Piezii");
+      return null;
+    }
+
+    const cacheAgeMs = Date.now() - parsed.cachedAtMs;
+    if (cacheAgeMs < 0 || cacheAgeMs >= WEATHER_CACHE_MAX_AGE_MS) return null;
+
+    const { report } = parsed;
+    return {
+      locationLabel: "your local area",
+      date: report.date,
+      updatedAt: new Date(parsed.cachedAtMs).toISOString(),
+      currentCondition: report.currentCondition,
+      forecastCondition: report.forecastCondition,
+      currentTemperatureC: report.currentTemperatureC,
+      minimumTemperatureC: report.minimumTemperatureC,
+      maximumTemperatureC: report.maximumTemperatureC,
+      precipitationProbability: report.precipitationProbability,
+      isRainy: report.isRainy,
+      rainRateMmH: report.rainRateMmH,
+      rainIntensity: report.rainIntensity,
+      rainStartingSoon: report.rainStartingSoon,
+      humidityPct: report.humidityPct,
+      feelsLikeC: report.feelsLikeC,
+      windSpeedKmh: report.windSpeedKmh,
+      windGustKmh: report.windGustKmh,
+      maximumWindKmh: report.maximumWindKmh,
+      windLevel: report.windLevel,
+      isThunderstorm: report.isThunderstorm,
+      sunriseTime: report.sunriseTime,
+      sunsetTime: report.sunsetTime,
+    };
+  } catch (error) {
+    console.warn("[dashboard weather] Could not read cached forecast for Piezii", error);
+    return null;
+  }
+}
+
 function formatCoordinates(latitude: number, longitude: number): string {
   const lat = `${Math.abs(latitude).toFixed(3)}° ${latitude >= 0 ? "N" : "S"}`;
   const lon = `${Math.abs(longitude).toFixed(3)}° ${longitude >= 0 ? "E" : "W"}`;
