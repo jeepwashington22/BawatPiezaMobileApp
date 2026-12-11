@@ -1,6 +1,5 @@
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useState } from "react";
-import { useRouter, type Href } from "expo-router";
 import { AppText as Text } from "../app-text";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
@@ -8,10 +7,9 @@ import { Card, Glass, scale } from "../glass-ui";
 import { fonts, type Mode, type ThemeColors } from "../../theme";
 import { usePowerOverride } from "../../hooks/use-power-override";
 import { styles } from "./styles";
-import { SectionLabel, ThresholdCard, ScheduleRow, ActionButton, ZoneCard } from "./shared";
+import { SectionLabel, ThresholdCard, ScheduleRow, ZoneCard } from "./shared";
 
 export function Configure({ c, mode }: { c: ThemeColors; mode: Mode }) {
-  const router = useRouter();
   const [autoSync, setAutoSync] = useState(true);
 
   return (
@@ -119,12 +117,6 @@ export function Configure({ c, mode }: { c: ThemeColors; mode: Mode }) {
           </View>
         </View>
 
-        <ActionButton
-          label="Check a Zone's Runtime Need Against This Window →"
-          onPress={() =>
-            router.push("/pages/zones/1/runtime-calculator" as Href)
-          }
-        />
       </Card>
     </>
   );
