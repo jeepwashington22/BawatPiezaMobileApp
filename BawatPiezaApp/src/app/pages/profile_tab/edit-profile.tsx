@@ -9,6 +9,7 @@ import { ScreenShell } from '../../../components/screen-shell';
 import { TileLoader } from '../../../components/tile-loader';
 import { ContentCard } from '../../../components/content-card';
 import { supabase } from '../../../lib/supabase';
+import { uploadAvatarImage } from '../../../lib/avatar-upload';
 import {
   describeAuthError,
   PASSWORD_MIN_LENGTH,
@@ -198,19 +199,7 @@ export default function EditProfileScreen() {
     setUploading(true);
     try {
       const asset = result.assets[0];
-      const ext = asset.uri.split('.').pop() ?? 'jpg';
-      const path = `${userId}/avatar.${ext}`;
-      const res = await fetch(asset.uri);
-      const blob = await res.blob();
-
-      // Upload to the Supabase Storage "avatars" bucket (public).
-      const { error: upErr } = await supabase.storage
-        .from('avatars')
-        .upload(path, blob, { contentType: asset.mimeType ?? 'image/jpeg', upsert: true });
-      if (upErr) throw upErr;
-
-      const { data: pub } = supabase.storage.from('avatars').getPublicUrl(path);
-      const url = `${pub.publicUrl}?t=${Date.now()}`; // bust cache
+      const url = await uploadAvatarImage(userId, asset);
       const { error: profileAvatarError } = await supabase
         .from('user_accounts')
         .update({ avatar_url: url })
