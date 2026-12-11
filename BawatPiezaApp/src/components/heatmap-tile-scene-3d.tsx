@@ -4,6 +4,11 @@ import Svg, { Circle, G, Line, Polygon, Text as SvgText } from "react-native-svg
 import { Ionicons } from "@expo/vector-icons";
 import { AppText as Text } from "./app-text";
 import { getHeatmapTileColor, HeatmapTileGrid } from "./heatmap-tile-grid";
+import {
+  MAX_TILE_PLACEMENTS,
+  normalizeTilePlacements,
+  type TilePlacement,
+} from "../lib/device-setup";
 import { scale } from "./glass-ui";
 
 /**
@@ -57,6 +62,7 @@ export type HeatmapTileSceneProps = {
   maxVisibleTiles?: number;
   viewMode?: "view" | "diagnostic";
   activeThreshold?: number;
+  tilePlacements?: TilePlacement[];
   dark?: boolean;
 };
 
@@ -111,18 +117,24 @@ const toHexColor = (c: string) => {
   return `#${hx(r)}${hx(g)}${hx(b)}`;
 };
 
-/** two triangles per square box; `rows` decides the field's proportions */
-function cellRC(k: number, rows: number) {
-  const box = Math.floor(k / 2);
-  return { col: Math.floor(box / rows), row: box % rows, half: k % 2 };
-}
-function fieldLayout(n: number) {
-  const boxes = Math.max(1, Math.ceil(n / 2));
-  const rows = boxes > 1 ? Math.max(2, Math.round(Math.sqrt(boxes / 1.3))) : 1;
-  const cols = Math.ceil(boxes / rows);
+function fieldLayout(placements: TilePlacement[]) {
+  const minCol = placements.length
+    ? Math.min(...placements.map((placement) => placement.col))
+    : 0;
+  const maxCol = placements.length
+    ? Math.max(...placements.map((placement) => placement.col))
+    : 0;
+  const minRow = placements.length
+    ? Math.min(...placements.map((placement) => placement.row))
+    : 0;
+  const maxRow = placements.length
+    ? Math.max(...placements.map((placement) => placement.row))
+    : 0;
+  const cols = maxCol - minCol + 1;
+  const rows = maxRow - minRow + 1;
   const X = cols + MARGIN * 2;
   const Z = rows + MARGIN * 2;
-  return { rows, cols, X, Z, R: Math.hypot(X, Z) / 2 };
+  return { minCol, minRow, X, Z, R: Math.hypot(X, Z) / 2 };
 }
 
 /* ------------------------------------------------------------------ */
@@ -450,15 +462,28 @@ function HeatmapTileSceneInner({
   maxVisibleTiles,
   viewMode = "view",
   activeThreshold = 0.75,
+  tilePlacements,
   dark = false,
 }: HeatmapTileSceneProps) {
   const list = useMemo(
-    () => tiles.slice(0, Math.min(maxVisibleTiles ?? tiles.length, MAX_TILES)),
+    () =>
+      tiles.slice(
+        0,
+        Math.min(
+          maxVisibleTiles ?? tiles.length,
+          MAX_TILES,
+          MAX_TILE_PLACEMENTS,
+        ),
+      ),
     [tiles, maxVisibleTiles],
   );
   const n = list.length;
-  const layout = useMemo(() => fieldLayout(n), [n]);
-  const { rows, X, Z, R } = layout;
+  const placements = useMemo(
+    () => normalizeTilePlacements(tilePlacements, n),
+    [tilePlacements, n],
+  );
+  const layout = useMemo(() => fieldLayout(placements), [placements]);
+  const { minCol, minRow, X, Z, R } = layout;
 
   const [selected, setSelected] = useState<number | null>(null);
   const [inside, setInside] = useState(false);
@@ -677,11 +702,15 @@ function HeatmapTileSceneInner({
     const slabNodes = drawSolids("slab", [slab], [-X / 2, 0, -Z / 2], 0, cam, heat, "none");
 
     const drawn = list.map((t, k) => {
-      const { col, row, half } = cellRC(k, rows);
+      const { col, row, half } = placements[k];
       const sel = selIdx === k;
       const glow = diagnostic && t.traffic >= activeThreshold;
       const model = buildTile(half, detail);
-      const origin: V3 = [MARGIN + col - X / 2, SLAB_H + (sel ? LIFT : 0), MARGIN + row - Z / 2];
+      const origin: V3 = [
+        MARGIN + col - minCol - X / 2,
+        SLAB_H + (sel ? LIFT : 0),
+        MARGIN + row - minRow - Z / 2,
+      ];
       const tileHeat =
         t.healthStatus === "offline"
           ? "#EF4444"
@@ -742,12 +771,12 @@ function HeatmapTileSceneInner({
     nodes = [...slabNodes, ...drawn.map((d) => d.node)];
 
     if (selIdx !== null && selTile) {
-      const { col, row, half } = cellRC(selIdx, rows);
+      const { col, row, half } = placements[selIdx];
       const cc = buildTile(half, 0).centroid;
       const p = proj(cam, [
-        MARGIN + col + cc[0] - X / 2,
+        MARGIN + col - minCol + cc[0] - X / 2,
         SLAB_H + LIFT + TILE_H + 0.3,
-        MARGIN + row + cc[1] - Z / 2,
+        MARGIN + row - minRow + cc[1] - Z / 2,
       ]);
       labelNodes = [
         <G key="sel-label" pointerEvents="none">
@@ -950,6 +979,7 @@ class SceneErrorBoundary extends React.Component<
           maxVisibleTiles={p.maxVisibleTiles}
           viewMode={p.viewMode}
           activeThreshold={p.activeThreshold}
+          tilePlacements={p.tilePlacements}
         />
       </View>
     );
