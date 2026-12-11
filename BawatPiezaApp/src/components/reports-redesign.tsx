@@ -17,8 +17,13 @@ import { WeatherWidget } from './home-dashboard/stats-and-battery';
 import {
   DASHBOARD_SCENE_CONFIGURATION_CHANGED_EVENT,
   loadConfiguredDashboardZones,
+  loadDashboardTileLayout,
   loadInstalledDashboardTileCount,
 } from './home-dashboard/dashboard-scene-config';
+import type {
+  TileGridDimensions,
+  TilePlacement,
+} from '../lib/device-setup';
 import type { DashboardZone } from './home-dashboard/dashboard-actions';
 import { useDashboardWeather } from '../hooks/use-dashboard-weather';
 import { getMoonPhaseFraction, getSolarClockState, type SkyKind } from '../lib/weather';
@@ -93,6 +98,9 @@ export function ReportsRedesign() {
   const [energyUnit, setEnergyUnit] = useState<'Wh' | 'kWh'>('Wh');
   const [zones, setZones] = useState<DashboardZone[]>([]);
   const [installedTileCount, setInstalledTileCount] = useState(0);
+  const [tilePlacements, setTilePlacements] = useState<TilePlacement[]>([]);
+  const [tileGridDimensions, setTileGridDimensions] =
+    useState<TileGridDimensions>({ columns: 1, rows: 1 });
   const [sceneConfigReady, setSceneConfigReady] = useState(false);
   const [weatherClockMs, setWeatherClockMs] = useState(() => Date.now());
   const [skyPreview, setSkyPreview] = useState<SkyKind | null>(null);
@@ -123,9 +131,12 @@ export function ReportsRedesign() {
           loadConfiguredDashboardZones(hubId),
           loadInstalledDashboardTileCount(hubId),
         ]);
+        const tileLayout = await loadDashboardTileLayout(hubId, tileCount);
         if (!cancelled && requestId === latestRequestId) {
           setZones(configuredZones);
           setInstalledTileCount(tileCount);
+          setTilePlacements(tileLayout.tilePlacements);
+          setTileGridDimensions(tileLayout.tileGridDimensions);
         }
       } catch (error) {
         if (!cancelled && requestId === latestRequestId) {
@@ -497,6 +508,31 @@ export function ReportsRedesign() {
             </View>
           </View>
           <View style={styles.sceneWrapper}>
+            <View pointerEvents="none" style={styles.weatherSkyLayer}>
+              <WeatherSky
+                sky={activeSky}
+                dark={mode === 'dark'}
+                isDay={solarClock?.isDay ?? liveWeatherReport?.isDay ?? true}
+                dayProgress={solarClock?.dayProgress ?? 0.85}
+                nightProgress={solarClock?.nightProgress ?? 0.15}
+                moonPhase={getMoonPhaseFraction(weatherClockMs)}
+                cloudCoverPct={liveWeatherReport?.cloudCoverPct ?? 0}
+                windSpeedKmh={
+                  skyPreview === 'breezy'
+                    ? Math.max(liveWeatherReport?.windSpeedKmh ?? 0, 28)
+                    : (liveWeatherReport?.windSpeedKmh ?? 0)
+                }
+                rainChancePct={
+                  skyPreview === 'rainy'
+                    ? Math.max(liveWeatherReport?.precipitationProbability ?? 0, 70)
+                    : (liveWeatherReport?.precipitationProbability ?? 60)
+                }
+                stormy={
+                  activeSky === 'rainy' && (liveWeatherReport?.isThunderstorm ?? false)
+                }
+                holiday={activeHoliday}
+              />
+            </View>
             {sceneConfigReady ? (
               <View pointerEvents="none">
                 <TileHeatScene
@@ -505,6 +541,8 @@ export function ReportsRedesign() {
                   deviceStatus="Connecting..."
                   visualizationOnly
                   installedTileCount={installedTileCount}
+                  tilePlacements={tilePlacements}
+                  tileGridDimensions={tileGridDimensions}
                   footsteps={0}
                   batteryPct={null}
                   activeTile={null}
@@ -545,29 +583,6 @@ export function ReportsRedesign() {
                 <Text style={[styles.sceneLoadingText, { color: c.muted }]}>Loading room layout…</Text>
               </View>
             )}
-            <WeatherSky
-              sky={activeSky}
-              dark={mode === 'dark'}
-              isDay={solarClock?.isDay ?? liveWeatherReport?.isDay ?? true}
-              dayProgress={solarClock?.dayProgress ?? 0.85}
-              nightProgress={solarClock?.nightProgress ?? 0.15}
-              moonPhase={getMoonPhaseFraction(weatherClockMs)}
-              cloudCoverPct={liveWeatherReport?.cloudCoverPct ?? 0}
-              windSpeedKmh={
-                skyPreview === 'breezy'
-                  ? Math.max(liveWeatherReport?.windSpeedKmh ?? 0, 28)
-                  : (liveWeatherReport?.windSpeedKmh ?? 0)
-              }
-              rainChancePct={
-                skyPreview === 'rainy'
-                  ? Math.max(liveWeatherReport?.precipitationProbability ?? 0, 70)
-                  : (liveWeatherReport?.precipitationProbability ?? 60)
-              }
-              stormy={
-                activeSky === 'rainy' && (liveWeatherReport?.isThunderstorm ?? false)
-              }
-              holiday={activeHoliday}
-            />
             <WeatherWidget
               weather={weather}
               c={c}
@@ -1037,6 +1052,7 @@ const styles = StyleSheet.create({
   simulationBadge: { borderRadius: scale(10), paddingHorizontal: scale(8), paddingVertical: scale(4) },
   simulationBadgeText: { fontSize: scale(8), fontFamily: fonts.bold, letterSpacing: 0.4 },
   sceneWrapper: { position: 'relative' },
+  weatherSkyLayer: { position: 'absolute', top: '12%', right: 0, bottom: 0, left: 0, overflow: 'hidden' },
   initialLoading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   sceneLoading: { width: '100%', aspectRatio: 1, alignItems: 'center', justifyContent: 'center', gap: scale(8), borderRadius: scale(14) },
   sceneLoadingText: { fontSize: scale(9), fontFamily: fonts.medium },
