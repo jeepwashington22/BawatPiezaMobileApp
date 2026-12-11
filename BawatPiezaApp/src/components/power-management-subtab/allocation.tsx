@@ -77,6 +77,7 @@ import { AdvancedWeeklyScheduleScreen } from "../../features/system-allocation/a
 import {
   isAllocationSummary,
   getAdvancedWeeklyScheduleStatus,
+  getSystemAllocationAccess,
   requestSystemAllocation,
 } from "../../features/system-allocation/allocation-api";
 import type { AllocationSummary } from "../../features/system-allocation/types";
@@ -599,6 +600,13 @@ export function Allocation({
         const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
         if (!hubId) {
           throw new Error("No paired hub was found on this device.");
+        }
+
+        const access = await getSystemAllocationAccess(hubId, destination);
+        if (!access.isOwner && access.status !== "approved") {
+          setAllocationValidationModal(null);
+          setAllocationDestination(destination);
+          return;
         }
 
         const [scheduleStatus, systemStatus] = await Promise.all([
