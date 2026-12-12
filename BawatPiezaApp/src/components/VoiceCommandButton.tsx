@@ -116,6 +116,10 @@ const CONTEXTUAL_STRINGS = [
   "open the two",
   "open all rooms",
   "open all room bulbs",
+  "turn on all rooms",
+  "turn on both rooms",
+  "turn on both room bulbs",
+  "buksan ang parehong kuwarto",
   "turn on room",
   "turn on bulb",
   "buksan ang ilaw",
@@ -128,6 +132,7 @@ const CONTEXTUAL_STRINGS = [
 
 type Props = {
   c: ThemeColors;
+  ensureHubAccess: () => Promise<void>;
   onSelectPowerMode: (mode: VoicePowerMode) => void | Promise<void>;
   onSelectAvailablePower: (
     excludedSources: readonly VoicePowerSource[],
@@ -263,6 +268,7 @@ function contextualStringsForRooms(rooms: readonly VoiceRoomTarget[]): string[] 
 
 export function VoiceCommandButton({
   c,
+  ensureHubAccess,
   onSelectPowerMode,
   onSelectAvailablePower,
   rooms,
@@ -687,6 +693,7 @@ export function VoiceCommandButton({
           spokenReply = await processIntent(intent);
         } else {
           if (recognitionActiveRef.current) await stopSpeechRecognition();
+          await ensureHubAccess();
           const hubId = await AsyncStorage.getItem(HUB_STORAGE_KEY);
           if (!hubId) throw new Error("Connect a hub before asking Piezii for account or device information.");
           const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
@@ -768,7 +775,7 @@ export function VoiceCommandButton({
         await speakReply(message);
       }
     },
-    [processIntent, rooms, speakReply, stopSpeechRecognition],
+    [ensureHubAccess, processIntent, rooms, speakReply, stopSpeechRecognition],
   );
 
   const stopListening = useCallback(async () => {
@@ -1057,7 +1064,7 @@ export function VoiceCommandButton({
                     : "Hold the microphone to speak"}
               </Text>
               <Text style={[localStyles.capabilityHint, { color: c.muted }]}>
-                Power modes · rooms by name or number · all rooms · pages and tabs
+                Power modes · rooms by name or number · both/all rooms · pages and tabs
               </Text>
               <Text style={[localStyles.capabilityHint, { color: c.muted }]}>
                 Grid, Baterya, mga kuwarto, at mga page o tab

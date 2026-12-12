@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
@@ -93,6 +93,8 @@ export default function ActivityScreen() {
   const [auditEvents, setAuditEvents] = useState<Activity[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const auditRefreshRef = useRef<(() => Promise<void>) | null>(null);
+  const historyRefreshRef = useRef<(() => Promise<void>) | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -123,11 +125,23 @@ export default function ActivityScreen() {
         if (!cancelled) setLoading(false);
       }
     };
+    auditRefreshRef.current = loadAudit;
     void loadAudit();
     return () => {
       cancelled = true;
+      if (auditRefreshRef.current === loadAudit) {
+        auditRefreshRef.current = null;
+      }
     };
   }, [session?.access_token]);
+
+  const refreshPage = async () => {
+    if (tab === 'history') {
+      await historyRefreshRef.current?.();
+    } else {
+      await auditRefreshRef.current?.();
+    }
+  };
 
   const dateFilterError = useMemo(() => {
     if (!isValidDateFilter(dateFrom) || !isValidDateFilter(dateTo)) {
@@ -157,7 +171,7 @@ export default function ActivityScreen() {
   }, [auditEvents, dateFilterError, dateFrom, dateTo, query]);
 
   return (
-    <ScreenShell title="Audit Trail" showBack>
+    <ScreenShell title="Audit Trail" showBack onRefresh={refreshPage}>
       <View style={styles.tabs}>
         <Pressable onPress={() => setTab('history')} style={[styles.tab, tab === 'history' && styles.tabActive]}>
           <Text style={[styles.tabText, tab === 'history' && styles.tabTextActive]}>History Log</Text>
@@ -167,7 +181,7 @@ export default function ActivityScreen() {
         </Pressable>
       </View>
 
-      {tab === 'history' ? <HistoryLog styles={styles} /> : (
+      {tab === 'history' ? <HistoryLog styles={styles} refreshRef={historyRefreshRef} /> : (
         <>
           <Text style={styles.intro}>Power-mode commands requested by you and other users with access. Automatic ATS changes are not attributed to a user.</Text>
           <View style={styles.searchBox}>
@@ -247,7 +261,13 @@ export default function ActivityScreen() {
   );
 }
 
-function HistoryLog({ styles }: { styles: ReturnType<typeof makeStyles> }) {
+function HistoryLog({
+  styles,
+  refreshRef,
+}: {
+  styles: ReturnType<typeof makeStyles>;
+  refreshRef: MutableRefObject<(() => Promise<void>) | null>;
+}) {
   const { session } = useAuth();
   const [range, setRange] = useState<HistoryRange>('month');
   const [selectedDate, setSelectedDate] = useState(() => dateKey(new Date()));
@@ -378,11 +398,15 @@ function HistoryLog({ styles }: { styles: ReturnType<typeof makeStyles> }) {
       }
     };
 
+    refreshRef.current = loadHistory;
     void loadHistory();
     return () => {
       cancelled = true;
+      if (refreshRef.current === loadHistory) {
+        refreshRef.current = null;
+      }
     };
-  }, [range, selectedDate, session?.access_token]);
+  }, [range, selectedDate, session?.access_token, refreshRef]);
 
   const historyRows = useMemo((): EnergyHistoryRow[] => {
     if (!history) return [];

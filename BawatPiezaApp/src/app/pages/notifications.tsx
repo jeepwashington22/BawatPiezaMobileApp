@@ -557,7 +557,7 @@ export default function NotificationsScreen() {
   }
 
   return (
-    <ScreenShell title="Notifications" showBack>
+    <ScreenShell title="Notifications" showBack onRefresh={load}>
       {loading ? (
         <View style={styles.loaderWrap}>
           <TileLoader label="Loading notifications" size="md" />

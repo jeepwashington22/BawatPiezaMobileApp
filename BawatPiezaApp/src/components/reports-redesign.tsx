@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, DeviceEventEmitter, Modal, Pressable, ScrollView, StyleSheet, TextInput, useWindowDimensions, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppText as Text } from './app-text';
@@ -113,6 +113,7 @@ export function ReportsRedesign() {
   const [utilityProviderSearch, setUtilityProviderSearch] = useState('');
   const [utilityProviderSaving, setUtilityProviderSaving] = useState(false);
   const [sharedHubAccess, setSharedHubAccess] = useState<boolean | null>(null);
+  const analyticsRefreshRef = useRef<(() => Promise<void>) | null>(null);
   const weather = useDashboardWeather();
 
   useEffect(() => {
@@ -260,6 +261,7 @@ export function ReportsRedesign() {
       }
     };
 
+    analyticsRefreshRef.current = loadAnalytics;
     void loadAnalytics();
     const refreshInterval = setInterval(() => void loadAnalytics(), 5_000);
     const providerSubscription = DeviceEventEmitter.addListener(
@@ -270,8 +272,15 @@ export function ReportsRedesign() {
       cancelled = true;
       clearInterval(refreshInterval);
       providerSubscription.remove();
+      if (analyticsRefreshRef.current === loadAnalytics) {
+        analyticsRefreshRef.current = null;
+      }
     };
   }, [range, selectedDate, selectedMonth, selectedYear]);
+
+  const refreshAnalytics = useCallback(async () => {
+    await analyticsRefreshRef.current?.();
+  }, []);
 
   const filteredUtilityProviders = useMemo(() => {
     const query = utilityProviderSearch.trim().toLocaleLowerCase();
@@ -397,7 +406,7 @@ export function ReportsRedesign() {
   }
 
   return (
-    <ScreenShell showNoDeviceNotice>
+    <ScreenShell showNoDeviceNotice onRefresh={refreshAnalytics}>
       {/* ============ PERIOD FILTERS + 3D ENERGY SIMULATION ============ */}
       <View style={styles.hero}>
         <TopBar gutter={0} title="Reports" glass />

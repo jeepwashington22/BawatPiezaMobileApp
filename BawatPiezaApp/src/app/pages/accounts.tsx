@@ -581,7 +581,7 @@ export default function AccountsScreen() {
   }
 
   return (
-    <ScreenShell title="Shared Users" showBack>
+    <ScreenShell title="Shared Users" showBack onRefresh={() => load(true)}>
       {/* Search sits at the very top. Results float over the content below. */}
       {!error && (
         <View style={styles.searchWrap}>

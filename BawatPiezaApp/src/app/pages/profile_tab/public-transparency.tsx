@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, Share, StyleSheet, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -31,6 +31,7 @@ export default function PublicTransparencyScreen() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [linkAction, setLinkAction] = useState<LinkAction>(null);
+  const refreshResolverRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -108,7 +109,11 @@ export default function PublicTransparencyScreen() {
           setLoadError(error instanceof Error ? error.message : String(error));
         }
       } finally {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          refreshResolverRef.current?.();
+          refreshResolverRef.current = null;
+        }
       }
     })();
 
@@ -116,6 +121,14 @@ export default function PublicTransparencyScreen() {
       active = false;
     };
   }, [loadAttempt]);
+
+  const refreshPage = () =>
+    new Promise<void>((resolve) => {
+      setLoading(true);
+      setLoadError(null);
+      refreshResolverRef.current = resolve;
+      setLoadAttempt((attempt) => attempt + 1);
+    });
 
   const shareLink = async (url: string) => {
     try {
@@ -221,7 +234,7 @@ export default function PublicTransparencyScreen() {
   }
 
   return (
-    <ScreenShell title="Public Transparency" showBack>
+    <ScreenShell title="Public Transparency" showBack onRefresh={refreshPage}>
       {loadError ? (
         <ContentCard eyebrow="Link management" title="Unable to load public link">
           <Text style={{ color: c.danger }}>{loadError}</Text>

@@ -1,5 +1,13 @@
-import type { ReactNode } from 'react';
-import { ScrollView, StyleSheet, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  View,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { BottomNav } from './bottom-nav';
@@ -28,6 +36,7 @@ export type ScreenShellProps = {
   showBack?: boolean;
   header?: ReactNode;
   showNoDeviceNotice?: boolean;
+  onRefresh?: () => void | Promise<void>;
 };
 
 export function ScreenShell({
@@ -40,10 +49,39 @@ export function ScreenShell({
   showBack = false,
   header,
   showNoDeviceNotice = false,
+  onRefresh,
 }: ScreenShellProps) {
   const { colors: c } = useTheme();
   const { scrollContainerRef, setScrollOffsetY } = useAppTour();
   const hasDevice = useDeviceConnection();
+  const [refreshing, setRefreshing] = useState(false);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const refreshingRef = useRef(false);
+
+  useEffect(() => {
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const showSubscription = Keyboard.addListener(showEvent, () => setKeyboardVisible(true));
+    const hideSubscription = Keyboard.addListener(hideEvent, () => setKeyboardVisible(false));
+    return () => {
+      showSubscription.remove();
+      hideSubscription.remove();
+    };
+  }, []);
+
+  const handleRefresh = useCallback(async () => {
+    if (!onRefresh || refreshingRef.current) return;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    try {
+      await onRefresh();
+    } catch (error) {
+      console.error('[screen-shell] page refresh failed', error);
+    } finally {
+      refreshingRef.current = false;
+      setRefreshing(false);
+    }
+  }, [onRefresh]);
   const showEmptyState = showNoDeviceNotice && hasDevice === false;
   const checkingDeviceAccess = showNoDeviceNotice && hasDevice === null;
   const pageHeader =
@@ -64,8 +102,23 @@ export function ScreenShell({
       }}
       onScroll={tourScroll ? (event) => setScrollOffsetY(event.nativeEvent.contentOffset.y) : undefined}
       scrollEventThrottle={16}
-      contentContainerStyle={[styles.scrollContent, { paddingBottom: 150 }]}
+      contentContainerStyle={[
+        styles.scrollContent,
+        { paddingBottom: keyboardVisible ? 24 : 150 },
+      ]}
+      keyboardShouldPersistTaps="handled"
+      keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
       showsVerticalScrollIndicator={false}
+      refreshControl={
+        onRefresh ? (
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={() => void handleRefresh()}
+            tintColor={c.accent}
+            colors={[c.accent]}
+          />
+        ) : undefined
+      }
     >
       {children}
     </ScrollView>
@@ -74,7 +127,7 @@ export function ScreenShell({
       style={[
         styles.flexContent,
         {
-          paddingBottom: contentPaddingBottom,
+          paddingBottom: keyboardVisible ? 24 : contentPaddingBottom,
           paddingHorizontal: contentPaddingHorizontal,
         },
       ]}
@@ -86,14 +139,22 @@ export function ScreenShell({
   return (
     <SafeAreaView style={[styles.safeArea, { backgroundColor: c.bg }]}>
       {header ?? (pageHeader ? <View style={styles.fixedHeader}>{pageHeader}</View> : null)}
-      {content}
-      <BottomNav hasDevice={hasDevice} />
+      <KeyboardAvoidingView
+        style={styles.contentArea}
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      >
+        {content}
+      </KeyboardAvoidingView>
+      {!keyboardVisible && <BottomNav hasDevice={hasDevice} />}
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
   safeArea: {
+    flex: 1,
+  },
+  contentArea: {
     flex: 1,
   },
   fixedHeader: {

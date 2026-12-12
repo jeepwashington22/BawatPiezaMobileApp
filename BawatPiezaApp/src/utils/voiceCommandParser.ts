@@ -368,8 +368,34 @@ function parseAllRoomsIntent(
     "lahat ng mga ilaw",
     "lahat ng bombilya",
     "lahat ng mga bombilya",
+    "all rooms on",
+    "all room on",
   ];
-  if (!matchesAnyPhrase(normalized, allRoomAliases)) return null;
+  const bothRoomAliases = [
+    "both rooms",
+    "both the rooms",
+    "both room",
+    "both room bulbs",
+    "both bulbs",
+    "both lights",
+    "both the lights",
+    "the two rooms",
+    "the two room bulbs",
+    "two rooms",
+    "two room bulbs",
+    "two bulbs",
+    "parehong kuwarto",
+    "parehong kwarto",
+    "parehong room",
+    "parehong ilaw",
+    "dalawang kuwarto",
+    "dalawang kwarto",
+    "dalawang ilaw",
+    "dalawang room",
+  ];
+  const targetsAllRooms = matchesAnyPhrase(normalized, allRoomAliases);
+  const targetsBothRooms = matchesAnyPhrase(normalized, bothRoomAliases);
+  if (!targetsAllRooms && !targetsBothRooms) return null;
 
   const roomIds = [...new Set(rooms.map((room) => room.id))];
   if (roomIds.length === 0) {
@@ -379,12 +405,23 @@ function parseAllRoomsIntent(
         "No configured rooms are available to turn on. / Walang naka-configure na kuwartong bubuksan.",
     };
   }
+  if (targetsBothRooms && !targetsAllRooms && roomIds.length !== 2) {
+    return {
+      type: "room-ambiguous",
+      feedback:
+        roomIds.length > 2
+          ? "There are more than two configured rooms. Say 'all rooms' or name the rooms you want. / Mahigit dalawang kuwarto ang naka-configure. Sabihin ang 'all rooms' o pangalanan ang mga kuwarto."
+          : "Both rooms requires exactly two configured rooms. / Kailangan ng eksaktong dalawang naka-configure na kuwarto.",
+    };
+  }
 
   return {
     type: "room-group",
     roomIds,
     action: "turn_on",
-    feedback: `Turning on all ${roomIds.length} configured rooms... / Bubuksan ang lahat ng ${roomIds.length} naka-configure na kuwarto...`,
+    feedback: targetsAllRooms
+      ? `Turning on all ${roomIds.length} configured rooms... / Bubuksan ang lahat ng ${roomIds.length} naka-configure na kuwarto...`
+      : "Turning on both configured rooms... / Bubuksan ang parehong naka-configure na kuwarto...",
   };
 }
 
@@ -956,11 +993,11 @@ export function parseVoiceIntent(
     };
   }
 
-  const roomCountAmbiguity = parseRoomCountAmbiguity(normalized);
-  if (roomCountAmbiguity) return roomCountAmbiguity;
-
   const roomGroupIntent = parseAllRoomsIntent(normalized, rooms);
   if (roomGroupIntent) return roomGroupIntent;
+
+  const roomCountAmbiguity = parseRoomCountAmbiguity(normalized);
+  if (roomCountAmbiguity) return roomCountAmbiguity;
 
   const roomIntent = parseRoomIntent(normalized, rooms);
   if (roomIntent) return roomIntent;

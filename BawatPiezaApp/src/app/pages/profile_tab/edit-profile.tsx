@@ -133,10 +133,28 @@ export default function EditProfileScreen() {
         throw new Error('Profile changes were not saved. Please check your account permissions and try again.');
       }
       const saved = updatedProfile as ProfileRow;
+      const savedFirstName = saved.firstname ?? firstName.trim();
+      const savedMiddleName = saved.middlename ?? middleName.trim();
+      const savedLastName = saved.lastname ?? lastName.trim();
+      const fullName = [savedFirstName, savedMiddleName, savedLastName]
+        .filter(Boolean)
+        .join(' ');
+      const { error: metadataError } = await supabase.auth.updateUser({
+        data: {
+          firstname: savedFirstName,
+          middlename: savedMiddleName || null,
+          lastname: savedLastName,
+          first_name: savedFirstName,
+          last_name: savedLastName,
+          full_name: fullName,
+        },
+      });
+      if (metadataError) throw metadataError;
+
       setProfile(saved);
-      setFirstName(saved.firstname ?? '');
-      setMiddleName(saved.middlename ?? '');
-      setLastName(saved.lastname ?? '');
+      setFirstName(savedFirstName);
+      setMiddleName(savedMiddleName);
+      setLastName(savedLastName);
       setContactNumber(saved.contactNo ?? '');
       setProfileMsg('Profile changes saved successfully.');
     } catch (error) {

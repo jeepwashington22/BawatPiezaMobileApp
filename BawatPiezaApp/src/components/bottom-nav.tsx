@@ -3,7 +3,10 @@ import React from 'react';
 import { Ionicons } from '@expo/vector-icons';
 import { usePathname, useRouter, type Href } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useTheme } from '../theme';
+import { apiFetch } from '../lib/api';
+import { supabase } from '../lib/supabase';
 import { QuickOverridesModal } from './quick-overrides-modal';
 import { VoiceCommandButton } from './VoiceCommandButton';
 import { usePowerOverride } from '../hooks/use-power-override';
@@ -13,7 +16,18 @@ import {
   loadConfiguredDashboardZones,
 } from './home-dashboard/dashboard-scene-config';
 import { resolveSite } from './home-dashboard/room-kind';
-import type { VoiceRoomAction, VoiceRoomTarget } from '../utils/voiceCommandParser';
+import type {
+  VoicePowerMode,
+  VoicePowerSource,
+  VoiceRoomAction,
+  VoiceRoomTarget,
+} from '../utils/voiceCommandParser';
+
+const HUB_STORAGE_KEY = 'bawatpieza_hub_id';
+
+function normalizeHubId(hubId: string): string {
+  return hubId.trim().replace(/[:-]/g, '').toLowerCase();
+}
 
 /**
  * BottomNav — four destinations with a raised center Quick Overrides action.
@@ -66,6 +80,41 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
   const [showOverrides, setShowOverrides] = React.useState(false);
   const [configuredVoiceRooms, setConfiguredVoiceRooms] = React.useState<VoiceRoomTarget[]>([]);
   const navRef = React.useRef<View>(null);
+
+  const ensureVoiceHubAccess = React.useCallback(async () => {
+    if (hasDevice !== true) {
+      throw new Error('Connect a hub or accept a shared-hub invitation before using voice controls.');
+    }
+
+    const [hubId, sessionResult] = await Promise.all([
+      AsyncStorage.getItem(HUB_STORAGE_KEY),
+      supabase.auth.getSession(),
+    ]);
+    if (sessionResult.error) throw sessionResult.error;
+    const accessToken = sessionResult.data.session?.access_token;
+    if (!accessToken) throw new Error('Sign in to use voice controls.');
+    if (!hubId) throw new Error('The active hub is unavailable. Reconnect your hub to continue.');
+
+    const response = await apiFetch('/accounts/device-access', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      timeoutMs: 8_000,
+      cacheTtlMs: 0,
+    });
+    if (!response.ok) {
+      throw new Error(`Could not verify hub access (${response.status}).`);
+    }
+    const access = (await response.json()) as {
+      access_granted?: unknown;
+      hub_id?: unknown;
+    };
+    if (
+      access.access_granted !== true ||
+      typeof access.hub_id !== 'string' ||
+      normalizeHubId(access.hub_id) !== normalizeHubId(hubId)
+    ) {
+      throw new Error('You do not have access to this hub. Connect your own hub or accept a shared-user invitation.');
+    }
+  }, [hasDevice]);
 
   React.useEffect(() => {
     registerTarget('nav', navRef);
@@ -120,6 +169,7 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
 
   const handleVoiceRoomSelection = React.useCallback(
     async (roomId: string, action: VoiceRoomAction) => {
+      await ensureVoiceHubAccess();
       const registeredRoom = voiceRoomControl?.rooms.some(
         (room) => room.id === roomId,
       );
@@ -153,6 +203,7 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
     },
     [
       configuredVoiceRooms,
+      ensureVoiceHubAccess,
       runWithAllocationInterlock,
       sendRoomRelayCommand,
       voiceRoomControl,
@@ -161,11 +212,28 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
 
   const handleVoiceRoomsSelection = React.useCallback(
     async (roomIds: readonly string[]) => {
-      for (const roomId of roomIds) {
-        await handleVoiceRoomSelection(roomId, 'turn_on');
-      }
+      await ensureVoiceHubAccess();
+      await Promise.all(
+        roomIds.map((roomId) => handleVoiceRoomSelection(roomId, 'turn_on')),
+      );
     },
-    [handleVoiceRoomSelection],
+    [ensureVoiceHubAccess, handleVoiceRoomSelection],
+  );
+
+  const handleVoicePowerMode = React.useCallback(
+    async (mode: VoicePowerMode) => {
+      await ensureVoiceHubAccess();
+      await setOverride(mode);
+    },
+    [ensureVoiceHubAccess, setOverride],
+  );
+
+  const handleVoiceAvailablePower = React.useCallback(
+    async (excludedSources: readonly VoicePowerSource[]) => {
+      await ensureVoiceHubAccess();
+      await setAvailablePowerFallback(excludedSources);
+    },
+    [ensureVoiceHubAccess, setAvailablePowerFallback],
   );
 
   const isActive = (href: string) =>
@@ -223,7 +291,7 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
       >
         {LEFT.map(renderItem)}
 
-        {hasDevice !== false && (
+        {hasDevice === true && (
           <Pressable
             onPress={() => setShowOverrides(true)}
             style={({ pressed }) => [
@@ -244,20 +312,23 @@ export function BottomNav({ hasDevice }: { hasDevice: boolean | null }) {
 
         {RIGHT.map(renderItem)}
         <QuickOverridesModal
-          visible={showOverrides && hasDevice !== false}
+          visible={showOverrides && hasDevice === true}
           onClose={() => setShowOverrides(false)}
         />
       </View>
 
-      <VoiceCommandButton
-        c={c}
-        bottomOffset={Math.max(insets.bottom + 56, 64)}
-        onSelectPowerMode={setOverride}
-        onSelectAvailablePower={setAvailablePowerFallback}
-        rooms={voiceRooms}
-        onSelectRoom={handleVoiceRoomSelection}
-        onSelectRooms={handleVoiceRoomsSelection}
-      />
+      {hasDevice === true && (
+        <VoiceCommandButton
+          c={c}
+          bottomOffset={Math.max(insets.bottom + 56, 64)}
+          ensureHubAccess={ensureVoiceHubAccess}
+          onSelectPowerMode={handleVoicePowerMode}
+          onSelectAvailablePower={handleVoiceAvailablePower}
+          rooms={voiceRooms}
+          onSelectRoom={handleVoiceRoomSelection}
+          onSelectRooms={handleVoiceRoomsSelection}
+        />
+      )}
     </View>
   );
 }

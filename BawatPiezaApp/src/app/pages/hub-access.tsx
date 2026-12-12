@@ -284,7 +284,7 @@ export default function HubAccessScreen() {
   const heroIcon = canInvite ? 'qr-code-outline' : activeHubId ? 'link-outline' : 'scan-outline';
 
   return (
-    <ScreenShell title="Hub Access" showBack>
+    <ScreenShell title="Hub Access" showBack onRefresh={loadStatus}>
       {/* Status header */}
       <View style={styles.hero}>
         <View style={styles.heroIcon}>

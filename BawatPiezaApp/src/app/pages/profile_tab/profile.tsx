@@ -78,6 +78,8 @@ export default function ProfileScreen() {
   const showUiAlert = useUiAlert();
   const [userId, setUserId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [profileRefreshKey, setProfileRefreshKey] = useState(0);
+  const profileRefreshResolverRef = useRef<(() => void) | null>(null);
   const [email, setEmail] = useState<string | null>(null);
   const [fullName, setFullName] = useState<string | null>(null);
   const [role, setRole] = useState<string | null>(null);
@@ -187,9 +189,11 @@ export default function ProfileScreen() {
         // Non-fatal — hero falls back to placeholders.
       } finally {
         setLoading(false);
+        profileRefreshResolverRef.current?.();
+        profileRefreshResolverRef.current = null;
       }
     })();
-  }, []);
+  }, [profileRefreshKey]);
 
   useFocusEffect(useCallback(() => {
     if (!userId) return;
@@ -231,6 +235,12 @@ export default function ProfileScreen() {
       cancelled = true;
     };
   }, [userId]));
+
+  const refreshProfile = () =>
+    new Promise<void>((resolve) => {
+      profileRefreshResolverRef.current = resolve;
+      setProfileRefreshKey((key) => key + 1);
+    });
 
   useEffect(() => {
     const subscription = DeviceEventEmitter.addListener(
@@ -369,7 +379,7 @@ export default function ProfileScreen() {
   const displayName = fullName ?? email ?? 'Signed-in user';
 
   return (
-    <ScreenShell title="Profile">
+    <ScreenShell title="Profile" onRefresh={refreshProfile}>
       <View style={styles.profileHeader}>
         <Pressable
           onPress={handleAvatarPress}

@@ -1188,7 +1188,8 @@ export default function HomeScreen() {
     : batteryPct;
   const isLoadingDashboardData =
     hasDevice === null ||
-    (isActive && !hasLoadedGenerationSummary);
+    !hasLoadedInstalledTileCount ||
+    (isActive && (!hasLoadedGenerationSummary || !hasLoadedTileLayout));
 
   const stats = [
     {
@@ -1500,11 +1501,7 @@ export default function HomeScreen() {
               usingGrid={usingGrid}
               powerMode={effectiveMode}
               isActive={isActive}
-              isLoading={
-                isLoadingDashboardData ||
-                !hasLoadedInstalledTileCount ||
-                (isActive && !hasLoadedTileLayout)
-              }
+              isLoading={isLoadingDashboardData}
               activeAccent={activeAccent}
               activeOrangeDark={activeOrangeDark}
               batteryPct={displayedBatteryPct}

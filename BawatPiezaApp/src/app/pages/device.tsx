@@ -52,6 +52,7 @@ export default function DeviceScreen() {
   const [deviceStatus, setDeviceStatus] =
     useState<DeviceStatus>("Checking...");
   const deviceStatusRef = useRef(deviceStatus);
+  const accessRefreshRef = useRef<(() => Promise<void>) | null>(null);
   const [waitingForRestart, setWaitingForRestart] = useState(false);
   const [mqttPing, setMqttPing] = useState(8);
 
@@ -183,11 +184,15 @@ export default function DeviceScreen() {
       }
     };
 
+    accessRefreshRef.current = refreshDeviceAccess;
     void refreshDeviceAccess();
     const interval = setInterval(() => void refreshDeviceAccess(), 15_000);
     return () => {
       cancelled = true;
       clearInterval(interval);
+      if (accessRefreshRef.current === refreshDeviceAccess) {
+        accessRefreshRef.current = null;
+      }
     };
   }, []);
 
@@ -740,7 +745,14 @@ export default function DeviceScreen() {
   }
 
   return (
-    <ScreenShell title="Device" showBack showNoDeviceNotice={false}>
+    <ScreenShell
+      title="Device"
+      showBack
+      showNoDeviceNotice={false}
+      onRefresh={async () => {
+        await accessRefreshRef.current?.();
+      }}
+    >
       <ContentCard
         eyebrow={
           deviceAccessState === "connected"
