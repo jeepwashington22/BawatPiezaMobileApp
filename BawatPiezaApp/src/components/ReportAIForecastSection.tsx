@@ -12,7 +12,8 @@ type PeakWindow = {
   target_time: string;
   time_span_label: string | null;
   predicted_footsteps: number | null;
-  predicted_piezo_power_wh: number | null;
+  predicted_dynamo_generation_wh: number | null;
+  predicted_piezo_generation_wh: number | null;
 };
 
 type BatteryForecast = {
@@ -44,6 +45,13 @@ function formatFullAt(value: string | null): string {
   }).format(date)}`;
 }
 
+function formatGenerationWh(value: number): string {
+  return value.toLocaleString('en-US', {
+    minimumFractionDigits: 6,
+    maximumFractionDigits: 9,
+  });
+}
+
 export function ReportAIForecastSection() {
   const { colors: c, mode } = useTheme();
   const [battery, setBattery] = useState<BatteryForecast | null>(null);
@@ -54,8 +62,6 @@ export function ReportAIForecastSection() {
   const [refreshKey, setRefreshKey] = useState(0);
 
   const loadForecast = useCallback(async () => {
-    setLoading(true);
-    setError(null);
     try {
       const hubId = await AsyncStorage.getItem('bawatpieza_hub_id');
       if (!hubId) throw new Error('Select a paired hub to view its forecast.');
@@ -72,7 +78,7 @@ export function ReportAIForecastSection() {
           .maybeSingle(),
         supabase
           .from('ai_predictions')
-          .select('target_time,time_span_label,predicted_footsteps,predicted_piezo_power_wh')
+          .select('target_time,time_span_label,predicted_footsteps,predicted_dynamo_generation_wh,predicted_piezo_generation_wh')
           .eq('hub_id', hubId)
           .eq('prediction_kind', 'peak_window')
           .eq('is_peak_window', true)
@@ -93,6 +99,7 @@ export function ReportAIForecastSection() {
       setBattery(batteryResult.data);
       setWindows((windowResult.data ?? []) as PeakWindow[]);
       setRecommendation(recommendationResult.data?.recommendation ?? '');
+      setError(null);
     } catch (loadError) {
       const message = loadError instanceof Error ? loadError.message : String(loadError);
       setError(message);
@@ -103,7 +110,7 @@ export function ReportAIForecastSection() {
   }, []);
 
   useEffect(() => {
-    void loadForecast();
+    void Promise.resolve().then(loadForecast);
     const interval = setInterval(() => void loadForecast(), 5 * 60_000);
     return () => clearInterval(interval);
   }, [loadForecast, refreshKey]);
@@ -119,7 +126,10 @@ export function ReportAIForecastSection() {
           <Text style={[styles.sectionTitle, { color: c.text }]}>Foot Traffic & Battery Forecast</Text>
         </View>
         <Pressable
-          onPress={() => setRefreshKey((key) => key + 1)}
+          onPress={() => {
+            setLoading(true);
+            setRefreshKey((key) => key + 1);
+          }}
           accessibilityRole="button"
           accessibilityLabel="Refresh AI forecast"
           style={[styles.refreshButton, { backgroundColor: c.surface, borderColor: c.line }]}
@@ -178,9 +188,18 @@ export function ReportAIForecastSection() {
                 <Text style={[styles.detail, { color: c.muted }]}>
                   {Number(window.predicted_footsteps ?? 0).toLocaleString()} expected footsteps
                 </Text>
+                <Text style={[styles.detail, { color: c.muted }]}>
+                  {typeof window.predicted_dynamo_generation_wh === 'number' &&
+                  typeof window.predicted_piezo_generation_wh === 'number'
+                    ? `Dynamo ${formatGenerationWh(window.predicted_dynamo_generation_wh)} Wh · Piezo ${formatGenerationWh(window.predicted_piezo_generation_wh)} Wh`
+                    : 'Source-separated generation will appear after the next model refresh.'}
+                </Text>
               </View>
               <Text style={[styles.windowEnergy, { color: c.accent }]}>
-                {Number(window.predicted_piezo_power_wh ?? 0).toFixed(4)} Wh
+                {typeof window.predicted_dynamo_generation_wh === 'number' &&
+                typeof window.predicted_piezo_generation_wh === 'number'
+                  ? `${formatGenerationWh(window.predicted_dynamo_generation_wh + window.predicted_piezo_generation_wh)} Wh`
+                  : '— Wh'}
               </Text>
             </View>
           ))

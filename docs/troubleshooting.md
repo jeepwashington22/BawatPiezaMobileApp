@@ -49,13 +49,20 @@ to read is the address the app actually used.
 6. Profile → **Device** runs the built-in diagnostic (`/health`) and prints the
    resolved address plus latency for Backend API, Supabase, and Redis.
 
-## A backend route returns HTTP 404 after a code change
+## A backend route returns an old response after a code change
 
-Backend routes, including Google onboarding OTP, are compiled into
-`backend/dist/`. Restarting a backend that runs `node dist/index.js` does not
-rebuild that output. Stop the backend, run `npm run build` from `backend/`, then
-start it again with `npm start`. For a hosted backend, ensure its deployment
-build runs `npm run build` before the start command and redeploy it.
+Backend routes are compiled into `backend/dist/`. Restarting a backend that
+runs `node dist/index.js` does not rebuild that output. Stop the backend, run
+`npm run build` from `backend/`, then start it again with `npm start`. For a
+hosted backend, ensure its deployment build runs `npm run build` before the
+start command and redeploy it.
+
+This can also cause a false “already paired with another account” response
+when the matching `device_pairings.user_id` is `NULL`: an older compiled route
+mistakes an unowned pairing row for one owned by somebody else. No database
+migration is needed to claim that row; rebuild and restart the backend code
+that handles `POST /accounts/device-pairing`. In Expo Go, check Profile →
+Device to confirm the resolved API address is the backend you rebuilt.
 
 ## `npm run android` fails: "Failed to resolve the Android SDK path" / `'adb' is not recognized`
 

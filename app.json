@@ -2,5 +2,15 @@
   "plugins": [
     "expo-asset",
     "expo-font"
-  ]
+  ],
+  "extra": {
+    "eas": {
+      "projectId": "30a6b3cb-cab2-4dfa-a74e-16a2d80c9835"
+    }
+  },
+  "expo": {
+    "android": {
+      "package": "com.kelvin2.bawatpiezaapp"
+    }
+  }
 }

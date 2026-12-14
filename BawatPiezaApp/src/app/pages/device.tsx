@@ -24,10 +24,10 @@ import { notifyDeviceAccessChanged } from "../../components/device-status-banner
 import { deviceSetupRequiredKey } from "../../lib/device-setup";
 import { formatHubDisplayName } from "../../lib/hub-display";
 
-// @ts-ignore
 import Paho from "paho-mqtt";
 
 type DeviceStatus = "Checking..." | "Online" | "Offline" | "Reconnecting...";
+const HISTORY_HUB_STORAGE_KEY = "bawatpieza_history_hub_id";
 
 export default function DeviceScreen() {
   const router = useRouter();
@@ -88,6 +88,7 @@ export default function DeviceScreen() {
           await Promise.all([
             AsyncStorage.removeItem("bawatpieza_hub_id"),
             AsyncStorage.removeItem("bawatpieza_shared_access"),
+            AsyncStorage.removeItem(HISTORY_HUB_STORAGE_KEY),
           ]);
           if (!cancelled) {
             hubIdRef.current = null;
@@ -101,7 +102,9 @@ export default function DeviceScreen() {
         }
 
         let fetchedHubId: string | null = null;
+        let fetchedHistoryHubId: string | null = null;
         let isOwner = true;
+        let backendConfirmedAccess = false;
 
         // Step 1: Try Primary Backend API Endpoint
         try {
@@ -112,11 +115,17 @@ export default function DeviceScreen() {
               timeoutMs: 6_000,
             });
             if (response.ok) {
+              backendConfirmedAccess = true;
               const access = (await response.json()) as {
                 access_granted?: boolean;
                 hub_id?: string | null;
+                history_hub_id?: string | null;
                 can_unlink?: boolean;
               };
+              fetchedHistoryHubId =
+                typeof access.history_hub_id === "string"
+                  ? access.history_hub_id
+                  : null;
               if (access.access_granted && access.hub_id) {
                 fetchedHubId = access.hub_id;
                 isOwner = access.can_unlink !== false;
@@ -131,7 +140,7 @@ export default function DeviceScreen() {
         }
 
         // Offline local storage fallback. Database access stays behind the API.
-        if (!fetchedHubId) {
+        if (!fetchedHubId && !backendConfirmedAccess) {
           const cachedHubId = await AsyncStorage.getItem("bawatpieza_hub_id");
           if (cachedHubId) {
             fetchedHubId = cachedHubId;
@@ -143,6 +152,15 @@ export default function DeviceScreen() {
         }
 
         if (cancelled || refreshId !== accessRefreshIdRef.current) return;
+
+        if (backendConfirmedAccess) {
+          if (fetchedHistoryHubId) {
+            await AsyncStorage.setItem(
+              HISTORY_HUB_STORAGE_KEY,
+              fetchedHistoryHubId,
+            );
+          }
+        }
 
         if (fetchedHubId) {
           await AsyncStorage.setItem("bawatpieza_hub_id", fetchedHubId);
@@ -394,7 +412,7 @@ export default function DeviceScreen() {
       "Hub Must Be Online",
       action === "restart"
         ? "Power on the hub and connect it to Wi-Fi before restarting. Wait until Network Status shows Online so the hub can receive the restart command."
-        : "Power on the hub and connect it to Wi-Fi before disconnecting. Wait until Network Status shows Online, then try again. This lets the hub receive the unlink command before its pairing is removed.",
+        : "Power on the hub and connect it to Wi-Fi before disconnecting. Wait until Network Status shows Online so the hub can forget its saved Wi-Fi network and show BawatPieza-Setup.",
       "warning",
     );
     return false;
@@ -475,18 +493,82 @@ export default function DeviceScreen() {
     }
   };
 
+  const publishWifiDisconnectCommand = (targetHubId: string) =>
+    new Promise<void>((resolve, reject) => {
+      // The resolved Paho types omit these runtime-supported delivery and QoS fields.
+      const client = new Paho.Client(
+        "broker.hivemq.com",
+        8884,
+        "/mqtt",
+        "app_cmd_" + Math.random().toString(16).substring(2, 10),
+      ) as Paho.Client & {
+        onMessageDelivered: (message: Paho.Message) => void;
+      };
+      let settled = false;
+      let timeout: ReturnType<typeof setTimeout>;
+
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        try {
+          if (client.isConnected()) client.disconnect();
+        } catch (disconnectError) {
+          console.warn("[device] MQTT disconnect cleanup failed", disconnectError);
+        }
+        if (error) reject(error);
+        else resolve();
+      };
+
+      client.onMessageDelivered = () => finish();
+      timeout = setTimeout(() => {
+        finish(new Error("The MQTT broker did not acknowledge the Wi-Fi disconnect command."));
+      }, 8000);
+
+      client.onConnectionLost = (error: unknown) => {
+        if (!settled) {
+          finish(new Error("The MQTT connection was lost before the command was delivered."));
+          console.warn("[device] Wi-Fi disconnect MQTT connection lost", error);
+        }
+      };
+      client.connect({
+        useSSL: true,
+        timeout: 5,
+        onSuccess: () => {
+          try {
+            const message = new Paho.Message(
+              JSON.stringify({ command: "disconnect_wifi" }),
+            ) as Paho.Message & { qos: 1 };
+            message.destinationName = `bawatpieza/devices/${targetHubId}/commands`;
+            message.qos = 1;
+            client.send(message);
+          } catch (error) {
+            finish(
+              error instanceof Error
+                ? error
+                : new Error("Could not publish the Wi-Fi disconnect command."),
+            );
+          }
+        },
+        onFailure: (error: unknown) => {
+          finish(new Error("Could not connect to MQTT to disconnect hub Wi-Fi."));
+          console.warn("[device] Wi-Fi disconnect MQTT connect failed", error);
+        },
+      });
+    });
+
   // --- UNLINK LOGIC ---
   const confirmUnlink = () => {
-    if (!requireOnlineHub("disconnect")) return;
+    if (canUnlink && !requireOnlineHub("disconnect")) return;
     showModal(
-      canUnlink ? "Unlink Hub" : "Disconnect Shared Device",
+      canUnlink ? "Disconnect Hub" : "Disconnect Shared Device",
       canUnlink
-        ? "This will wipe all hub configurations, settings, and pairings from the database, revoking access for all users. Are you sure?"
+        ? "The hub will forget its Wi-Fi network and show the BawatPieza-Setup network. Your account and shared access will be removed, but saved hub settings and historical data will remain. Continue?"
         : "This will remove your shared access to this device. The owner's connection will not be affected. Are you sure?",
       "warning",
       true,
       performUnlink,
-      canUnlink ? "Unlink" : "Disconnect",
+      canUnlink ? "Disconnect hub" : "Disconnect",
     );
   };
 
@@ -494,8 +576,8 @@ export default function DeviceScreen() {
     showModal(
       canUnlink ? "Force Disconnect Hub" : "Force Disconnect Shared Device",
       canUnlink
-        ? "This removes the hub pairing and shared access from your account without waiting for the hub to come online. The hub will not receive a reset command."
-        : "This removes your shared access only. The owner remains paired, and the hub does not need to be online.",
+        ? "This removes your account and shared users' access without sending a Wi-Fi command. Historical data will remain, but the hub stays on its current network."
+        : "This removes your shared access without waiting for the hub to come online. The owner's access and the hub's Wi-Fi are not affected.",
       "warning",
       true,
       () => performUnlink(true),
@@ -504,15 +586,14 @@ export default function DeviceScreen() {
   };
 
   const performUnlink = async (forceOffline = false) => {
-    if (!forceOffline && !requireOnlineHub("disconnect")) return;
+    if (canUnlink && !forceOffline && !requireOnlineHub("disconnect")) return;
     setUnlinking(true);
     unlinkInProgressRef.current = true;
     accessRefreshIdRef.current += 1;
 
     const targetHubId = hubId ? hubId.replace(/:/g, "").toLowerCase() : null;
-    console.log(
-      `[device-unlink] Starting complete wipe for hub: ${targetHubId}`,
-    );
+    let wifiDisconnectSent = false;
+    console.log(`[device-unlink] Disconnecting account from hub: ${targetHubId}`);
 
     try {
       const { data } = await supabase.auth.getSession();
@@ -522,132 +603,47 @@ export default function DeviceScreen() {
       }
 
       const token = data.session?.access_token;
-      let accessCleanupSucceeded = false;
-      if (token && targetHubId) {
-        try {
-          const response = await apiFetch("/accounts/device-access", {
-            method: "DELETE",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              hub_id: targetHubId,
-              disconnect_mode: canUnlink ? "owner" : "shared",
-            }),
-            timeoutMs: 6_000,
-          });
-          if (!response.ok) {
-            const responseText = await response.text();
-            throw new Error(
-              `Device access notification failed (${response.status})${responseText ? `: ${responseText.slice(0, 300)}` : ""}`,
-            );
-          }
-          accessCleanupSucceeded = true;
-          clearApiGetCache("/accounts/device-access");
-        } catch (apiErr) {
-          console.warn(
-            "[device-unlink] Backend notification failed before local cleanup.",
-            apiErr,
-          );
-        }
+      if (!token) {
+        throw new Error("Your session expired. Please sign in again.");
+      }
+      if (!targetHubId) {
+        throw new Error("The paired hub could not be found.");
       }
 
-      if (targetHubId) {
-        if (canUnlink) {
-          // Owner is unlinking: Delete child tables first to satisfy foreign key constraints
-          await supabase
-            .from("device_access")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("device_setups")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("battery_level_milestones")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase.from("tiles").delete().eq("hub_id", targetHubId);
-          await supabase
-            .from("essential_loads")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("system_thresholds")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("system_status_checks")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("distribution_actions")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("system_health_logs")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("system_energy_logs")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("system_reports")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase
-            .from("ai_predictions")
-            .delete()
-            .eq("hub_id", targetHubId);
-
-          // Delete parent pairing and hub records
-          await supabase
-            .from("device_pairings")
-            .delete()
-            .eq("hub_id", targetHubId);
-          await supabase.from("hubs").delete().eq("id", targetHubId);
-        } else {
-          // Shared user: only remove user's shared access from device_access
-          await supabase
-            .from("device_access")
-            .delete()
-            .eq("hub_id", targetHubId)
-            .eq("user_id", user.id);
-        }
-      } else {
-        await supabase.from("device_pairings").delete().eq("user_id", user.id);
+      if (canUnlink && !forceOffline) {
+        await publishWifiDisconnectCommand(targetHubId);
+        wifiDisconnectSent = true;
       }
 
-      // Retry after local cleanup if the backend could not run before the wipe.
-      if (!accessCleanupSucceeded && token && targetHubId) {
-        try {
-          const response = await apiFetch("/accounts/device-access", {
-            method: "DELETE",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              hub_id: targetHubId,
-              disconnect_mode: canUnlink ? "owner" : "shared",
-            }),
-            timeoutMs: 6_000,
-          });
-          if (!response.ok) {
-            const responseText = await response.text();
-            throw new Error(
-              `Device access notification failed (${response.status})${responseText ? `: ${responseText.slice(0, 300)}` : ""}`,
-            );
-          }
-          clearApiGetCache("/accounts/device-access");
-        } catch (apiErr) {
-          console.warn(
-            "[device-unlink] Backend access notification retry failed after local cleanup.",
-            apiErr,
-          );
-        }
+      const response = await apiFetch("/accounts/device-access", {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          hub_id: targetHubId,
+          disconnect_mode: canUnlink ? "owner" : "shared",
+        }),
+        timeoutMs: 6_000,
+      });
+      if (!response.ok) {
+        const responseText = await response.text();
+        throw new Error(
+          `Could not disconnect the device (${response.status})${responseText ? `: ${responseText.slice(0, 300)}` : ""}`,
+        );
+      }
+      const unlinkResult = await response.json().catch(() => null) as
+        | { hub_id?: string | null }
+        | null;
+      const archivedHubId =
+        typeof unlinkResult?.hub_id === "string" && unlinkResult.hub_id
+          ? unlinkResult.hub_id
+          : targetHubId;
+      clearApiGetCache("/accounts/device-access");
+
+      if (canUnlink) {
+        await AsyncStorage.setItem(HISTORY_HUB_STORAGE_KEY, archivedHubId);
       }
 
       // Clear local storage cache
@@ -669,44 +665,11 @@ export default function DeviceScreen() {
       setDeviceStatus("Offline");
       setWaitingForRestart(false);
       accessRefreshIdRef.current += 1;
-
-      // Reset ESP32 hardware back into AP Provisioning mode via MQTT
-      if (targetHubId && canUnlink && !forceOffline) {
-        const client = new Paho.Client(
-          "broker.hivemq.com",
-          8884,
-          "/mqtt",
-          "app_cmd_" + Math.random().toString(16).substring(2, 10),
-        );
-        client.connect({
-          useSSL: true,
-          timeout: 5,
-          onSuccess: () => {
-            try {
-              const message = new Paho.Message(
-                JSON.stringify({ command: "reset" }),
-              );
-              message.destinationName = `bawatpieza/devices/${targetHubId}/commands`;
-              client.send(message);
-              setTimeout(() => {
-                if (client.isConnected()) client.disconnect();
-              }, 500);
-            } catch (error) {
-              console.warn("[device] Reset MQTT payload error", error);
-            }
-          },
-          onFailure: (error: unknown) => {
-            console.warn("[device] Reset MQTT send failed", error);
-          },
-        });
-      }
     } catch (error) {
-      console.error("[device-unlink] Error during unlink:", error);
+      console.error("[device-unlink] Error during account disconnect:", error);
       showModal(
-        "Unlink failed",
-        error instanceof Error
-          ? error.message
-          : "The device could not be unlinked.",
+        "Disconnect failed",
+        `${wifiDisconnectSent ? "The hub has disconnected from Wi-Fi, but the account unlink did not complete. Use Force Disconnect to finish removing app access. " : ""}${error instanceof Error ? error.message : "The device account could not be disconnected."}`,
         "error",
       );
     } finally {
@@ -910,7 +873,7 @@ export default function DeviceScreen() {
 
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={canUnlink ? "Unlink hub" : "Disconnect device"}
+            accessibilityLabel={canUnlink ? "Disconnect hub" : "Disconnect device"}
             disabled={restarting || unlinking || deviceStatus === "Checking..."}
             onPress={confirmUnlink}
             style={({ pressed }) => [
@@ -939,14 +902,14 @@ export default function DeviceScreen() {
             <View style={styles.text}>
               <Text style={[styles.controlTitle, { color: BAD }]}>
                 {unlinking
-                  ? "Unlinking..."
+                  ? "Disconnecting..."
                   : canUnlink
-                    ? "Unlink hub"
+                    ? "Disconnect hub"
                     : "Disconnect"}
               </Text>
               <Text style={styles.sub}>
                 {canUnlink
-                  ? "Cuts the hub from your account and resets it."
+                  ? "Disconnects Wi-Fi, removes account access, and preserves history."
                   : "Removes your shared access only."}
               </Text>
             </View>
@@ -984,8 +947,7 @@ export default function DeviceScreen() {
                 Force disconnect
               </Text>
               <Text style={styles.sub}>
-                Remove this device from the app after a physical reset, even
-                while the hub is offline.
+                Remove app access without sending a Wi-Fi command.
               </Text>
             </View>
           </Pressable>

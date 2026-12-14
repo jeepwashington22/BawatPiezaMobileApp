@@ -33,7 +33,9 @@ export type AdvancedWeeklySchedule = {
 export type AdvancedWeeklyScheduleStatus = Pick<
   AdvancedWeeklySchedule,
   'enabled' | 'activeNow' | 'stopping'
->;
+> & {
+  activeChannels: number[] | null;
+};
 
 export type AllocationAccessStatus =
   | 'not_requested'
@@ -273,10 +275,21 @@ export async function getAdvancedWeeklyScheduleStatus(
   const response = await requestAllocationApi(
     `${WEEKLY_SCHEDULE_STATUS_ENDPOINT}?hubId=${encodeURIComponent(hubId)}`,
   );
+  const activeChannels = response.activeChannels;
   if (
     typeof response.enabled !== 'boolean' ||
     typeof response.activeNow !== 'boolean' ||
-    typeof response.stopping !== 'boolean'
+    typeof response.stopping !== 'boolean' ||
+    (activeChannels !== undefined &&
+      (!Array.isArray(activeChannels) ||
+        !activeChannels.every(
+          (channel) =>
+            typeof channel === 'number' &&
+            Number.isSafeInteger(channel) &&
+            channel >= 1 &&
+            channel <= 8,
+        ) ||
+        new Set(activeChannels).size !== activeChannels.length))
   ) {
     throw new Error('The system allocation service returned an invalid weekly schedule status.');
   }
@@ -284,6 +297,7 @@ export async function getAdvancedWeeklyScheduleStatus(
     enabled: response.enabled,
     activeNow: response.activeNow,
     stopping: response.stopping,
+    activeChannels: Array.isArray(activeChannels) ? activeChannels : null,
   };
 }
 
@@ -299,6 +313,19 @@ export async function saveAdvancedWeeklySchedule(
     throw new Error('The system allocation service did not confirm the weekly schedule.');
   }
   return response;
+}
+
+export async function stopAdvancedWeeklySchedule(hubId: string): Promise<void> {
+  const schedule = await getAdvancedWeeklySchedule(hubId);
+  if (!schedule.enabled) return;
+
+  await saveAdvancedWeeklySchedule(hubId, {
+    enabled: false,
+    timeZone: schedule.timeZone,
+    startDate: schedule.startDate,
+    endDate: schedule.endDate,
+    rooms: schedule.rooms,
+  });
 }
 
 function isAccessStatus(value: unknown): value is AllocationAccessStatus {

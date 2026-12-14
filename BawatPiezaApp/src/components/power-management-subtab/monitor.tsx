@@ -331,7 +331,7 @@ export function Monitor({
                 style={[ui.progressFill, { width: `${level}%` }]}
               />
             </View>
-            <Text style={[ui.totalSub, { color: tone }]}>{pctString} full</Text>
+            <Text style={[ui.totalSub, { color: tone }]}>{pctString} charged</Text>
           </View>
         </View>
         <Text style={[ui.totalsNote, { color: c.muted }]}>

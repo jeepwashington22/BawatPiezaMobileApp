@@ -47,7 +47,12 @@ import { st } from "../../components/home-dashboard/home-styles";
 import { useDeviceConnection } from "../../components/device-status-banner";
 import { scale } from "../../components/glass-ui";
 import { updateSmokeAlarm } from "../../lib/push-notifications";
+import { useUiAlert } from "../../components/ui-alert";
 import { apiFetch } from "../../lib/api";
+import {
+  getAdvancedWeeklyScheduleStatus,
+  stopAdvancedWeeklySchedule,
+} from "../../features/system-allocation/allocation-api";
 import {
   loadSystemAllocationStatus,
   SYSTEM_ALLOCATION_STATUS_CHANGED,
@@ -70,12 +75,15 @@ type GenerationSummaryDay = {
   log_day: string;
   footsteps: number;
   generated_kwh: number;
+  dynamo_kwh: number;
+  piezo_kwh: number;
 };
 
 type SystemEnergyGenerationDay = {
   log_date: string;
   daily_est_footsteps: number | string | null;
   daily_total_piezo_wh: number | string | null;
+  daily_total_dynamo_wh: number | string | null;
 };
 
 type HubTelemetry = {
@@ -174,6 +182,7 @@ function useGridPalette(usingGrid: boolean, mode: Mode): GridPalette {
 
 export default function HomeScreen() {
   const { colors: c, mode } = useTheme();
+  const showUiAlert = useUiAlert();
   const { ready, isLoggedIn, user } = useAuth();
   const router = useRouter();
   const hasDevice = useDeviceConnection();
@@ -544,14 +553,16 @@ export default function HomeScreen() {
     ] = await Promise.all([
       supabase
         .from("system_energy_logs")
-        .select("log_date,daily_est_footsteps,daily_total_piezo_wh")
+        .select(
+          "log_date,daily_est_footsteps,daily_total_piezo_wh,daily_total_dynamo_wh",
+        )
         .eq("hub_id", hubId)
         .gte("log_date", getDateKey(summaryStart))
         .lte("log_date", getDateKey(now))
         .order("log_date", { ascending: true }),
       supabase
         .from("kinetic_logs")
-        .select("id,event_id,created_at,energy_j")
+        .select("id,event_id,created_at,energy_j,duration_ms,piezo_power_mw")
         .eq("hub_id", hubId)
         .gte("created_at", todayStart.toISOString())
         .lt("created_at", tomorrow.toISOString())
@@ -563,14 +574,24 @@ export default function HomeScreen() {
 
     const rows: GenerationSummaryDay[] = (
       (data ?? []) as SystemEnergyGenerationDay[]
-    ).map((row) => ({
-      log_day: row.log_date,
-      footsteps: readTelemetryNumber(row.daily_est_footsteps) ?? 0,
-      generated_kwh:
-        (readTelemetryNumber(row.daily_total_piezo_wh) ?? 0) / 1000,
-    }));
+    ).map((row) => {
+      const dynamoKwh =
+        (readTelemetryNumber(row.daily_total_dynamo_wh) ?? 0) / 1000;
+      const piezoKwh =
+        (readTelemetryNumber(row.daily_total_piezo_wh) ?? 0) / 1000;
+      return {
+        log_day: row.log_date,
+        footsteps: readTelemetryNumber(row.daily_est_footsteps) ?? 0,
+        generated_kwh: dynamoKwh + piezoKwh,
+        dynamo_kwh: dynamoKwh,
+        piezo_kwh: piezoKwh,
+      };
+    });
     const hourlyGeneration = Array(24).fill(0) as number[];
     const seenEvents = new Set<string>();
+    let todayEventFootsteps = 0;
+    let todayEventDynamoKwh = 0;
+    let todayEventPiezoKwh = 0;
     for (const log of todayLogs ?? []) {
       const eventKey = log.event_id
         ? `${hubId}:${log.event_id}`
@@ -580,19 +601,53 @@ export default function HomeScreen() {
 
       const timestamp = new Date(log.created_at).getTime();
       const energyJ = readTelemetryNumber(log.energy_j);
-      if (
-        !Number.isFinite(timestamp) ||
-        energyJ === null ||
-        energyJ <= 0
-      ) {
-        continue;
-      }
-      hourlyGeneration[new Date(timestamp).getHours()] += energyJ / 3_600_000;
+      const durationMs = readTelemetryNumber(log.duration_ms);
+      const piezoPowerMw = readTelemetryNumber(log.piezo_power_mw);
+      const dynamoJ =
+        energyJ !== null && energyJ > 0 && energyJ <= 6 ? energyJ : 0;
+      const piezoJ =
+        durationMs !== null &&
+        durationMs > 0 &&
+        piezoPowerMw !== null &&
+        piezoPowerMw >= 0.3 &&
+        piezoPowerMw <= 2
+          ? (piezoPowerMw * durationMs) / 1_000_000
+          : 0;
+      if (!Number.isFinite(timestamp)) continue;
+      todayEventFootsteps += 1;
+      todayEventDynamoKwh += dynamoJ / 3_600_000;
+      todayEventPiezoKwh += piezoJ / 3_600_000;
+      if (dynamoJ + piezoJ <= 0) continue;
+      hourlyGeneration[new Date(timestamp).getHours()] +=
+        (dynamoJ + piezoJ) / 3_600_000;
+    }
+    const todayDateKey = getDateKey(now);
+    const todaySummaryIndex = rows.findIndex(
+      (row) => row.log_day === todayDateKey,
+    );
+    const todaySummary =
+      todaySummaryIndex >= 0 ? rows[todaySummaryIndex] : null;
+    const todayGeneration: GenerationSummaryDay = {
+      log_day: todayDateKey,
+      footsteps: Math.max(todaySummary?.footsteps ?? 0, todayEventFootsteps),
+      dynamo_kwh: Math.max(
+        todaySummary?.dynamo_kwh ?? 0,
+        todayEventDynamoKwh,
+      ),
+      piezo_kwh: Math.max(todaySummary?.piezo_kwh ?? 0, todayEventPiezoKwh),
+      generated_kwh:
+        Math.max(todaySummary?.dynamo_kwh ?? 0, todayEventDynamoKwh) +
+        Math.max(todaySummary?.piezo_kwh ?? 0, todayEventPiezoKwh),
+    };
+    if (todaySummaryIndex >= 0) {
+      rows[todaySummaryIndex] = todayGeneration;
+    } else if (todayGeneration.footsteps > 0 || todayGeneration.generated_kwh > 0) {
+      rows.push(todayGeneration);
     }
     if ((await AsyncStorage.getItem("bawatpieza_hub_id")) !== hubId) return;
     setGenerationByDay(rows);
     setGenerationByHour(hourlyGeneration);
-    const today = rows.find((row) => row.log_day === getDateKey(now));
+    const today = rows.find((row) => row.log_day === todayDateKey);
     setFootsteps(Number(today?.footsteps ?? 0));
   }, []);
 
@@ -847,25 +902,31 @@ export default function HomeScreen() {
           const ch2State = readTelemetryBoolean(data.ch2_on);
           if (ch1State !== null || ch2State !== null) {
             const nowMs = Date.now();
-            setZones((prev) =>
-              prev.map((zone) => {
+            setZones((prev) => {
+              let changed = false;
+              const next = prev.map((zone) => {
                 if (
                   zone.channel === 1 &&
                   ch1State !== null &&
-                  nowMs - (lastToggleAtRef.current[1] ?? 0) > 2500
+                  nowMs - (lastToggleAtRef.current[1] ?? 0) > 2500 &&
+                  zone.on !== ch1State
                 ) {
+                  changed = true;
                   return { ...zone, on: ch1State };
                 }
                 if (
                   zone.channel === 2 &&
                   ch2State !== null &&
-                  nowMs - (lastToggleAtRef.current[2] ?? 0) > 2500
+                  nowMs - (lastToggleAtRef.current[2] ?? 0) > 2500 &&
+                  zone.on !== ch2State
                 ) {
+                  changed = true;
                   return { ...zone, on: ch2State };
                 }
                 return zone;
-              }),
-            );
+              });
+              return changed ? next : prev;
+            });
           }
 
           if (data.event === "footstep") {
@@ -997,6 +1058,7 @@ export default function HomeScreen() {
                   command: "room_relay",
                   channel: targetChannel,
                   state: nextState,
+                  source: "manual",
                 }
               : { command: nextState ? "charger_on" : "charger_off" };
 
@@ -1007,6 +1069,77 @@ export default function HomeScreen() {
           console.error("[dashboard] failed to send zone relay command", error);
         }
       };
+
+      const stopScheduleAndTurnOff = async (hubId: string) => {
+        try {
+          await stopAdvancedWeeklySchedule(hubId);
+        } catch (error) {
+          console.error(
+            "[dashboard] failed to stop Schedule Allocation before turning off a room",
+            error,
+          );
+          showUiAlert(
+            "Could Not Stop Schedule Allocation",
+            "The schedule could not be stopped, so the room bulb was left unchanged. Please try again.",
+          );
+          return;
+        }
+
+        try {
+          await runWithAllocationInterlock(
+            "turning off a room bulb",
+            applyToggle,
+          );
+        } catch (error) {
+          console.error(
+            "[dashboard] failed to continue room turn-off after stopping Schedule Allocation",
+            error,
+          );
+          showUiAlert(
+            "Schedule Stopped",
+            "Schedule Allocation was stopped, but the room bulb could not be turned off. Please try again.",
+          );
+        }
+      };
+
+      if (targetChannel !== undefined && !nextState) {
+        try {
+          const hubId = await AsyncStorage.getItem("bawatpieza_hub_id");
+          if (!hubId) throw new Error("The paired hub could not be found.");
+          const schedule = await getAdvancedWeeklyScheduleStatus(hubId);
+          if (
+            schedule.activeNow &&
+            (schedule.activeChannels === null ||
+              schedule.activeChannels.includes(targetChannel))
+          ) {
+            showUiAlert(
+              "Schedule Allocation Is In Its Work Time",
+              "Turning this bulb off will stop the current Schedule Allocation for all rooms. You will need to set up a new schedule before using Schedule Allocation again.",
+              [
+                { text: "Keep schedule", style: "cancel" },
+                {
+                  text: "Stop schedule and turn off",
+                  style: "destructive",
+                  onPress: () => {
+                    void stopScheduleAndTurnOff(hubId);
+                  },
+                },
+              ],
+            );
+            return;
+          }
+        } catch (error) {
+          console.error(
+            "[dashboard] failed to verify active schedule before turning off a room",
+            error,
+          );
+          showUiAlert(
+            "Could Not Check Schedule",
+            "The room was not turned off because its schedule status could not be verified. Please try again.",
+          );
+          return;
+        }
+      }
 
       if (targetChannel !== undefined && !nextState) {
         try {
@@ -1024,7 +1157,7 @@ export default function HomeScreen() {
       }
       await applyToggle();
     },
-    [runWithAllocationInterlock, smokeDetected, zones],
+    [runWithAllocationInterlock, showUiAlert, smokeDetected, zones],
   );
 
   useEffect(() => {
@@ -1191,23 +1324,14 @@ export default function HomeScreen() {
     !hasLoadedInstalledTileCount ||
     (isActive && (!hasLoadedGenerationSummary || !hasLoadedTileLayout));
 
-  const stats = [
-    {
-      label: "Voltage",
-      value: readTelemetryNumber(displayVoltage) ?? 0,
-      decimals: 2,
-      unit: "V",
-    },
-    { label: "Power", value: livePower ?? 0, unit: "W" },
-    { label: "Footsteps", value: footsteps.toLocaleString(), unit: "Steps" },
-  ];
-
   const generationTotalsByDay = new Map(
     generationByDay.map((row) => [
       row.log_day,
       {
         footsteps: readTelemetryNumber(row.footsteps) ?? 0,
         kwh: readTelemetryNumber(row.generated_kwh) ?? 0,
+        dynamoKwh: readTelemetryNumber(row.dynamo_kwh) ?? 0,
+        piezoKwh: readTelemetryNumber(row.piezo_kwh) ?? 0,
       },
     ]),
   );
@@ -1215,6 +1339,8 @@ export default function HomeScreen() {
   const totalForDateRange = (start: Date, endExclusive: Date) => {
     let footstepsTotal = 0;
     let kwhTotal = 0;
+    let dynamoKwhTotal = 0;
+    let piezoKwhTotal = 0;
     const day = new Date(
       start.getFullYear(),
       start.getMonth(),
@@ -1224,19 +1350,39 @@ export default function HomeScreen() {
       const total = generationTotalsByDay.get(getDateKey(day));
       footstepsTotal += total?.footsteps ?? 0;
       kwhTotal += total?.kwh ?? 0;
+      dynamoKwhTotal += total?.dynamoKwh ?? 0;
+      piezoKwhTotal += total?.piezoKwh ?? 0;
       day.setDate(day.getDate() + 1);
     }
-    return { footsteps: footstepsTotal, kwh: kwhTotal };
+    return {
+      footsteps: footstepsTotal,
+      kwh: kwhTotal,
+      dynamoKwh: dynamoKwhTotal,
+      piezoKwh: piezoKwhTotal,
+    };
   };
 
   const makeGenerationEntry = (
     label: string,
-    current: { footsteps: number; kwh: number },
-    previous: { footsteps: number; kwh: number },
+    current: {
+      footsteps: number;
+      kwh: number;
+      dynamoKwh: number;
+      piezoKwh: number;
+    },
+    previous: {
+      footsteps: number;
+      kwh: number;
+      dynamoKwh: number;
+      piezoKwh: number;
+    },
     deltaLabel: string,
   ) => ({
     label,
+    footsteps: current.footsteps,
     kwh: current.kwh,
+    dynamoKwh: current.dynamoKwh,
+    piezoKwh: current.piezoKwh,
     comparison: `${previous.kwh.toFixed(2)} kWh ${deltaLabel}`,
     delta:
       previous.kwh === 0
@@ -1244,7 +1390,7 @@ export default function HomeScreen() {
           ? "0.0%"
           : "New"
         : `${(((current.kwh - previous.kwh) / previous.kwh) * 100).toFixed(1)}%`,
-    detail: `${current.footsteps.toLocaleString()} steps recorded`,
+    detail: `${current.footsteps.toLocaleString()} steps · Dynamo ${current.dynamoKwh.toFixed(3)} kWh · Piezo ${(current.piezoKwh * 1_000_000).toFixed(3)} mWh`,
     deltaLabel,
   });
 
@@ -1303,6 +1449,20 @@ export default function HomeScreen() {
   };
 
   const selectedGeneration = generationData[consumptionRange];
+  const stats = [
+    {
+      label: "Voltage",
+      value: readTelemetryNumber(displayVoltage) ?? 0,
+      decimals: 2,
+      unit: "V",
+    },
+    { label: "Power", value: livePower ?? 0, unit: "W" },
+    {
+      label: "Footsteps",
+      value: selectedGeneration.footsteps.toLocaleString(),
+      unit: "Steps",
+    },
+  ];
   const generationTrendStart =
     consumptionRange === "today"
       ? todayStart
@@ -1505,6 +1665,7 @@ export default function HomeScreen() {
               activeAccent={activeAccent}
               activeOrangeDark={activeOrangeDark}
               batteryPct={displayedBatteryPct}
+              todayTileGenerationWh={generationData.today.kwh * 1000}
               displayVoltage={displayVoltage}
               batteryVoltage={batteryVoltage}
               batteryCurrent={batteryCurrent}

@@ -60,6 +60,7 @@ import { StatIllustration, type StatIllustrationKind } from "./stat-illustration
 import { st } from "./home-styles";
 
 const AnimatedPath = Animated.createAnimatedComponent(Path);
+const NOMINAL_BATTERY_CAPACITY_WH = 768;
 
 function formatWeatherDate(date: string): string {
   const match = date.match(/^\d{4}-(\d{2})-(\d{2})$/);
@@ -559,6 +560,8 @@ export type ConsumptionRange = "today" | "7days" | "month";
 export type ConsumptionEntry = {
   label: string;
   kwh: number;
+  dynamoKwh: number;
+  piezoKwh: number;
   comparison: string;
   delta: string;
   detail: string;
@@ -580,6 +583,7 @@ type Props = {
   activeAccent: string;
   activeOrangeDark: string;
   batteryPct: number | null;
+  todayTileGenerationWh: number;
   displayVoltage: string;
   batteryVoltage: number | null;
   batteryCurrent: number | null;
@@ -613,7 +617,7 @@ type Props = {
   activeTile?: number | null;
   onOpenHeatmap?: () => void;
   zones?: DashboardZone[];
-  onZoneToggle?: (zoneId: string) => void;
+  onZoneToggle?: (zoneId: string) => void | Promise<void>;
   smokeDetected?: boolean;
 };
 export function DashboardStats({
@@ -626,6 +630,7 @@ export function DashboardStats({
   activeAccent,
   activeOrangeDark,
   batteryPct,
+  todayTileGenerationWh,
   displayVoltage,
   batteryVoltage,
   batteryCurrent,
@@ -726,7 +731,7 @@ export function DashboardStats({
   zoneToggleRef.current = onZoneToggle;
   const onToggleRoom = React.useCallback((index: number) => {
     const zone = zonesRef.current[index];
-    if (zone) zoneToggleRef.current?.(zone.id);
+    if (zone) return zoneToggleRef.current?.(zone.id);
   }, []);
   const maxGeneration = Math.max(...generationTrend, 0);
   const generationPoints = generationTrend.map((value, index) => {
@@ -753,6 +758,11 @@ export function DashboardStats({
   const safeBatteryPct = hasBatteryReading
     ? Math.min(100, Math.max(0, batteryPct))
     : 0;
+  const estimatedFootstepPct =
+    (Math.max(0, todayTileGenerationWh) / NOMINAL_BATTERY_CAPACITY_WH) * 100;
+  const batteryPctWithFootstepEstimate = hasBatteryReading
+    ? Math.min(100, safeBatteryPct + estimatedFootstepPct)
+    : null;
   const voltageNumber = Number(displayVoltage);
   const safeVoltage = Number.isFinite(voltageNumber)
     ? voltageNumber.toFixed(2)
@@ -959,6 +969,30 @@ export function DashboardStats({
                         {energyUnit}
                       </Text>
                     </View>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: c.muted,
+                        fontSize: scale(8),
+                        marginTop: scale(2),
+                      }}
+                    >
+                      Dynamo{" "}
+                      {formatTelemetryValue(
+                        isActive
+                          ? energyUnit === "Wh"
+                            ? selectedConsumption.dynamoKwh * 1000
+                            : selectedConsumption.dynamoKwh
+                          : 0,
+                        energyUnit === "Wh" ? 3 : 6,
+                      )}{" "}
+                      {energyUnit} · Piezo{" "}
+                      {formatTelemetryValue(
+                        isActive ? selectedConsumption.piezoKwh * 1_000_000 : 0,
+                        3,
+                      )}{" "}
+                      mWh
+                    </Text>
                       </View>
                     </View>
                   </View>
@@ -971,12 +1005,9 @@ export function DashboardStats({
                       />
                       <View>
                         <Text style={[st.hsBatteryValue, { color: c.text }]}>
-                          {batteryPct !== null
-                            ? `${Math.floor(batteryPct)}%`
+                          {batteryPctWithFootstepEstimate !== null
+                            ? `${batteryPctWithFootstepEstimate.toFixed(2)}%`
                             : "--%"}
-                        </Text>
-                        <Text style={[st.hsBatteryLabel, { color: c.muted }]}>
-                          Battery charge
                         </Text>
                       </View>
                     </View>
@@ -1144,14 +1175,6 @@ export function DashboardStats({
                 <View style={st.batteryCardIndicator}>
                   {isBatteryMode && (
                     <>
-                      <Text
-                        style={[
-                          st.batteryCardLevelLabel,
-                          { color: c.accent },
-                        ]}
-                      >
-                        Battery charge
-                      </Text>
                       <View style={st.batteryCardValueRow}>
                         <Text
                           style={[
@@ -1159,7 +1182,7 @@ export function DashboardStats({
                             { color: batteryCardInk },
                           ]}
                         >
-                          {Math.floor(safeBatteryPct)}
+                          {batteryPctWithFootstepEstimate?.toFixed(2) ?? "--"}
                         </Text>
                         <Text
                           style={[
@@ -1170,6 +1193,23 @@ export function DashboardStats({
                           %
                         </Text>
                       </View>
+                      <Text
+                        numberOfLines={1}
+                        accessibilityLabel={
+                          batteryPctWithFootstepEstimate === null
+                            ? `Battery reading unavailable. Estimated footstep generation today is ${estimatedFootstepPct.toFixed(2)} percent of battery capacity.`
+                            : `Battery reading plus estimated footstep generation today is ${batteryPctWithFootstepEstimate.toFixed(2)} percent. Footstep generation is estimated at ${estimatedFootstepPct.toFixed(2)} percent of battery capacity.`
+                        }
+                        style={{
+                          color: batteryCardMutedInk,
+                          fontSize: scale(7),
+                          fontFamily: fonts.medium,
+                          marginTop: scale(2),
+                          textAlign: "right",
+                        }}
+                      >
+                        Steps today +{estimatedFootstepPct.toFixed(2)}% est.
+                      </Text>
                     </>
                   )}
                   <Text

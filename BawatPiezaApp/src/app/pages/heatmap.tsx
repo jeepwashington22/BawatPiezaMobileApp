@@ -62,6 +62,7 @@ type KineticLog = {
   avgV: string;
   powerW: string;
   energyJ: string;
+  piezoPowerMw?: string;
 };
 
 type HubTelemetry = {
@@ -73,10 +74,19 @@ type HubTelemetry = {
   batPct: number;
 };
 
-function createTiles(count: number): TileDatum[] {
+function createTiles(count: number, logs: KineticLog[]): TileDatum[] {
+  const stepsByTile = new Map<number, number>();
+  for (const log of logs) {
+    const tileId = Number(log.tile.match(/\d+/)?.[0]);
+    if (Number.isSafeInteger(tileId) && tileId > 0 && tileId <= count) {
+      stepsByTile.set(tileId, (stepsByTile.get(tileId) ?? 0) + 1);
+    }
+  }
+  const maxSteps = Math.max(0, ...stepsByTile.values());
+
   return Array.from({ length: count }, (_, index) => {
     const id = index + 1;
-    const traffic = id === 1 ? 0.92 : 0.01 + ((id * 17) % 5) / 100;
+    const traffic = maxSteps > 0 ? (stepsByTile.get(id) ?? 0) / maxSteps : 0;
     return { id, label: `Tile ${id}`, traffic };
   });
 }
@@ -116,6 +126,7 @@ const REMINDERS = [
 
 const LOGS_STORAGE_KEY = "bawatpieza_kinetic_logs";
 const KINETIC_LOGS_PAGE_SIZE = 10;
+const KINETIC_LOGS_FETCH_PAGE_SIZE = 1000;
 
 /* --------------------------------- helper --------------------------------- */
 
@@ -210,6 +221,7 @@ export default function HeatmapScreen() {
   const [installedTileCount, setInstalledTileCount] = useState(0);
   const [tileSetupLoaded, setTileSetupLoaded] = useState(false);
   const [systemDataLoaded, setSystemDataLoaded] = useState(false);
+  const [systemDataReloadKey, setSystemDataReloadKey] = useState(0);
   const [maintenanceTiles, setMaintenanceTiles] = useState<MaintenanceTile[]>([]);
   const [liveTelemetry, setLiveTelemetry] = useState<HubTelemetry | null>(null);
   const [selectedLog, setSelectedLog] = useState<KineticLog | null>(null);
@@ -232,11 +244,11 @@ export default function HeatmapScreen() {
   }, []);
   const tiles = useMemo(
     () =>
-      createTiles(installedTileCount).map((tile, index) => ({
+      createTiles(installedTileCount, kineticLogs).map((tile, index) => ({
         ...tile,
         healthStatus: maintenanceTiles[index]?.health_status ?? "unknown",
       })),
-    [installedTileCount, maintenanceTiles],
+    [installedTileCount, kineticLogs, maintenanceTiles],
   );
   const kineticLogPageCount = Math.max(
     1,
@@ -353,17 +365,30 @@ export default function HeatmapScreen() {
         }
 
         // 2. Fetch Live Log Records from Supabase
-        let query = supabase
-          .from("kinetic_logs")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .limit(50);
-        if (hubId) query = query.eq("hub_id", hubId);
-        const { data, error } = await query;
+        const allRows = [];
+        let offset = 0;
+        while (true) {
+          let query = supabase
+            .from("kinetic_logs")
+            .select("*")
+            .order("created_at", { ascending: false })
+            .order("id", { ascending: false });
+          if (hubId) query = query.eq("hub_id", hubId);
+          const { data, error } = await query.range(
+            offset,
+            offset + KINETIC_LOGS_FETCH_PAGE_SIZE - 1,
+          );
+          if (error) throw error;
 
-        if (data && !error && data.length > 0) {
+          const rows = data ?? [];
+          allRows.push(...rows);
+          if (rows.length < KINETIC_LOGS_FETCH_PAGE_SIZE) break;
+          offset += rows.length;
+        }
+
+        if (allRows.length > 0) {
           const seenEvents = new Set<string>();
-          const uniqueRows = data.filter((item) => {
+          const uniqueRows = allRows.filter((item) => {
             if (typeof item.event_id !== "string" || !item.event_id) return true;
             const eventKey = `${item.hub_id}:${item.event_id}`;
             if (seenEvents.has(eventKey)) return false;
@@ -383,6 +408,10 @@ export default function HeatmapScreen() {
             avgA: formatNum(item.avg_a, 3),
             powerW: formatNum(item.power_w, 3),
             energyJ: formatNum(item.energy_j, 4),
+            piezoPowerMw:
+              item.piezo_power_mw == null
+                ? "—"
+                : formatNum(item.piezo_power_mw, 3),
           }));
           if (cancelled) return;
           setKineticLogs(dbLogs);
@@ -397,6 +426,17 @@ export default function HeatmapScreen() {
         }
       } catch (error) {
         console.error("Failed to load system data", error);
+        try {
+          const stored = await AsyncStorage.getItem(LOGS_STORAGE_KEY);
+          if (stored && !cancelled) {
+            setKineticLogs(JSON.parse(stored));
+          }
+        } catch (cacheError) {
+          console.error(
+            "[heatmap] failed to load cached kinetic logs",
+            cacheError,
+          );
+        }
       } finally {
         if (!cancelled) setSystemDataLoaded(true);
       }
@@ -406,7 +446,7 @@ export default function HeatmapScreen() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [systemDataReloadKey]);
 
   // === ARCHIVE LOGS (CLEAR ACTIVE LIST & SUPABASE DATABASE) ===
   const archiveKineticLogs = useCallback(async () => {
@@ -520,11 +560,15 @@ export default function HeatmapScreen() {
               avgA: formatNum(data.avg_a, 3),
               powerW: formatNum(data.avg_w, 3),
               energyJ: formatNum(data.joules, 4),
+              piezoPowerMw:
+                data.piezo_power_mw == null
+                  ? "—"
+                  : formatNum(data.piezo_power_mw, 3),
             };
 
             setKineticLogs((prev) => {
               if (prev.some((log) => log.id === newStep.id)) return prev;
-              const updated = [newStep, ...prev].slice(0, 50);
+              const updated = [newStep, ...prev];
               AsyncStorage.setItem(
                 LOGS_STORAGE_KEY,
                 JSON.stringify(updated),
@@ -586,6 +630,8 @@ export default function HeatmapScreen() {
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
+    setSystemDataLoaded(false);
+    setSystemDataReloadKey((key) => key + 1);
     connectMQTT();
   }, [connectMQTT]);
 
@@ -969,7 +1015,7 @@ export default function HeatmapScreen() {
                             <Text
                               style={[styles.metricLabel, { color: c.orange }]}
                             >
-                              Watts
+                              Dynamo W
                             </Text>
                           </View>
                           <View style={styles.metricItem}>
@@ -984,6 +1030,15 @@ export default function HeatmapScreen() {
                               Joules
                             </Text>
                           </View>
+                        </View>
+
+                        <View style={styles.detailRow}>
+                          <Text style={[styles.detailLabel, { color: c.textSoft }]}>
+                            Estimated piezo generation per step
+                          </Text>
+                          <Text style={[styles.detailValue, { color: "#22C55E" }]}>
+                            {log.piezoPowerMw ? `${log.piezoPowerMw} mW` : "—"}
+                          </Text>
                         </View>
 
                         {/* Breakdown Action Link */}
@@ -1294,10 +1349,19 @@ export default function HeatmapScreen() {
 
                 <View style={styles.detailRow}>
                   <Text style={[styles.detailLabel, { color: c.textSoft }]}>
-                    Calculated Power Output
+                    Dynamo Power Output
                   </Text>
                   <Text style={[styles.detailValue, { color: c.orange }]}>
                     {selectedLog.powerW} W
+                  </Text>
+                </View>
+
+                <View style={styles.detailRow}>
+                  <Text style={[styles.detailLabel, { color: c.textSoft }]}>
+                    Estimated Piezo Power
+                  </Text>
+                  <Text style={[styles.detailValue, { color: "#22C55E" }]}>
+                    {selectedLog.piezoPowerMw ?? "—"} mW
                   </Text>
                 </View>
 
@@ -1312,7 +1376,7 @@ export default function HeatmapScreen() {
 
                 <View style={styles.detailRow}>
                   <Text style={[styles.detailLabel, { color: c.textSoft }]}>
-                    Total Energy Harvested
+                    Dynamo Energy
                   </Text>
                   <Text style={[styles.detailValue, { color: "#22C55E" }]}>
                     {selectedLog.energyJ} J ({selectedLogDetails.microJoules}{" "}
@@ -1322,7 +1386,7 @@ export default function HeatmapScreen() {
               </View>
 
               <View style={styles.formulaBox}>
-                <Text style={styles.formulaTitle}>Harvesting Formula:</Text>
+                <Text style={styles.formulaTitle}>Dynamo Energy Formula:</Text>
                 <Text style={[styles.formulaText, { color: c.textSoft }]}>
                   Energy (J) = Voltage ({selectedLog.avgV}V) × Current (
                   {selectedLog.avgA}A) × Time ({selectedLog.ms}ms / 1000)

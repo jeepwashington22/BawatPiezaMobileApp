@@ -696,7 +696,7 @@ export default function DeviceSetupScreen() {
         );
       }
 
-      const hubId = rawHubId.replace(/:/g, "").toLowerCase();
+      let hubId = rawHubId.replace(/:/g, "").toLowerCase();
       await AsyncStorage.setItem("bawatpieza_hub_id", hubId);
 
       console.log(
@@ -750,6 +750,7 @@ export default function DeviceSetupScreen() {
         });
       }
       const pairingResult = (await pairingResponse.json().catch(() => null)) as {
+        hub_id?: string;
         message?: string;
         error?: string;
       } | null;
@@ -759,6 +760,10 @@ export default function DeviceSetupScreen() {
             pairingResult?.error ||
             `Failed to pair device (${pairingResponse.status}).`,
         );
+      }
+      if (typeof pairingResult?.hub_id === "string" && pairingResult.hub_id.trim()) {
+        hubId = pairingResult.hub_id;
+        await AsyncStorage.setItem("bawatpieza_hub_id", hubId);
       }
 
       // Save hub configuration only after the backend confirms pairing access.

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { ScreenShell } from '../../components/screen-shell';
@@ -8,6 +8,7 @@ import { scale } from '../../components/glass-ui';
 import { useAuth } from '../../hooks/use-auth';
 import { apiFetch } from '../../lib/api';
 import { formatHubDisplayName } from '../../lib/hub-display';
+import { TileLoader } from '../../components/tile-loader';
 
 type Activity = {
   id: string;
@@ -19,6 +20,7 @@ type Activity = {
 };
 
 type HistoryRange = 'day' | 'week' | 'month' | 'year' | 'all';
+type EnergyUnit = 'Wh' | 'kWh';
 type EnergyHistoryBreakdown = Record<string, unknown> & {
   label?: string;
   date?: string;
@@ -42,6 +44,19 @@ type EnergyHistoryRow = {
   batteryKwh: number;
   gridKwh: number;
 };
+
+function formatEnergyValue(kwh: number, unit: EnergyUnit) {
+  const value = unit === 'Wh' ? kwh * 1000 : kwh;
+  const maximumFractionDigits = unit === 'Wh' ? 3 : 6;
+  if (value > 0 && Math.round(value * 10 ** maximumFractionDigits) === 0) {
+    return `<${unit === 'Wh' ? '0.001' : '0.000001'}`;
+  }
+  return value.toLocaleString(undefined, { maximumFractionDigits });
+}
+
+function formatEnergy(kwh: number, unit: EnergyUnit) {
+  return `${formatEnergyValue(kwh, unit)} ${unit}`;
+}
 
 function positiveNumber(value: unknown) {
   const parsed = Number(value);
@@ -233,7 +248,9 @@ export default function ActivityScreen() {
           </View>
           <View style={styles.listCard}>
             {loading ? (
-              <View style={styles.loadingWrap}><ActivityIndicator color="#F97316" /><Text style={styles.emptyText}>Loading power-mode audit...</Text></View>
+              <View style={styles.loadingWrap}>
+                <TileLoader label="Loading power-mode audit..." size="sm" />
+              </View>
             ) : loadError ? (
               <Text style={styles.errorText}>{loadError}</Text>
             ) : activities.length ? activities.map((activity, index) => {
@@ -270,6 +287,7 @@ function HistoryLog({
 }) {
   const { session } = useAuth();
   const [range, setRange] = useState<HistoryRange>('month');
+  const [energyUnit, setEnergyUnit] = useState<EnergyUnit>('Wh');
   const [selectedDate, setSelectedDate] = useState(() => dateKey(new Date()));
   const [history, setHistory] = useState<EnergyHistoryData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -453,7 +471,7 @@ function HistoryLog({
 
   const summary = useMemo(() => {
     if (!history) return { batteryKwh: 0, gridKwh: 0 };
-    if (range !== 'week') {
+    if (range === 'day' || range === 'all') {
       return { batteryKwh: history.batteryKwh, gridKwh: history.gridKwh };
     }
     return historyRows.reduce(
@@ -530,17 +548,15 @@ function HistoryLog({
     0,
     ...historyRows.map((row) => row.batteryKwh + row.gridKwh),
   );
-  const formatKwh = (value: number) =>
-    `${value.toLocaleString(undefined, { maximumFractionDigits: 3 })} kWh`;
-
   const shareCsv = async () => {
+    const unitLabel = energyUnit;
     const csvRows = [
-      ['Date', 'Battery kWh', 'Grid kWh', 'Total kWh'],
+      ['Date', `Battery ${unitLabel}`, `Grid ${unitLabel}`, `Total ${unitLabel}`],
       ...historyRows.map((row) => [
         row.label,
-        row.batteryKwh.toFixed(3),
-        row.gridKwh.toFixed(3),
-        (row.batteryKwh + row.gridKwh).toFixed(3),
+        formatEnergyValue(row.batteryKwh, energyUnit),
+        formatEnergyValue(row.gridKwh, energyUnit),
+        formatEnergyValue(row.batteryKwh + row.gridKwh, energyUnit),
       ]),
     ];
     const csv = csvRows
@@ -625,10 +641,37 @@ function HistoryLog({
         </Pressable>
       </View>
 
+      <View style={styles.unitFilterRow}>
+        <Text style={styles.unitFilterLabel}>ENERGY UNIT</Text>
+        <View style={styles.unitToggle}>
+          {(['Wh', 'kWh'] as const).map((unit) => (
+            <Pressable
+              key={unit}
+              onPress={() => setEnergyUnit(unit)}
+              style={[
+                styles.unitOption,
+                energyUnit === unit && styles.unitOptionSelected,
+              ]}
+              accessibilityRole="radio"
+              accessibilityState={{ selected: energyUnit === unit }}
+              accessibilityLabel={`Show energy in ${unit}`}
+            >
+              <Text
+                style={[
+                  styles.unitOptionText,
+                  energyUnit === unit && styles.unitOptionTextSelected,
+                ]}
+              >
+                {unit}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      </View>
+
       {loading ? (
         <View style={styles.historyLoading}>
-          <ActivityIndicator color="#F97316" />
-          <Text style={styles.emptyText}>Loading energy history...</Text>
+          <TileLoader label="Loading energy history..." size="sm" />
         </View>
       ) : loadError ? (
         <View style={styles.historyMessage}>
@@ -638,11 +681,15 @@ function HistoryLog({
         <>
           <View style={styles.metricRow}>
             <View style={styles.historyMetric}>
-              <Text style={styles.batteryValue}>{formatKwh(summary.batteryKwh)}</Text>
+              <Text style={styles.batteryValue}>
+                {formatEnergy(summary.batteryKwh, energyUnit)}
+              </Text>
               <Text style={styles.metricLabel}>Battery Energy</Text>
             </View>
             <View style={styles.historyMetric}>
-              <Text style={styles.gridValue}>{formatKwh(summary.gridKwh)}</Text>
+              <Text style={styles.gridValue}>
+                {formatEnergy(summary.gridKwh, energyUnit)}
+              </Text>
               <Text style={styles.metricLabel}>Grid Energy</Text>
             </View>
           </View>
@@ -718,10 +765,14 @@ function HistoryLog({
             {historyRows.length ? historyRows.map((row) => (
               <View key={row.key} style={styles.tableRow}>
                 <Text style={styles.weekCell}>{row.label}</Text>
-                <Text style={styles.tableCell}>{row.batteryKwh.toFixed(2)}</Text>
-                <Text style={styles.tableCell}>{row.gridKwh.toFixed(2)}</Text>
                 <Text style={styles.tableCell}>
-                  {(row.batteryKwh + row.gridKwh).toFixed(2)}
+                  {formatEnergyValue(row.batteryKwh, energyUnit)}
+                </Text>
+                <Text style={styles.tableCell}>
+                  {formatEnergyValue(row.gridKwh, energyUnit)}
+                </Text>
+                <Text style={styles.tableCell}>
+                  {formatEnergyValue(row.batteryKwh + row.gridKwh, energyUnit)}
                 </Text>
               </View>
             )) : (
@@ -730,7 +781,7 @@ function HistoryLog({
               </Text>
             )}
             {historyRows.length ? (
-              <Text style={styles.tableUnit}>Values in kWh</Text>
+              <Text style={styles.tableUnit}>Values in {energyUnit}</Text>
             ) : null}
           </View>
 
@@ -789,6 +840,13 @@ const makeStyles = (c: ThemeColors) => StyleSheet.create({
   rangeText: { color: c.muted, fontSize: scale(9), fontFamily: fonts.bold },
   rangeSelected: { color: '#F97316' },
   historyPeriod: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: scale(8) },
+  unitFilterRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: scale(8) },
+  unitFilterLabel: { color: c.muted, fontSize: scale(8), letterSpacing: 0.8, fontFamily: fonts.bold },
+  unitToggle: { flexDirection: 'row', alignItems: 'center', gap: scale(3), backgroundColor: c.surface, borderRadius: scale(9), padding: scale(3) },
+  unitOption: { minWidth: scale(40), alignItems: 'center', paddingHorizontal: scale(8), paddingVertical: scale(5), borderRadius: scale(7) },
+  unitOptionSelected: { backgroundColor: 'rgba(249,115,22,0.14)' },
+  unitOptionText: { color: c.muted, fontSize: scale(9), fontFamily: fonts.bold },
+  unitOptionTextSelected: { color: '#F97316' },
   periodButton: { width: scale(34), height: scale(32), alignItems: 'center', justifyContent: 'center', borderRadius: scale(8), backgroundColor: c.surface },
   periodButtonDisabled: { opacity: 0.5 },
   metricRow: { flexDirection: 'row', gap: scale(8), marginBottom: scale(10) },

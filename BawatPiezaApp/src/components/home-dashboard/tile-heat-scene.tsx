@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Animated,
   Easing,
   Pressable,
   View,
+  type DimensionValue,
 } from "react-native";
 import Svg, { Circle, G, Line, Path, Polygon, Text as SvgText, TSpan } from "react-native-svg";
 import { AppText as Text } from "../app-text";
@@ -190,7 +192,7 @@ type Face = {
   lod?: boolean; // detail: hidden while rotating
   anim?: any;
   overlay?: { fill: string; opacity: number };
-  onPress?: () => void;
+  onPressIn?: () => void;
 };
 type LineItem = { a: V3; b: V3; stroke: string; w: number; opacity?: number };
 type Sprite = {
@@ -516,13 +518,92 @@ type Props = {
   gridVoltage?: number | null;
   gridPower?: number | null;
   /** tap on a room's in-scene switch (index matches `bulbs` / `roomNames`) */
-  onToggleRoom?: (index: number) => void;
+  onToggleRoom?: (index: number) => void | Promise<void>;
   roomSwitchDisabled?: boolean;
   /** reference-style data callouts (leader lines + readouts) around the scene */
   callouts?: SceneCallouts;
   /** active holiday: "christmas" turns the scenery trees into Christmas trees */
   holiday?: HolidayKind | null;
 };
+
+const RoomLightSwitch = React.memo(function RoomLightSwitch({
+  on,
+  disabled,
+  label,
+  left,
+  top,
+  trackColor,
+  index,
+  onToggleRoom,
+}: {
+  on: boolean;
+  disabled: boolean;
+  label: string;
+  left: DimensionValue;
+  top: DimensionValue;
+  trackColor: string;
+  index: number;
+  onToggleRoom?: Props["onToggleRoom"];
+}) {
+  const [pendingCount, setPendingCount] = useState(0);
+  const pending = pendingCount > 0;
+  const TW = scale(26);
+  const TH = scale(14);
+  const K = scale(10);
+  const PADK = (TH - K) / 2;
+
+  const handlePress = async () => {
+    setPendingCount((count) => count + 1);
+    try {
+      await onToggleRoom?.(index);
+    } finally {
+      setPendingCount((count) => Math.max(0, count - 1));
+    }
+  };
+
+  return (
+    <Pressable
+      disabled={disabled}
+      onPress={() => void handlePress()}
+      hitSlop={scale(8)}
+      accessibilityRole="switch"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: on, disabled }}
+      style={{
+        position: "absolute",
+        left,
+        top,
+        marginLeft: -TW / 2,
+      }}
+    >
+      <View
+        style={{
+          width: TW,
+          height: TH,
+          borderRadius: TH / 2,
+          justifyContent: "center",
+          alignItems: pending ? "center" : undefined,
+          opacity: disabled ? 0.5 : 1,
+          backgroundColor: on ? BRAND_ORANGE : trackColor,
+        }}
+      >
+        {pending ? (
+          <ActivityIndicator color="#FFFFFF" size={10} />
+        ) : (
+          <View
+            style={{
+              width: K,
+              height: K,
+              borderRadius: K / 2,
+              backgroundColor: "#FFFFFF",
+              marginLeft: on ? TW - K - PADK : PADK,
+            }}
+          />
+        )}
+      </View>
+    </Pressable>
+  );
+});
 
 export function TileHeatScene({
   mode,
@@ -679,7 +760,7 @@ export function TileHeatScene({
     roomList.forEach((on, i) => {
       Animated.timing(lampAnims.current[i], {
         toValue: on ? 1 : 0,
-        duration: 260,
+        duration: 180,
         useNativeDriver: false,
       }).start();
     });
@@ -884,7 +965,7 @@ export function TileHeatScene({
       sw: selectedCell === k ? 1.6 : 0.5,
       overlay: pressed ? { fill: "#FFFFFF", opacity: 0.35 } : undefined,
       pts: tri.map(([x, y]) => [x, y, zt] as V3),
-      onPress: () => triggerRef.current(k),
+      onPressIn: () => triggerRef.current(k),
     });
     if (pressed) {
       faces.push({
@@ -1656,14 +1737,14 @@ export function TileHeatScene({
           stroke={f.stroke}
           strokeWidth={f.sw}
           strokeDasharray={f.dash}
-          onPress={f.onPress}
+          onPressIn={f.onPressIn}
         />
         {ov && (
           <Polygon
             points={points}
             fill={ov.fill}
             fillOpacity={ov.opacity}
-            onPress={f.onPress}
+            onPressIn={f.onPressIn}
           />
         )}
       </React.Fragment>
@@ -1996,51 +2077,22 @@ export function TileHeatScene({
         const [lx, ly] = pr([(r.x0 + r.x1) / 2, r.y0, CEIL_Z + 0.2]);
         const on = !!roomList[i];
         const off = roomSwitchDisabled || !isHubOnline || !onToggleRoom;
-        const TW = scale(26);
-        const TH = scale(14);
-        const K = scale(10);
-        const PADK = (TH - K) / 2;
         return (
-          <Pressable
+          <RoomLightSwitch
             key={`sw${i}`}
+            on={on}
             disabled={off}
-            onPress={() => onToggleRoom?.(i)}
-            hitSlop={scale(8)}
-            accessibilityRole="switch"
-            accessibilityLabel={`${roomNames[i] || `Room ${i + 1}`} light`}
-            accessibilityState={{ checked: on, disabled: off }}
-            style={{
-              position: "absolute",
-              left: `${(lx / VB_W) * 100}%`,
-              top: `${((ly + 3 + TOP) / VBH) * 100}%`,
-              marginLeft: -TW / 2,
-            }}
-          >
-            <View
-              style={{
-                width: TW,
-                height: TH,
-                borderRadius: TH / 2,
-                justifyContent: "center",
-                opacity: off ? 0.5 : 1,
-                backgroundColor: on
-                  ? BRAND_ORANGE
-                  : dark
-                    ? "rgba(255,255,255,0.28)"
-                    : "rgba(10,42,74,0.22)",
-              }}
-            >
-              <View
-                style={{
-                  width: K,
-                  height: K,
-                  borderRadius: K / 2,
-                  backgroundColor: "#FFFFFF",
-                  marginLeft: on ? TW - K - PADK : PADK,
-                }}
-              />
-            </View>
-          </Pressable>
+            label={`${roomNames[i] || `Room ${i + 1}`} light`}
+            left={`${(lx / VB_W) * 100}%`}
+            top={`${((ly + 3 + TOP) / VBH) * 100}%`}
+            trackColor={
+              dark
+                ? "rgba(255,255,255,0.28)"
+                : "rgba(10,42,74,0.22)"
+            }
+            index={i}
+            onToggleRoom={onToggleRoom}
+          />
         );
       })}
 

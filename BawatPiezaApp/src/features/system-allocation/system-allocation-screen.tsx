@@ -58,7 +58,7 @@ type RoomSchedule = Omit<AllocationRoomInput, "watts"> & {
 
 type HubTelemetry = {
   sequence: number;
-  gridWatts: number | null;
+  loadWatts: number | null;
   batteryPct: number | null;
   powerMode: string | null;
   safetyAlarm: boolean;
@@ -79,6 +79,9 @@ class PowerModeRequiredError extends Error {}
 
 const DEFAULT_HIGH_WEIGHT_PERCENT = 70;
 const DEFAULT_INVERTER_EFFICIENCY = 1;
+const WATT_SCAN_SAMPLE_COUNT = 8;
+const WATT_SCAN_SETTLE_MS = 4000;
+const WATT_SCAN_READ_TIMEOUT_MS = 30_000;
 export const SAFE_BATTERY_RESERVE_PERCENT = 20;
 const TELEMETRY_TOPIC_PREFIX = "bawatpieza/devices";
 const COMMAND_TOPIC_PREFIX = "bawatpieza/devices";
@@ -192,14 +195,18 @@ function parseStartTimeFromInput(value: string): string | null {
   return `${String(hours).padStart(2, "0")}:${match[2]}`;
 }
 
-function averagePower(samples: HubTelemetry[]) {
+function medianPower(samples: HubTelemetry[]) {
   const values = samples
-    .map((sample) => sample.gridWatts)
+    .map((sample) => sample.loadWatts)
     .filter((value): value is number => value !== null);
   if (values.length === 0) {
     throw new Error("The hub has not reported a valid PZEM power reading.");
   }
-  return values.reduce((total, value) => total + value, 0) / values.length;
+  values.sort((first, second) => first - second);
+  const middle = Math.floor(values.length / 2);
+  return values.length % 2 === 0
+    ? (values[middle - 1] + values[middle]) / 2
+    : values[middle];
 }
 
 function wait(milliseconds: number) {
@@ -487,7 +494,7 @@ export function SystemAllocationScreen({
   }, []);
 
   const waitForReadings = useCallback(
-    (afterSequence: number, count: number) =>
+    (afterSequence: number, count: number, timeoutMs = 15_000) =>
       new Promise<HubTelemetry[]>((resolve, reject) => {
       let completed = false;
       const finish = (callback: () => void) => {
@@ -501,7 +508,7 @@ export function SystemAllocationScreen({
         const samples = telemetryRef.current
           .filter(
             (sample) =>
-              sample.sequence > afterSequence && sample.gridWatts !== null,
+              sample.sequence > afterSequence && sample.loadWatts !== null,
           )
           .slice(0, count);
         if (samples.length >= count) {
@@ -516,7 +523,7 @@ export function SystemAllocationScreen({
             ),
           ),
         );
-      }, 15_000);
+      }, timeoutMs);
       telemetryWaitersRef.current.add(check);
       check();
       }),
@@ -580,7 +587,7 @@ export function SystemAllocationScreen({
         }
         const reading: HubTelemetry = {
           sequence: ++telemetrySequenceRef.current,
-          gridWatts: readNumber(payload.grid_w),
+          loadWatts: readNumber(payload.grid_w),
           batteryPct: readNumber(payload.bat_pct),
           powerMode: readPowerMode(payload.power_mode),
           safetyAlarm:
@@ -854,11 +861,15 @@ export function SystemAllocationScreen({
           waitForRelayState(room.channel, false, allOffSequence),
         ),
       );
-      await wait(1000);
+      await wait(WATT_SCAN_SETTLE_MS);
       setStatus("Measuring all-off power baseline...");
       const baselineSequence = telemetrySequenceRef.current;
-      const baseline = averagePower(
-        await waitForReadings(baselineSequence, 3),
+      const baseline = medianPower(
+        await waitForReadings(
+          baselineSequence,
+          WATT_SCAN_SAMPLE_COUNT,
+          WATT_SCAN_READ_TIMEOUT_MS,
+        ),
       );
       setScanProgress(25);
 
@@ -871,11 +882,17 @@ export function SystemAllocationScreen({
         const relayOnSequence = telemetrySequenceRef.current;
         sendRelayCommand(client, hubId, room.channel, true);
         await waitForRelayState(room.channel, true, relayOnSequence);
-        await wait(1000);
-        setStatus(`Sampling PZEM power for ${room.roomName}...`);
+        await wait(WATT_SCAN_SETTLE_MS);
+        setStatus(
+          `Sampling PZEM power for ${room.roomName} (${WATT_SCAN_SAMPLE_COUNT} readings)...`,
+        );
         const roomSequence = telemetrySequenceRef.current;
-        const roomPower = averagePower(
-          await waitForReadings(roomSequence, 3),
+        const roomPower = medianPower(
+          await waitForReadings(
+            roomSequence,
+            WATT_SCAN_SAMPLE_COUNT,
+            WATT_SCAN_READ_TIMEOUT_MS,
+          ),
         );
         setStatus(`Turning off ${room.roomName}...`);
         const relayOffSequence = telemetrySequenceRef.current;

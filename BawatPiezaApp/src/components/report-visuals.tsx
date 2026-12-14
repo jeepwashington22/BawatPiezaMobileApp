@@ -508,8 +508,8 @@ function axisLabel(v: number) {
   return String(+v.toFixed(2));
 }
 
-const CHART_W = 340;
-const CHART_H = 208;
+const CHART_W = 320;
+const CHART_H = 108;
 
 export function ConsumptionChart({
   points,
@@ -525,10 +525,10 @@ export function ConsumptionChart({
   gridColor: string;
 }) {
   const id = useUid();
-  const left = 38;
-  const right = 332;
-  const top = 20;
-  const bottom = 164;
+  const left = 32;
+  const right = 314;
+  const top = 14;
+  const bottom = 78;
   const plotH = bottom - top;
   const multiplier = unit === "Wh" ? 1000 : 1;
   const maxValue = Math.max(0, ...points.map((p) => Math.max(p.battery, p.grid) * multiplier));
@@ -539,9 +539,29 @@ export function ConsumptionChart({
       ? left + (index / (points.length - 1)) * (right - left)
       : (left + right) / 2;
   const yAt = (value: number) => bottom - (value * multiplier / axisMax) * plotH;
-  const labelEvery = Math.max(1, Math.ceil(points.length / 7));
-  const batteryPoints = points.map((point, index) => ({ x: xAt(index), y: yAt(point.battery) }));
-  const gridPoints = points.map((point, index) => ({ x: xAt(index), y: yAt(point.grid) }));
+  const labelEvery = Math.max(1, Math.ceil(points.length / 6));
+  const batteryPoints = points.map((point, index) => ({
+    x: xAt(index) - (points.length === 1 ? 3 : 0),
+    y: yAt(point.battery),
+  }));
+  const gridPoints = points.map((point, index) => ({
+    x: xAt(index) + (points.length === 1 ? 3 : 0),
+    y: yAt(point.grid),
+  }));
+  const batteryLinePoints =
+    points.length === 1
+      ? [
+          { x: left, y: batteryPoints[0].y },
+          { x: right, y: batteryPoints[0].y },
+        ]
+      : batteryPoints;
+  const gridLinePoints =
+    points.length === 1
+      ? [
+          { x: left, y: gridPoints[0].y },
+          { x: right, y: gridPoints[0].y },
+        ]
+      : gridPoints;
   const smoothPath = (series: { x: number; y: number }[]) => {
     if (!series.length) return "";
     return series.reduce((path, point, index) => {
@@ -562,7 +582,7 @@ export function ConsumptionChart({
       height={scale(CHART_H)}
       viewBox={`0 0 ${CHART_W} ${CHART_H}`}
       accessibilityRole="image"
-      accessibilityLabel="Line chart of battery and grid consumption"
+      accessibilityLabel="Chart comparing battery and grid consumption"
     >
       <Defs>
         <LinearGradient id={`${id}-bat-area`} x1="0" y1="0" x2="0" y2="1">
@@ -586,13 +606,20 @@ export function ConsumptionChart({
               x2={right}
               y2={y}
               stroke={gridColor}
-              strokeOpacity={index === 0 ? 0.9 : 0.58}
+              strokeOpacity={index === 0 ? 0.9 : 0.45}
               strokeWidth={index === 0 ? 1 : 0.7}
               strokeDasharray={index === 0 ? undefined : "2 5"}
               strokeLinecap="round"
             />
             {hasData ? (
-              <SvgText x={left - 8} y={y + 2.5} fill={mutedColor} fontSize={7} fontFamily={fonts.medium} textAnchor="end">
+              <SvgText
+                x={left - 7}
+                y={y + 3}
+                fill={mutedColor}
+                fontSize={8}
+                fontFamily={fonts.medium}
+                textAnchor="end"
+              >
                 {axisLabel(value)}
               </SvgText>
             ) : null}
@@ -608,15 +635,16 @@ export function ConsumptionChart({
 
       {hasData ? (
         <>
-          <Path d={areaPath(gridPoints)} fill={`url(#${id}-grid-area)`} />
-          <Path d={areaPath(batteryPoints)} fill={`url(#${id}-bat-area)`} />
-          <Path d={smoothPath(gridPoints)} fill="none" stroke={GRID} strokeWidth={2.8} strokeLinecap="round" strokeLinejoin="round" />
-          <Path d={smoothPath(batteryPoints)} fill="none" stroke={BATTERY} strokeWidth={2.8} strokeLinecap="round" strokeLinejoin="round" />
+          <Line x1={0} y1={bottom} x2={CHART_W} y2={bottom} stroke={gridColor} strokeWidth={0.8} />
+          <Path d={areaPath(gridLinePoints)} fill={`url(#${id}-grid-area)`} />
+          <Path d={areaPath(batteryLinePoints)} fill={`url(#${id}-bat-area)`} />
+          <Path d={smoothPath(gridLinePoints)} fill="none" stroke={GRID} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
+          <Path d={smoothPath(batteryLinePoints)} fill="none" stroke={BATTERY} strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" />
           {points.map((point, index) => (
             index % labelEvery === 0 || index === points.length - 1 ? (
               <G key={point.key}>
-                <Circle cx={gridPoints[index].x} cy={gridPoints[index].y} r={2.5} fill={dark ? "#111923" : WHITE} stroke={GRID} strokeWidth={1.8} />
-                <Circle cx={batteryPoints[index].x} cy={batteryPoints[index].y} r={2.5} fill={dark ? "#111923" : WHITE} stroke={BATTERY} strokeWidth={1.8} />
+                <Circle cx={gridPoints[index].x} cy={gridPoints[index].y} r={3} fill={dark ? "#111923" : WHITE} stroke={GRID} strokeWidth={1.6} />
+                <Circle cx={batteryPoints[index].x} cy={batteryPoints[index].y} r={3} fill={dark ? "#111923" : WHITE} stroke={BATTERY} strokeWidth={1.6} />
               </G>
             ) : null
           ))}
@@ -627,7 +655,7 @@ export function ConsumptionChart({
                 x={xAt(index)}
                 y={bottom + 17}
                 fill={mutedColor}
-                fontSize={7.5}
+                fontSize={8}
                 fontFamily={fonts.medium}
                 textAnchor="middle"
               >
