@@ -104,11 +104,11 @@ type EnergyAnalytics = {
   baseline_bill_without_piezo_php: number;
   breakdown: Record<string, unknown>[];
   available_years: number[];
-  utility_provider_code: string;
-  utility_provider_name: string;
-  rate_per_kwh: number;
+  utility_provider_code: string | null;
+  utility_provider_name: string | null;
+  rate_per_kwh: number | null;
   utility_logo_url: string | null;
-  utility_synced_at: string;
+  utility_synced_at: string | null;
 };
 
 function formatEnergy(kwh: number, unit: 'Wh' | 'kWh'): string {
@@ -383,24 +383,68 @@ export function ReportsRedesign() {
           { headers: { Authorization: `Bearer ${token}` }, timeoutMs: 8_000, cacheTtlMs: 0 },
         );
         const json = await response.json().catch(() => null) as
-          | (EnergyAnalytics & { ok?: boolean; message?: string; error?: string })
+          | (Omit<
+              EnergyAnalytics,
+              | 'utility_provider_code'
+              | 'utility_provider_name'
+              | 'rate_per_kwh'
+              | 'utility_logo_url'
+              | 'utility_synced_at'
+            > & {
+              ok?: boolean;
+              message?: string;
+              error?: string;
+              utility_provider_code?: unknown;
+              utility_provider_name?: unknown;
+              rate_per_kwh?: unknown;
+              utility_logo_url?: unknown;
+              utility_synced_at?: unknown;
+              active_utility_rate?: {
+                code?: unknown;
+                name?: unknown;
+                rate_per_kwh?: unknown;
+                logo_url?: unknown;
+                synced_at?: unknown;
+              } | null;
+            })
           | null;
         if (!response.ok) {
           throw new Error(json?.message ?? json?.error ?? `Analytics request failed (${response.status}).`);
         }
         if (!json) throw new Error('The analytics response was empty.');
-        if (
-          typeof json.rate_per_kwh !== 'number' ||
-          !Number.isFinite(json.rate_per_kwh) ||
-          json.rate_per_kwh <= 0 ||
-          typeof json.utility_provider_code !== 'string' ||
-          typeof json.utility_provider_name !== 'string'
-        ) {
-          throw new Error('The analytics API did not include the active utility rate. Update the backend before viewing cost estimates.');
-        }
+        const activeRate = json.active_utility_rate;
+        const rawRate = json.rate_per_kwh ?? activeRate?.rate_per_kwh;
+        const parsedRate =
+          typeof rawRate === 'number' || typeof rawRate === 'string'
+            ? Number(rawRate)
+            : Number.NaN;
+        const ratePerKwh =
+          Number.isFinite(parsedRate) && parsedRate > 0 ? parsedRate : null;
+        const readString = (value: unknown) =>
+          typeof value === 'string' && value.trim() ? value : null;
+        const normalizedAnalytics: EnergyAnalytics = {
+          ...json,
+          rate_per_kwh: ratePerKwh,
+          utility_provider_code:
+            readString(json.utility_provider_code) ??
+            readString(activeRate?.code),
+          utility_provider_name:
+            readString(json.utility_provider_name) ??
+            readString(activeRate?.name),
+          utility_logo_url:
+            readString(json.utility_logo_url) ??
+            readString(activeRate?.logo_url),
+          utility_synced_at:
+            readString(json.utility_synced_at) ??
+            readString(activeRate?.synced_at),
+        };
         if (!cancelled) {
-          setAnalytics(json);
-          setAnalyticsError(null);
+          setAnalytics(normalizedAnalytics);
+          setAnalyticsError(
+            ratePerKwh === null
+              ? 'Energy report loaded, but the backend did not provide an active utility rate. Cost estimates are unavailable.'
+              : null,
+          );
         }
       } catch (error) {
         if (!cancelled) {
@@ -527,7 +571,13 @@ export function ReportsRedesign() {
         liveWeatherReport.isDay,
       )
     : null;
-  const baselineBill = analytics?.baseline_bill_without_piezo_php ?? 0;
+  const hasActiveUtilityRate =
+    typeof analytics?.rate_per_kwh === 'number' &&
+    Number.isFinite(analytics.rate_per_kwh) &&
+    analytics.rate_per_kwh > 0;
+  const baselineBill = hasActiveUtilityRate
+    ? analytics?.baseline_bill_without_piezo_php ?? 0
+    : 0;
   const billRatio = (value: number) => (baselineBill > 0 ? value / baselineBill : 0);
   const breakdownPoints = breakdown.slice(0, 31).map((item, index) => {
       const key = String(item.date ?? item.month ?? index);
@@ -821,7 +871,7 @@ export function ReportsRedesign() {
               >
                 {analytics ? (
                   <UtilityProviderLogo
-                    code={analytics.utility_provider_code}
+                    code={analytics.utility_provider_code ?? ''}
                     logoUrl={analytics.utility_logo_url}
                     size={34}
                   />
@@ -868,7 +918,7 @@ export function ReportsRedesign() {
           <BillKpi
             kind="bill"
             label="Actual Grid Bill"
-            value={analytics ? `\u20B1${analytics.actual_grid_bill_php.toFixed(2)}` : '—'}
+            value={analytics && hasActiveUtilityRate ? `\u20B1${analytics.actual_grid_bill_php.toFixed(2)}` : '—'}
             meter={billRatio(analytics?.actual_grid_bill_php ?? 0)}
             c={c}
             dark={mode === 'dark'}
@@ -876,7 +926,7 @@ export function ReportsRedesign() {
           <BillKpi
             kind="saved"
             label="Total Bill Saved"
-            value={analytics ? `\u20B1${analytics.saved_bill_php.toFixed(2)}` : '—'}
+            value={analytics && hasActiveUtilityRate ? `\u20B1${analytics.saved_bill_php.toFixed(2)}` : '—'}
             meter={billRatio(analytics?.saved_bill_php ?? 0)}
             c={c}
             dark={mode === 'dark'}
@@ -885,7 +935,7 @@ export function ReportsRedesign() {
           <BillKpi
             kind="baseline"
             label="Baseline Bill"
-            value={analytics ? `\u20B1${baselineBill.toFixed(2)}` : '—'}
+            value={analytics && hasActiveUtilityRate ? `\u20B1${baselineBill.toFixed(2)}` : '—'}
             meter={baselineBill > 0 ? 1 : 0}
             c={c}
             dark={mode === 'dark'}
