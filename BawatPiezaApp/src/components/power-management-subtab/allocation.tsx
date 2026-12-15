@@ -1497,9 +1497,7 @@ export function Allocation({
                 : (hardwareTestSettings?.enabled
                     ? hardwareTestSettings.battery_percentage
                     : latestBatterySoc) <= RESERVED_POOL_PERCENTAGE
-                  ? hardwareTestSettings?.enabled
-                    ? "The simulated battery is at or below the 20% safe reserve. Room relays were not started."
-                    : "The hub battery is at or below the 20% safe reserve. Room relays were not started."
+                  ? "The battery is at or below the 20% safe reserve. Room relays were not started."
                   : `The hub confirmed battery mode but did not confirm these rooms on: ${channelsToPower
                       .filter((channel) => !confirmedChannels.has(channel.channel))
                       .map((channel) => channel.roomName)
@@ -1678,7 +1676,7 @@ export function Allocation({
               }
               if (Math.abs(runtimeSocPercent - runtimeBasisSocPercent) >= 0.1) {
                 setAllocationStatus(
-                  `${hardwareTestSettings?.enabled ? "Simulated" : "Live"} battery charge changed to ${runtimeSocPercent.toFixed(1)}%. Recalculating runtimes before turning on the bulbs...`,
+                  `Battery charge changed to ${runtimeSocPercent.toFixed(1)}%. Recalculating runtimes before turning on the bulbs...`,
                 );
                 const refreshClockNow = getApplicationDate(
                   hardwareTestSettings,
@@ -3349,21 +3347,11 @@ export function Allocation({
                     % battery.
                   </Text>
                   <Text style={[styles.cardCopy, { color: c.text }]}>
-                    {hardwareTestSettings?.enabled
-                      ? "Current simulated battery: "
-                      : "Current live battery: "}
+                    Current battery:{" "}
                     {allocationBatteryPct === null
                       ? "unavailable"
                       : `${allocationBatteryPct.toFixed(1)}%`}
                   </Text>
-                  {hardwareTestSettings?.enabled ? (
-                    <Text style={[styles.cardCopy, { color: c.text }]}>
-                      Live hub reading:{" "}
-                      {batteryPct === null
-                        ? "unavailable"
-                        : `${batteryPct.toFixed(1)}%`}
-                    </Text>
-                  ) : null}
                   {pendingAllocationSummary.rooms.map((room) => (
                     <Text
                       key={room.channel}

@@ -493,7 +493,7 @@ export default function HomeScreen() {
     void loadHardwareTestSettings();
     const interval = setInterval(() => {
       if (active) void loadHardwareTestSettings();
-    }, 10_000);
+    }, 2_000);
 
     return () => {
       active = false;
@@ -1555,44 +1555,6 @@ export default function HomeScreen() {
                 </Text>
               </View>
             </View>
-            {hardwareTestSettings?.enabled && (
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: scale(8),
-                  marginHorizontal: scale(10),
-                  marginTop: scale(10),
-                  paddingHorizontal: scale(12),
-                  paddingVertical: scale(10),
-                  borderRadius: scale(12),
-                  borderWidth: 1,
-                  borderColor: c.line,
-                  backgroundColor: c.surface,
-                }}
-              >
-                <View
-                  style={{
-                    width: scale(30),
-                    height: scale(30),
-                    borderRadius: scale(10),
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: c.accentSoft,
-                  }}
-                >
-                  <Ionicons
-                    name="flask-outline"
-                    size={scale(16)}
-                    color={c.accent}
-                  />
-                </View>
-                <Text style={{ flex: 1, color: c.text, fontSize: scale(11) }}>
-                  Test mode · {appNow.toLocaleString()} · Battery{" "}
-                  {Math.floor(hardwareTestSettings.battery_percentage)}%
-                </Text>
-              </View>
-            )}
             {systemAllocationStatus ? (
               <Pressable
                 onPress={() => router.push("/pages/power-management")}
@@ -1662,6 +1624,7 @@ export default function HomeScreen() {
               powerMode={effectiveMode}
               isActive={isActive}
               isLoading={isLoadingDashboardData}
+              isTestMode={hardwareTestSettings?.enabled === true}
               activeAccent={activeAccent}
               activeOrangeDark={activeOrangeDark}
               batteryPct={displayedBatteryPct}

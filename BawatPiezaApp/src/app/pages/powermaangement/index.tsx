@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { DeviceEventEmitter, Pressable, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import Paho from "paho-mqtt";
 import { AppText as Text } from "../../../components/app-text";
@@ -13,6 +13,7 @@ import { Allocation } from "../../../components/power-management-subtab/allocati
 import { Override } from "../../../components/power-management-subtab/override";
 import { styles } from "../../../components/power-management-subtab/styles";
 import { useDeviceConnection } from "../../../components/device-status-banner";
+import { fetchHardwareTestSettings } from "../../../lib/hardware-test-settings";
 import {
   isSystemAllocationActive,
   loadSystemAllocationStatus,
@@ -65,6 +66,7 @@ export function PowerManagementScreen() {
     hasMountedAllocationTab || initialTab === "allocation";
   const [allocationStarted, setAllocationStarted] = useState(false);
   const [batteryPct, setBatteryPct] = useState<number | null>(null);
+  const [testBatteryPct, setTestBatteryPct] = useState<number | null>(null);
   const [batteryV, setBatteryV] = useState<number | null>(null);
   const [telemetryConnection, setTelemetryConnection] =
     useState<TelemetryConnection>("connecting");
@@ -73,6 +75,41 @@ export function PowerManagementScreen() {
   >(null);
   const [allocationStatusError, setAllocationStatusError] = useState("");
   const hasDevice = useDeviceConnection();
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      let refreshing = false;
+      let hasLoggedError = false;
+      const loadTestBattery = async () => {
+        if (!active || refreshing) return;
+        refreshing = true;
+        try {
+          const settings = await fetchHardwareTestSettings();
+          if (!active) return;
+          setTestBatteryPct(
+            settings.enabled ? settings.battery_percentage : null,
+          );
+          hasLoggedError = false;
+        } catch (error) {
+          if (!active) return;
+          if (!hasLoggedError) {
+            console.error("[power-management] failed to load test battery", error);
+            hasLoggedError = true;
+          }
+        } finally {
+          refreshing = false;
+        }
+      };
+
+      void loadTestBattery();
+      const interval = setInterval(() => void loadTestBattery(), 2_000);
+      return () => {
+        active = false;
+        clearInterval(interval);
+      };
+    }, []),
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -303,7 +340,14 @@ export function PowerManagementScreen() {
           </Text>
         </View>
       ) : null}
-      {tab === "monitor" && <Monitor c={c} mode={mode} batteryPct={batteryPct} batteryV={batteryV} />}
+      {tab === "monitor" && (
+        <Monitor
+          c={c}
+          mode={mode}
+          batteryPct={testBatteryPct ?? batteryPct}
+          batteryV={batteryV}
+        />
+      )}
       {tab === "configure" && <Configure c={c} mode={mode} />}
       {allocationTabMounted ? (
         <View

@@ -2491,13 +2491,8 @@ export function SystemAllocationScreen({
             <Text style={[styles.copy, { color: c.muted }]}>
               {allocationSocPercent === null
                 ? "Battery: waiting for telemetry"
-                : `${hardwareTestSettings?.enabled ? "Simulated" : "Live"} battery: ${allocationSocPercent.toFixed(1)}% · Tap for capacity details`}
+                : `Battery: ${allocationSocPercent.toFixed(1)}% · Tap for capacity details`}
             </Text>
-            {hardwareTestSettings?.enabled ? (
-              <Text style={[styles.copy, { color: c.muted }]}>
-                Test clock: {formatScheduleTime(applicationDate.toISOString())}
-              </Text>
-            ) : null}
           </View>
           <Ionicons name="chevron-forward" size={18} color={c.muted} />
         </Pressable>
@@ -3446,14 +3441,8 @@ export function SystemAllocationScreen({
                 <Text style={[styles.copy, { color: c.muted }]}>
                   {allocationSocPercent === null
                     ? "Waiting for telemetry"
-                    : `${hardwareTestSettings?.enabled ? "Simulated" : "Live"} SOC: ${allocationSocPercent.toFixed(1)}% · ${batteryAvailableNowWh?.toFixed(2) ?? "—"} Wh available above the reserve`}
+                    : `Battery charge: ${allocationSocPercent.toFixed(1)}% · ${batteryAvailableNowWh?.toFixed(2) ?? "—"} Wh available above the reserve`}
                 </Text>
-                {hardwareTestSettings?.enabled ? (
-                  <Text style={[styles.copy, { color: c.muted }]}>
-                    Runtime reference time (admin test mode, not a room
-                    schedule): {applicationDate.toLocaleString()}
-                  </Text>
-                ) : null}
               </View>
             </ScrollView>
             <Pressable

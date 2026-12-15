@@ -580,6 +580,7 @@ type Props = {
   powerMode: PowerOverride;
   isActive: boolean;
   isLoading: boolean;
+  isTestMode?: boolean;
   activeAccent: string;
   activeOrangeDark: string;
   batteryPct: number | null;
@@ -627,6 +628,7 @@ export function DashboardStats({
   powerMode,
   isActive,
   isLoading,
+  isTestMode = false,
   activeAccent,
   activeOrangeDark,
   batteryPct,
@@ -761,8 +763,12 @@ export function DashboardStats({
   const estimatedFootstepPct =
     (Math.max(0, todayTileGenerationWh) / NOMINAL_BATTERY_CAPACITY_WH) * 100;
   const batteryPctWithFootstepEstimate = hasBatteryReading
-    ? Math.min(100, safeBatteryPct + estimatedFootstepPct)
+    ? Math.min(
+        100,
+        safeBatteryPct + (isTestMode ? 0 : estimatedFootstepPct),
+      )
     : null;
+  const batteryDisplayDecimals = 3;
   const voltageNumber = Number(displayVoltage);
   const safeVoltage = Number.isFinite(voltageNumber)
     ? voltageNumber.toFixed(2)
@@ -1006,7 +1012,7 @@ export function DashboardStats({
                       <View>
                         <Text style={[st.hsBatteryValue, { color: c.text }]}>
                           {batteryPctWithFootstepEstimate !== null
-                            ? `${batteryPctWithFootstepEstimate.toFixed(2)}%`
+                            ? `${batteryPctWithFootstepEstimate.toFixed(batteryDisplayDecimals)}%`
                             : "--%"}
                         </Text>
                       </View>
@@ -1182,7 +1188,7 @@ export function DashboardStats({
                             { color: batteryCardInk },
                           ]}
                         >
-                          {batteryPctWithFootstepEstimate?.toFixed(2) ?? "--"}
+                          {batteryPctWithFootstepEstimate?.toFixed(batteryDisplayDecimals) ?? "--"}
                         </Text>
                         <Text
                           style={[
@@ -1198,7 +1204,9 @@ export function DashboardStats({
                         accessibilityLabel={
                           batteryPctWithFootstepEstimate === null
                             ? `Battery reading unavailable. Estimated footstep generation today is ${estimatedFootstepPct.toFixed(2)} percent of battery capacity.`
-                            : `Battery reading plus estimated footstep generation today is ${batteryPctWithFootstepEstimate.toFixed(2)} percent. Footstep generation is estimated at ${estimatedFootstepPct.toFixed(2)} percent of battery capacity.`
+                            : isTestMode
+                              ? `Battery charge is ${batteryPctWithFootstepEstimate.toFixed(3)} percent after generation and room energy use.`
+                              : `Battery reading plus estimated footstep generation today is ${batteryPctWithFootstepEstimate.toFixed(2)} percent. Footstep generation is estimated at ${estimatedFootstepPct.toFixed(2)} percent of battery capacity.`
                         }
                         style={{
                           color: batteryCardMutedInk,
@@ -1208,7 +1216,9 @@ export function DashboardStats({
                           textAlign: "right",
                         }}
                       >
-                        Steps today +{estimatedFootstepPct.toFixed(2)}% est.
+                        {isTestMode
+                          ? "Charge reflects step generation and room use."
+                          : `Steps today +${estimatedFootstepPct.toFixed(2)}% est.`}
                       </Text>
                     </>
                   )}

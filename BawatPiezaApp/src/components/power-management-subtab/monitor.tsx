@@ -123,7 +123,7 @@ export function Monitor({
     batteryPct !== null
       ? Math.floor((batteryPct / 100) * CAPACITY_MAH).toLocaleString()
       : "--";
-  const pctString = batteryPct !== null ? `${Math.floor(batteryPct)}%` : "--%";
+  const pctString = batteryPct !== null ? `${batteryPct.toFixed(3)}%` : "--%";
 
   const level =
     batteryPct !== null ? Math.max(0, Math.min(100, batteryPct)) : 0;

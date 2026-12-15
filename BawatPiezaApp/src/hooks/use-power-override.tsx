@@ -836,7 +836,7 @@ export function PowerOverrideProvider({ children }: { children: ReactNode }) {
     void loadHardwareTestBattery();
     const interval = setInterval(() => {
       if (active) void loadHardwareTestBattery();
-    }, 10_000);
+    }, 2_000);
 
     return () => {
       active = false;

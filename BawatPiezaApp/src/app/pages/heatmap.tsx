@@ -41,6 +41,7 @@ import {
   type MaintenanceTile,
 } from "../../components/HeatmapTileMaintenanceOverlay";
 import { TileLoader } from "../../components/tile-loader";
+import { fetchHardwareTestSettings } from "../../lib/hardware-test-settings";
 
 /* ------------------------------- reference data --------------------------- */
 
@@ -224,6 +225,7 @@ export default function HeatmapScreen() {
   const [systemDataReloadKey, setSystemDataReloadKey] = useState(0);
   const [maintenanceTiles, setMaintenanceTiles] = useState<MaintenanceTile[]>([]);
   const [liveTelemetry, setLiveTelemetry] = useState<HubTelemetry | null>(null);
+  const [testBatteryPct, setTestBatteryPct] = useState<number | null>(null);
   const [selectedLog, setSelectedLog] = useState<KineticLog | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [mqttCheckComplete, setMqttCheckComplete] = useState(false);
@@ -231,6 +233,42 @@ export default function HeatmapScreen() {
     useRef<(() => Promise<Paho.Client | null>) | null>(null);
   const hubHeartbeatTimerRef =
     useRef<ReturnType<typeof setTimeout> | null>(null);
+  const displayedBatteryPct = testBatteryPct ?? liveTelemetry?.batPct ?? null;
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      let refreshing = false;
+      let hasLoggedError = false;
+      const loadTestBattery = async () => {
+        if (!active || refreshing) return;
+        refreshing = true;
+        try {
+          const settings = await fetchHardwareTestSettings();
+          if (!active) return;
+          setTestBatteryPct(
+            settings.enabled ? settings.battery_percentage : null,
+          );
+          hasLoggedError = false;
+        } catch (error) {
+          if (!active) return;
+          if (!hasLoggedError) {
+            console.error("[heatmap] failed to load test battery", error);
+            hasLoggedError = true;
+          }
+        } finally {
+          refreshing = false;
+        }
+      };
+
+      void loadTestBattery();
+      const interval = setInterval(() => void loadTestBattery(), 2_000);
+      return () => {
+        active = false;
+        clearInterval(interval);
+      };
+    }, []),
+  );
 
   // NEW: State to store the active diagnostic rules loaded from DB
   const [systemRules, setSystemRules] = useState({
@@ -847,7 +885,9 @@ export default function HeatmapScreen() {
                     color="#22C55E"
                   />
                   <Text style={[styles.statValue, { color: c.text }]}>
-                    {liveTelemetry ? `${liveTelemetry.batPct}%` : "6.4V Bank"}
+                    {displayedBatteryPct !== null
+                      ? `${displayedBatteryPct.toFixed(3)}%`
+                      : "6.4V Bank"}
                   </Text>
                   <Text style={[styles.statLabel, { color: c.muted }]}>
                     LiFePO4 Reserve

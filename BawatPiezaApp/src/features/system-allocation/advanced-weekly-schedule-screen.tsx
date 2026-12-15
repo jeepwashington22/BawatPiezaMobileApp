@@ -1014,8 +1014,7 @@ export function AdvancedWeeklyScheduleScreen({
               it wakes at the scheduled start using Grid when available,
               otherwise Battery above 20%. If neither source is safe, rooms stay
               off. Rooms turn off outside their windows, but the power mode
-              remains on. Overnight schedules end the next day; test mode uses
-              its simulated clock and battery.
+              remains on. Overnight schedules end the next day.
             </Text>
             <Text style={{ color: c.muted, fontSize: scale(10) }}>
               Time zone: {timeZone}. A room with no selected weekdays remains
