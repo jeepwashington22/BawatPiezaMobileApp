@@ -1606,7 +1606,7 @@ export default function HomeScreen() {
                   </Text>
                   <Text style={{ color: c.muted, fontSize: scale(10), marginTop: scale(2) }}>
                     {runningAllocationRooms.length > 0
-                      ? `${runningAllocationRooms.map((room) => room.roomName).join(", ")} running on battery`
+                      ? `${runningAllocationRooms.map((room) => room.roomName).join(", ")} Running on Battery`
                       : allocationAwaitingConfirmation
                         ? "Calculated end time passed. Verify the room relays or use Force Stop."
                         : nextAllocationStart
